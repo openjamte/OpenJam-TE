@@ -162,7 +162,7 @@ void ExportClip(uint32_t r1, uint32_t state, uint32_t r13) {
   if (keys == 0 || keys > 4000) return;
   {
     std::lock_guard<std::mutex> g(lock);
-    if (!done.insert(clip).second) return;
+    if (done.count(clip)) return;   // marked only after a successful export
     if (!f) {
       const std::string path = (NbaExeDir() / "anim_export.bin").string();
       f = std::fopen(path.c_str(), "wb");
@@ -189,21 +189,56 @@ void ExportClip(uint32_t r1, uint32_t state, uint32_t r13) {
     evaluate(ctx, base);
     return ctx.r3.u32;
   };
-  for (uint32_t k = 0; k < keys; ++k) {
-    // The decoder turns frames into rotations four at a time, and only when the
-    // requested block differs from the one it last decoded. So before each group
-    // of four, visit a frame in another block to make it decode afresh.
-    if (k % 4 == 0 && keys > 8) {
-      call(k >= 8 ? k - 8 : k + 8 < keys ? k + 8 : keys - 1);
-    }
-    const uint32_t out = call(k);
-    if (out && Readable(base + out, kFrameBytes)) {
-      std::memcpy(&frames[size_t(k) * kFrameBytes], base + out, kFrameBytes);
+  // The decoder's block cache sits inline at state+132: count at +16, up to eight
+  // block numbers at +20, entry pointers at +52. An entry keeps its block number at
+  // +20, its decode state at +44 (2 = decoded; sub_822FEAF0 only asks for a decode
+  // when it isn't), +40 must be 0 for that check, and the frames start at +64.
+  // Only blocks listed there get decoded, which is why asking for any frame of the
+  // clip is not enough. So borrow slot 0 for each block in turn, then give it back
+  // with the marker cleared so the game decodes its own block again on next use.
+  const uint32_t cache = state + 132;
+  auto put32 = [&](uint32_t a, uint32_t v) {
+    const uint32_t s = __builtin_bswap32(v);
+    std::memcpy(base + a, &s, 4);
+  };
+  const uint32_t nslots = BE32(base + cache + 16);
+  const uint32_t entry = nslots ? BE32(base + cache + 52) : 0;
+  if (!entry || !Readable(base + entry, 0x40)) {
+    t_exporting = false;
+    return;   // no cache entry yet (made on first use) - try again next time
+  }
+  {
+    static int logged = 0;
+    if (logged < 12) {
+      ++logged;
+      REXLOG_INFO("anim export: clip 0x{:08X} data(+104) 0x{:08X} | state +68 0x{:08X} +96 0x{:08X} "
+                  "+100 0x{:08X} +108 0x{:08X} +112 0x{:08X} | rot {} vec {} keys {}",
+                  clip, BE32(c + 104), BE32(base + state + 68), BE32(base + state + 96),
+                  BE32(base + state + 100), BE32(base + state + 108), BE32(base + state + 112), rot, vec, keys);
     }
   }
+  const uint32_t saved_key = BE32(base + cache + 20);
+  const uint32_t saved_entry_key = BE32(base + entry + 20);
+  for (uint32_t block = 0; block * 8 < keys; ++block) {
+    put32(cache + 20, block);
+    put32(entry + 20, block);
+    put32(entry + 40, 0);
+    put32(entry + 44, 0);
+    for (uint32_t k = block * 8; k < keys && k < block * 8 + 8; ++k) {
+      const uint32_t out = call(k);
+      if (out && Readable(base + out, kFrameBytes)) {
+        std::memcpy(&frames[size_t(k) * kFrameBytes], base + out, kFrameBytes);
+      }
+    }
+  }
+  put32(cache + 20, saved_key);
+  put32(entry + 20, saved_entry_key);
+  put32(entry + 40, 0);
+  put32(entry + 44, 0);
   host_fp.setcsr(saved_csr);
   t_exporting = false;
   std::lock_guard<std::mutex> g(lock);
+  done.insert(clip);
   const uint32_t head[2] = {0x50494C43u /*'CLIP'*/, clip};
   std::fwrite(head, 4, 2, f);
   std::fwrite(c, 1, 32, f);
@@ -294,10 +329,110 @@ void NbaAnimRecordB(PPCRegister& r3, PPCRegister& r31) { if (RecordOn()) Record(
 void NbaAnimRecordC(PPCRegister& r3, PPCRegister& r31) { if (RecordOn()) Record(r31.u32, r3.u32, 36); }
 void NbaAnimRecordD(PPCRegister& r3, PPCRegister& r31) { if (RecordOn()) Record(r31.u32, r3.u32, 40); }
 
+// --- every clip: point a playing decoder at clips of the same shape, in turn ---
+namespace {
+
+constexpr uint32_t kClipClass = 0x8216B16C;   // vtable of a runtime VBR2 clip object
+
+uint16_t Field16(const uint8_t* c, uint32_t off) { return BE16(c + off); }
+
+// What sub_828D8E08 (decoder set-up) derives from the clip, for the decoder at d.
+void AttachDecoder(uint8_t* base, uint32_t d, uint32_t clip) {
+  auto put32 = [&](uint32_t a, uint32_t v) {
+    const uint32_t s = __builtin_bswap32(v);
+    std::memcpy(base + a, &s, 4);
+  };
+  const uint8_t* c = base + clip;
+  const uint32_t comp = (Field16(c, 76) & 0x10) ? 3 : 4;
+  const uint32_t rot = Field16(c, 78), vec = Field16(c, 80), flo = Field16(c, 82);
+  const uint32_t crot = Field16(c, 84), cvec = Field16(c, 86), cflo = Field16(c, 88);
+  const uint32_t keys = Field16(c, 90), ktime = Field16(c, 92), cmap = Field16(c, 94);
+  const uint32_t cpal = Field16(c, 96), voff = Field16(c, 98), foff = Field16(c, 100);
+  const uint32_t d44 = rot * comp + vec * 3 + flo;
+  const uint32_t d48 = crot * 4 + cvec * 3 + cflo;
+  const uint32_t nblocks = (keys + 7) >> 3;
+  const uint32_t r9 = (0u - (ktime - nblocks * 2 + cmap + d48)) & 3;
+  const uint32_t d52 = foff + voff + d44 * 4 + ktime + cmap + d48 + r9;
+  const uint32_t data = BE32(c + 104);
+  put32(d + 72, clip);
+  put32(d + 56, comp);
+  put32(d + 44, d44);
+  put32(d + 48, d48);
+  put32(d + 52, d52);
+  put32(d + 80, data);
+  put32(clip + 108, data + cpal * 4);                 // the block-size table
+  const uint32_t d84 = data + cpal * 4 + nblocks * 2;
+  const uint32_t d88 = d84 + ktime;
+  const uint32_t d92 = d88 + d48;
+  const uint32_t d96 = d92 + cmap + r9;
+  const uint32_t d104 = d96 + d44 * 4;
+  put32(d + 84, d84);
+  put32(d + 88, d88);
+  put32(d + 92, d92);
+  put32(d + 96, d96);
+  put32(d + 104, d104);
+  put32(d + 108, d104 + voff);
+  put32(d + 100, BE32(c + 112) + d52);
+}
+
+std::vector<uint32_t> AllClips(uint8_t* base) {
+  std::vector<uint32_t> out;
+  for (uint32_t page = 0xB0000000u; page < 0xC0000000u; page += 0x10000) {
+    if (!Readable(base + page, 0x10000)) continue;
+    for (uint32_t a = page; a < page + 0x10000 - 0x80; a += 16) {
+      if (BE32(base + a) == kClipClass && BE32(base + a + 20) == kVbr2) out.push_back(a);
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
 void NbaAnimExport(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4, PPCRegister& r13) {
   (void)r4;
   if (!ExportOn() || t_exporting) return;
   ExportClip(r1.u32, r3.u32, r13.u32);
+  // NBAJAM_ANIM_EXPORT=all: once, from a decoder playing a full-body clip with no
+  // constant channels, export every other clip of exactly that shape through it.
+  static const bool all = NbaEnv("NBAJAM_ANIM_EXPORT") == "all";
+  static bool ran = false;
+  if (!all || ran) return;
+  uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+  const uint32_t d = r3.u32;
+  const uint32_t own = BE32(base + d + 72);
+  if (!own || !Readable(base + own, 0x80) || BE32(base + own + 20) != kVbr2) return;
+  const uint8_t* oc = base + own;
+  auto shape = [&](const uint8_t* c) {
+    return uint64_t(Field16(c, 76) & 0x10) << 48 | uint64_t(Field16(c, 78)) << 32 |
+           uint64_t(Field16(c, 80)) << 16 | Field16(c, 82);
+  };
+  if (Field16(oc, 78) != 66 || Field16(oc, 84) || Field16(oc, 86) || Field16(oc, 88)) return;
+  if (!BE32(base + d + 132 + 52)) return;   // its cache entry exists once it has played
+  ran = true;
+  std::vector<uint8_t> saved(base + d, base + d + 0x200);
+  const std::vector<uint32_t> clips = AllClips(base);
+  int exported = 0;
+  for (uint32_t clip : clips) {
+    const uint8_t* c = base + clip;
+    if (clip == own || shape(c) != shape(oc) || Field16(c, 84) || Field16(c, 86) || Field16(c, 88)) continue;
+    const uint32_t saved108 = BE32(c + 108);
+    AttachDecoder(base, d, clip);
+    ExportClip(r1.u32, d, r13.u32);
+    // keep the block-size table pointer the set-up would have made; it only
+    // depends on the clip, and the game computes the same value when it plays it
+    (void)saved108;
+    ++exported;
+  }
+  std::memcpy(base + d, saved.data(), saved.size());   // the decoder as it was
+  {
+    // and make its cached block decode again, from its own clip
+    const uint32_t entry = BE32(base + d + 132 + 52);
+    const uint32_t z = 0;
+    std::memcpy(base + entry + 40, &z, 4);
+    std::memcpy(base + entry + 44, &z, 4);
+  }
+  REXLOG_INFO("anim export: all-clips pass tried {} clip(s) of the playing clip's shape ({} clip objects found)",
+              exported, clips.size());
 }
 
 #define PROBE(i, addr)                                                               \
