@@ -147,7 +147,7 @@ bool ExportOn() {
 uint32_t BE32(const uint8_t* p) { return uint32_t(p[0]) << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 uint16_t BE16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
 
-void ExportClip(uint32_t r1, uint32_t state, uint32_t r13) {
+void ExportClip(uint32_t r1, uint32_t state, uint32_t r13, bool force = false) {
   static std::mutex lock;
   static std::unordered_set<uint32_t> done;
   static FILE* f = nullptr;
@@ -162,7 +162,7 @@ void ExportClip(uint32_t r1, uint32_t state, uint32_t r13) {
   if (keys == 0 || keys > 4000) return;
   {
     std::lock_guard<std::mutex> g(lock);
-    if (done.count(clip)) return;   // marked only after a successful export
+    if (done.count(clip) && !force) return;   // marked only after a successful export
     if (!f) {
       const std::string path = (NbaExeDir() / "anim_export.bin").string();
       f = std::fopen(path.c_str(), "wb");
@@ -393,7 +393,10 @@ void NbaAnimExport(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4, PPCRegiste
   if (!ExportOn() || t_exporting) return;
   ExportClip(r1.u32, r3.u32, r13.u32);
   // NBAJAM_ANIM_EXPORT=all: once, from a decoder playing a full-body clip with no
-  // constant channels, export every other clip of exactly that shape through it.
+  // constant channels (the largest frame layout), export every other clip through
+  // it: partial ones (animated + constant channels) and the small hoop/ball rigs
+  // too. Clips already exported while playing are written again this way, so the
+  // swap can be checked against them.
   static const bool all = NbaEnv("NBAJAM_ANIM_EXPORT") == "all";
   static bool ran = false;
   if (!all || ran) return;
@@ -414,10 +417,11 @@ void NbaAnimExport(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4, PPCRegiste
   int exported = 0;
   for (uint32_t clip : clips) {
     const uint8_t* c = base + clip;
-    if (clip == own || shape(c) != shape(oc) || Field16(c, 84) || Field16(c, 86) || Field16(c, 88)) continue;
+    if (clip == own || Field16(c, 90) == 0) continue;
+    (void)shape;
     const uint32_t saved108 = BE32(c + 108);
     AttachDecoder(base, d, clip);
-    ExportClip(r1.u32, d, r13.u32);
+    ExportClip(r1.u32, d, r13.u32, true);
     // keep the block-size table pointer the set-up would have made; it only
     // depends on the clip, and the game computes the same value when it plays it
     (void)saved108;
@@ -431,7 +435,7 @@ void NbaAnimExport(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4, PPCRegiste
     std::memcpy(base + entry + 40, &z, 4);
     std::memcpy(base + entry + 44, &z, 4);
   }
-  REXLOG_INFO("anim export: all-clips pass tried {} clip(s) of the playing clip's shape ({} clip objects found)",
+  REXLOG_INFO("anim export: all-clips pass exported {} clip(s) ({} clip objects found)",
               exported, clips.size());
 }
 
