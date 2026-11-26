@@ -1,0 +1,20 @@
+// NBA JAM: On Fire Edition - live tweaks overlay (F10)
+//
+// See live_tweaks.cpp.
+
+#pragma once
+
+#include <rex/ppc/context.h>
+
+namespace rex {
+namespace ui {
+class ImGuiDrawer;
+}  // namespace ui
+}  // namespace rex
+
+// Mid-ASM hook at the end of the routine that sets a player's head scale when
+// the player is built (guest 0x82817b78, r31 = the player object).
+void NbaLivePlayerBuilt(PPCRegister& r31);
+
+// Start drawing. Safe to call once the ImGui drawer exists.
+void NbaLiveTweaksCreate(rex::ui::ImGuiDrawer* drawer);

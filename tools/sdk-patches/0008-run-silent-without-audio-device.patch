@@ -1,0 +1,95 @@
+diff --git a/include/rex/audio/sdl/sdl_audio_driver.h b/include/rex/audio/sdl/sdl_audio_driver.h
+index f8949ca..58b7d36 100644
+--- a/include/rex/audio/sdl/sdl_audio_driver.h
++++ b/include/rex/audio/sdl/sdl_audio_driver.h
+@@ -11,7 +11,9 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <mutex>
++#include <thread>
+ #include <queue>
+ #include <stack>
+ 
+@@ -35,6 +37,14 @@ class SDLAudioDriver : public AudioDriver {
+   static void SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
+                           int total_amount);
+ 
++  // No playback device (a monitor that carried the speakers has gone to sleep,
++  // a headset is off, a headless test run): consume frames at the real rate
++  // and report them played, so the game runs on in silence instead of failing.
++  void StartSilent(const char* why);
++  void SilentLoop();
++  std::thread silent_thread_;
++  std::atomic<bool> silent_run_{false};
++
+   rex::thread::Semaphore* semaphore_ = nullptr;
+ 
+   SDL_AudioStream* sdl_stream_ = nullptr;
+diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
+index 20a2cd8..c687448 100644
+--- a/src/audio/sdl/sdl_audio_driver.cpp
++++ b/src/audio/sdl/sdl_audio_driver.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cstring>
+ 
+ #include <rex/assert.h>
+@@ -45,7 +46,8 @@ bool SDLAudioDriver::Initialize() {
+ 
+   if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+     REXAPU_ERROR("SDL_InitSubSystem(SDL_INIT_AUDIO) failed: {}", SDL_GetError());
+-    return false;
++    StartSilent("no audio subsystem");
++    return true;
+   }
+   sdl_initialized_ = true;
+ 
+@@ -59,7 +61,8 @@ bool SDLAudioDriver::Initialize() {
+                                           SDLCallback, this);
+   if (!sdl_stream_) {
+     REXAPU_ERROR("SDL_OpenAudioDeviceStream() failed: {}", SDL_GetError());
+-    return false;
++    StartSilent("no playback device");
++    return true;
+   }
+ 
+   SDL_AudioDeviceID sdl_device = SDL_GetAudioStreamDevice(sdl_stream_);
+@@ -138,7 +141,33 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
+   }
+ }
+ 
++void SDLAudioDriver::StartSilent(const char* why) {
++  REXAPU_WARN("audio: {} - running silent (frames are consumed at the real rate)", why);
++  silent_run_ = true;
++  silent_thread_ = std::thread([this] { SilentLoop(); });
++}
++
++void SDLAudioDriver::SilentLoop() {
++  using clock = std::chrono::steady_clock;
++  const auto period = std::chrono::microseconds(1000000ull * channel_samples_ / frame_frequency_);
++  auto next = clock::now() + period;
++  while (silent_run_.load(std::memory_order_relaxed)) {
++    std::this_thread::sleep_until(next);
++    next += period;
++    std::unique_lock<std::mutex> guard(frames_mutex_);
++    if (frames_queued_.empty()) continue;
++    frames_unused_.push(frames_queued_.front());
++    frames_queued_.pop();
++    guard.unlock();
++    semaphore_->Release(1, nullptr);
++  }
++}
++
+ void SDLAudioDriver::Shutdown() {
++  if (silent_thread_.joinable()) {
++    silent_run_ = false;
++    silent_thread_.join();
++  }
+   if (sdl_stream_) {
+     SDL_DestroyAudioStream(sdl_stream_);
+     sdl_stream_ = nullptr;

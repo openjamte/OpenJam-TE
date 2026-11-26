@@ -16,6 +16,7 @@
 #include "graphics_backend.h"
 #include "host.h"
 #include "menu_exit.h"
+#include "live_tweaks.h"
 #include "mod_picker.h"
 #include "null_page.h"
 #include "render_capture.h"
@@ -300,6 +301,7 @@ class NbajamOfeApp : public rex::ReXApp {
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
     NbaTrackFrameRateInTitle(drawer, window());
     NbaModPickerCreate(drawer);
+    NbaLiveTweaksCreate(drawer);
     NbaWatchdogCreate(drawer);
     rex::ReXApp::OnCreateDialogs(drawer);
   }

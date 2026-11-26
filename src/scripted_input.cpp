@@ -46,6 +46,7 @@
 #include "scripted_input.h"
 #include "guest_base.h"
 
+#include "autosave_notice.h"
 #include "mod_picker.h"
 #include "window_title.h"
 
@@ -211,6 +212,30 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
   }
   std::call_once(g_once, Parse);
   if (!g_active) {
+    // The autosave notice answers itself (src/autosave_notice.cpp): for a
+    // moment pad 0 is a connected pad pressing A and letting go, as a
+    // scripted step would present it.
+    if (r26.u32 == 0) {
+      const int auto_buttons = NbaAutosaveNoticeButtons();
+      if (auto_buttons >= 0) {
+        static uint32_t auto_packet = 0x41000000;
+        static int auto_last = -1;
+        if (auto_buttons != auto_last) {
+          auto_last = auto_buttons;
+          ++auto_packet;
+        }
+        uint8_t* st = reinterpret_cast<uint8_t*>(NbaGuestBase() + r1.u32 + kStateOffset);
+        st[0] = uint8_t(auto_packet >> 24);
+        st[1] = uint8_t(auto_packet >> 16);
+        st[2] = uint8_t(auto_packet >> 8);
+        st[3] = uint8_t(auto_packet);
+        st[4] = uint8_t(auto_buttons >> 8);
+        st[5] = uint8_t(auto_buttons);
+        std::memset(st + 6, 0, 10);
+        r3.u32 = 0;   // ERROR_SUCCESS: the pad is there
+        return;
+      }
+    }
     // Nothing to inject, but this is still the one place in the frame where
     // the pad has been read and not yet used, so it is where the mod chooser
     // gets to see it.
@@ -277,6 +302,11 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
       inject |= s.bits;
       index = int(i);
     }
+  }
+  // The autosave notice is answered under a script too (src/autosave_notice.cpp).
+  if (r26.u32 == 0) {
+    const int auto_buttons = NbaAutosaveNoticeButtons();
+    if (auto_buttons > 0) inject |= uint16_t(auto_buttons);
   }
   if (index >= 0 && index != g_reported) {
     g_reported = index;

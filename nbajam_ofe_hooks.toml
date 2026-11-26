@@ -151,3 +151,101 @@ name = "NbaMenuExitRequested"
 address = 0x82259414
 name = "NbaMenuExitLaunch"
 registers = ["r3", "r4"]
+
+# Live tweaks overlay (F10, src/live_tweaks.cpp). sub_82817b10 copies a
+# player's HeadScale from ATTRIBDB into the player object at +0x104 (times the
+# Big Head multiplier when that cheat is on); the renderer reads it from there
+# every frame. Its last instruction runs on both paths with r31 = the object,
+# so this records every player as it is built.
+[[midasm_hook]]
+address = 0x82817B78
+name = "NbaLivePlayerBuilt"
+registers = ["r31"]
+
+# The autosave notice (src/autosave_notice.cpp). sub_824CED18 builds a guest
+# string from a C string in r5; the notice's name, a literal at 0x821B3FD0, is
+# only ever passed to it when the notice is being put up.
+[[midasm_hook]]
+address = 0x824CED18
+name = "NbaAutosaveNoticeString"
+registers = ["r5"]
+
+# Animation codec probe (src/anim_probe.cpp, diagnostic; NBAJAM_ANIM_PROBE=1).
+[[midasm_hook]]
+address = 0x828BE768
+name = "NbaAnimProbe_828BE768"
+registers = ["r3", "r4", "r5", "r6", "r7"]
+
+[[midasm_hook]]
+address = 0x828BEB48
+name = "NbaAnimProbe_828BEB48"
+registers = ["r3", "r4", "r5", "r6", "r7"]
+
+[[midasm_hook]]
+address = 0x828BEDD0
+name = "NbaAnimProbe_828BEDD0"
+registers = ["r3", "r4", "r5", "r6", "r7"]
+
+[[midasm_hook]]
+address = 0x828BEF30
+name = "NbaAnimProbe_828BEF30"
+registers = ["r3", "r4", "r5", "r6", "r7"]
+
+[[midasm_hook]]
+address = 0x828BF138
+name = "NbaAnimProbe_828BF138"
+registers = ["r3", "r4", "r5", "r6", "r7"]
+
+[[midasm_hook]]
+address = 0x828BF2A8
+name = "NbaAnimProbe_828BF2A8"
+registers = ["r3", "r4", "r5", "r6", "r7"]
+
+[[midasm_hook]]
+address = 0x828BF418
+name = "NbaAnimProbe_828BF418"
+registers = ["r3", "r4", "r5", "r6", "r7"]
+
+[[midasm_hook]]
+address = 0x828BF720
+name = "NbaAnimProbe_828BF720"
+registers = ["r3", "r4", "r5", "r6", "r7"]
+
+[[midasm_hook]]
+address = 0x828BF970
+name = "NbaAnimProbe_828BF970"
+registers = ["r3", "r4", "r5", "r6", "r7"]
+
+[[midasm_hook]]
+address = 0x828BF0A8
+name = "NbaAnimProbe_828BF0A8"
+registers = ["r3", "r4", "r5", "r6", "r7"]
+
+# Animation export (src/anim_probe.cpp, NBAJAM_ANIM_EXPORT=1): sub_828F78D8 evaluates a
+# clip at a frame (r3 = decoder object, r4 = frame); the hook runs it for every frame.
+[[midasm_hook]]
+address = 0x828F78D8
+name = "NbaAnimExport"
+registers = ["r1", "r3", "r4", "r13"]
+
+# Animation recorder (src/anim_probe.cpp, NBAJAM_ANIM_RECORD=1): the instruction after
+# each call to sub_828F78D8 in sub_82906C98 / sub_82906D98 (r3 = the frame, r31 = decoder).
+[[midasm_hook]]
+address = 0x82906D04
+name = "NbaAnimRecordA"
+registers = ["r3", "r31"]
+
+[[midasm_hook]]
+address = 0x82906D14
+name = "NbaAnimRecordB"
+registers = ["r3", "r31"]
+
+[[midasm_hook]]
+address = 0x82906DB4
+name = "NbaAnimRecordC"
+registers = ["r3", "r31"]
+
+[[midasm_hook]]
+address = 0x82906DC4
+name = "NbaAnimRecordD"
+registers = ["r3", "r31"]

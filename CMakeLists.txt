@@ -47,6 +47,9 @@ set(NBAJAMOFE_SOURCES
     src/save_migration.cpp
     src/mod_swap.cpp
     src/mod_picker.cpp
+    src/live_tweaks.cpp
+    src/autosave_notice.cpp
+    src/anim_probe.cpp
     src/host_pad.cpp
     src/window_title.cpp
     src/config_repair.cpp
