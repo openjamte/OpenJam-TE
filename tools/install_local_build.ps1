@@ -48,6 +48,27 @@ $s.IconLocation = "$exe,0"
 $s.Description = 'NBA JAM: On Fire Edition - local OpenJam build (F10 live tweaks, autosave notice answered)'
 $s.Save()
 
+# Second shortcut: the same, with animation replacement on (anim_replace.bin beside the exe,
+# made by nbajam-ofe-tools ant/scripts/bvh_to_anim.py). A shortcut can't set environment
+# variables, so it runs a small launcher that does.
+$launcher = Join-Path $dest 'play_with_animation_mods.cmd'
+@"
+@echo off
+rem Starts the custom build with animation replacement on (anim_replace.bin beside the exe).
+set NBAJAM_ANIM_REPLACE=1
+start "" "$exe" $args
+"@ | Set-Content -LiteralPath $launcher -Encoding ascii
+$lnk2 = Join-Path ([Environment]::GetFolderPath('Desktop')) "$Name - animation mods.lnk"
+$s = $shell.CreateShortcut($lnk2)
+$s.TargetPath = Join-Path $env:SystemRoot 'System32\cmd.exe'
+$s.Arguments = "/c `"$launcher`""
+$s.WorkingDirectory = $Official
+$s.WindowStyle = 7   # minimised: no console window flashing up
+$s.IconLocation = "$exe,0"
+$s.Description = 'NBA JAM: On Fire Edition - local OpenJam build, playing the animations in anim_replace.bin'
+$s.Save()
+
 "Installed to $dest"
 "Shortcut:   $lnk"
 "Runs:       `"$exe`" $args"
+"Shortcut:   $lnk2 (animation replacement on)"
