@@ -22,6 +22,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -324,10 +325,92 @@ void Record(uint32_t state, uint32_t out, uint32_t field) {
 
 }  // namespace
 
-void NbaAnimRecordA(PPCRegister& r3, PPCRegister& r31) { if (RecordOn()) Record(r31.u32, r3.u32, 28); }
-void NbaAnimRecordB(PPCRegister& r3, PPCRegister& r31) { if (RecordOn()) Record(r31.u32, r3.u32, 32); }
-void NbaAnimRecordC(PPCRegister& r3, PPCRegister& r31) { if (RecordOn()) Record(r31.u32, r3.u32, 36); }
-void NbaAnimRecordD(PPCRegister& r3, PPCRegister& r31) { if (RecordOn()) Record(r31.u32, r3.u32, 40); }
+// ----------------------------------------------------------------- replace
+// NBAJAM_ANIM_REPLACE=1: clips listed in anim_replace.bin (next to the exe; made by
+// nbajam-ofe-tools ant/scripts/bvh_to_anim.py) play our frames instead of their own.
+// Same place as the recorder: right after the game evaluates a block, before it
+// reads it, overwrite the block's frames in place. Records: 'REPL', AnimId, keys,
+// bytes per frame (all little-endian u32), then keys frames in the game's layout
+// (the clip's animated channels: big-endian quaternions, then vectors, 16 bytes each).
+namespace {
+
+struct Replacement {
+  uint32_t keys = 0, nbytes = 0;
+  std::vector<uint8_t> frames;
+};
+
+const std::unordered_map<uint32_t, Replacement>& Replacements() {
+  static const std::unordered_map<uint32_t, Replacement> table = [] {
+    std::unordered_map<uint32_t, Replacement> t;
+    if (!NbaEnvOn("NBAJAM_ANIM_REPLACE")) return t;
+    const std::string path = (NbaExeDir() / "anim_replace.bin").string();
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+      REXLOG_WARN("anim replace: {} not found", path);
+      return t;
+    }
+    uint32_t head[4];
+    while (std::fread(head, 4, 4, f) == 4 && head[0] == 0x4C504552u /*'REPL'*/) {
+      Replacement r;
+      r.keys = head[2];
+      r.nbytes = head[3];
+      if (!r.keys || r.keys > 4000 || !r.nbytes || r.nbytes > 0x4000) break;
+      r.frames.resize(size_t(r.keys) * r.nbytes);
+      if (std::fread(r.frames.data(), 1, r.frames.size(), f) != r.frames.size()) break;
+      t[head[1]] = std::move(r);
+    }
+    std::fclose(f);
+    REXLOG_INFO("anim replace: {} clip(s) from {}", t.size(), path);
+    return t;
+  }();
+  return table;
+}
+
+void Replace(uint32_t state, uint32_t out, uint32_t field) {
+  const auto& table = Replacements();
+  if (table.empty() || !out) return;
+  uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+  if (!Readable(base + state, 0x100)) return;
+  const uint32_t clip = BE32(base + state + 72);
+  if (!clip || !Readable(base + clip, 0x80) || BE32(base + clip + 20) != kVbr2) return;
+  const uint8_t* c = base + clip;
+  const auto it = table.find(BE32(c + 24));
+  if (it == table.end()) return;
+  const Replacement& r = it->second;
+  const uint32_t frame = BE32(base + state + field);
+  const uint32_t keys = BE16(c + 90), rot = BE16(c + 78), vec = BE16(c + 80), flo = BE16(c + 82);
+  const uint32_t nbytes = (((flo + 3) & ~3u) + (rot + vec) * 4) * 4;
+  if (keys != r.keys || nbytes != r.nbytes || frame >= keys) {
+    static int warned = 0;
+    if (warned++ < 5) {
+      REXLOG_WARN("anim replace: clip 0x{:08X} has {} keys x {} bytes, file has {} x {} - skipped",
+                  BE32(c + 24), keys, nbytes, r.keys, r.nbytes);
+    }
+    return;
+  }
+  // the evaluated frame and the rest of its 8-frame block, which the game walks to
+  const uint32_t block_end = (std::min)((frame | 7u) + 1u, keys);
+  for (uint32_t k = frame; k < block_end; ++k) {
+    const uint32_t at = out + (k - frame) * nbytes;
+    if (!Readable(base + at, nbytes)) break;
+    std::memcpy(base + at, &r.frames[size_t(k) * nbytes], nbytes);
+  }
+  static std::atomic<uint32_t> hits{0};
+  const uint32_t n = ++hits;
+  if (n <= 3 || n % 500 == 0) REXLOG_INFO("anim replace: {} block(s) replaced (clip 0x{:08X})", n, BE32(c + 24));
+}
+
+void AfterEvaluate(uint32_t state, uint32_t out, uint32_t field) {
+  Replace(state, out, field);              // first, so the recorder sees what the game plays
+  if (RecordOn()) Record(state, out, field);
+}
+
+}  // namespace
+
+void NbaAnimRecordA(PPCRegister& r3, PPCRegister& r31) { AfterEvaluate(r31.u32, r3.u32, 28); }
+void NbaAnimRecordB(PPCRegister& r3, PPCRegister& r31) { AfterEvaluate(r31.u32, r3.u32, 32); }
+void NbaAnimRecordC(PPCRegister& r3, PPCRegister& r31) { AfterEvaluate(r31.u32, r3.u32, 36); }
+void NbaAnimRecordD(PPCRegister& r3, PPCRegister& r31) { AfterEvaluate(r31.u32, r3.u32, 40); }
 
 // --- every clip: point a playing decoder at clips of the same shape, in turn ---
 namespace {
