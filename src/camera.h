@@ -4,6 +4,11 @@
 
 #include <rex/ppc/context.h>
 
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
 struct ImGuiIO;
 
 // Mid-asm hook at loc_8280B740 in sub_8280AF58 (a render pass's set-up), just before the
@@ -13,6 +18,9 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30);
 // Mid-asm hook at loc_82819328, the end of sub_82818F00 (draw the scene): give the game its
 // own camera parameters back once the scene has been drawn with ours.
 void NbaCameraSceneDone(PPCRegister& r1);
+
+// From the live tweaks overlay: the players on court (name, guest object), every frame.
+void NbaCameraPlayers(const std::vector<std::pair<std::string, uint32_t>>& players);
 
 // From the live tweaks overlay: keyboard / mouse every frame, and the panel's controls.
 void NbaCameraInput(ImGuiIO& io);

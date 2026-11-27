@@ -240,6 +240,10 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
                                   [](const Player& p) { return !IsPlayer(p.obj, nullptr); }),
                    players_.end());
     if (players_.empty()) animating_ = false;
+    std::vector<std::pair<std::string, uint32_t>> court;
+    for (const Player& q : players_)
+      if (!q.reflection) court.emplace_back(q.name, q.obj);
+    NbaCameraPlayers(court);
   }
 
   bool Chosen(const Player& p) const {

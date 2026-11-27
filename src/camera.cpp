@@ -22,6 +22,7 @@
 #include <rex/logging.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -139,7 +140,19 @@ struct Cam {
   }
 };
 
-enum Mode { kGame = 0, kFree = 1 };
+enum Mode { kGame = 0, kFree = 1, kFirst = 2, kBehind = 3 };
+
+// Player objects (from the overlay): world position of the hips at +0x840 and a point higher
+// up the body at +0x850 (x y z w, big-endian). The head is ~8 units above the hips.
+constexpr uint32_t kHips = 0x840;
+constexpr uint32_t kHeadScale = 0x104;
+std::vector<std::pair<std::string, uint32_t>> g_players;   // guarded by g_lock
+int g_follow = 0;                    // which player first person / behind follows
+float g_face[2] = {0.0f, -1.0f};     // smoothed facing (x, z)
+float g_last_hips[3] = {0, 0, 0};
+bool g_have_hips = false;
+uint32_t g_hidden_head = 0;          // player whose head we shrank for first person
+float g_hidden_scale = 1.0f;
 
 std::mutex g_lock;
 std::atomic<int> g_mode{kGame};
@@ -207,9 +220,11 @@ void WriteParams(uint8_t* base, const View& ours) {
   if (!proj || !view || !eye || !vp) return;
   View p;
   p.Load(g_entered ? g_enter[3] : proj);   // the game's own lens, as it was when we took over
-  if (g_fov > 1.0f && p.m[0] > 0.0f) {
+  const int mode_now = g_mode.load();
+  const float fov = g_fov > 1.0f ? g_fov : (mode_now == kFirst || mode_now == kBehind) ? 70.0f : 0.0f;
+  if (fov > 1.0f && p.m[0] > 0.0f) {
     // horizontal scale = 1 / tan(fov / 2); the vertical keeps the game's aspect ratio
-    const float sx = 1.0f / std::tan(g_fov * 0.5f / 57.2958f);
+    const float sx = 1.0f / std::tan(fov * 0.5f / 57.2958f);
     const float aspect = p.m[5] / p.m[0];
     p.m[0] = sx;
     p.m[5] = sx * aspect;
@@ -263,6 +278,118 @@ void WriteParams(uint8_t* base, const View& ours) {
   }
 }
 
+
+// First person / behind the player: place g_free from the followed player's body, and keep
+// that player's photo head out of the lens in first person (head scale ~0, restored after).
+void ShowHead(uint8_t* base) {   // with g_lock held
+  if (!g_hidden_head) return;
+  if (Readable(base + g_hidden_head + kHeadScale, 4)) PutF(base + g_hidden_head + kHeadScale, g_hidden_scale);
+  g_hidden_head = 0;
+}
+
+// The overlay's player objects (the named ones, with the head scale) don't keep the live
+// position; a second set of objects of the same class does - the "bodies", allocated just
+// below them. Which body is which named player isn't known yet (not address order, no shared
+// field found), so the camera follows bodies by number and the panel steps through them.
+std::vector<uint32_t> g_bodies;   // guarded by g_lock
+
+void FindBodies(uint8_t* base, std::vector<uint32_t> named) {   // not on the render thread
+  std::vector<uint32_t> bodies;
+  if (!named.empty()) {
+    std::sort(named.begin(), named.end());
+    const uint32_t lowest = named.front();
+    if (Readable(base + lowest, 4)) {
+      const uint32_t vtable = GetU(base + lowest);
+      for (uint32_t a = lowest - 16; a > lowest - 0x40000; a -= 16) {
+        if (!Readable(base + a, 0x900)) continue;
+        if (GetU(base + a) != vtable) continue;
+        if (std::find(named.begin(), named.end(), a) != named.end()) continue;
+        bodies.push_back(a);
+        if (bodies.size() == named.size()) break;
+      }
+    }
+  }
+  std::sort(bodies.begin(), bodies.end());
+  REXLOG_INFO("camera follow: {} players, {} bodies", named.size(), bodies.size());
+  std::lock_guard<std::mutex> g(g_lock);
+  g_bodies = bodies;
+}
+
+void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
+  const int mode = g_mode.load();
+  if (mode != kFirst && mode != kBehind) {
+    ShowHead(base);
+    g_have_hips = false;
+    return;
+  }
+  static uint64_t traced = 0;
+  const bool trace = NbaNowMs() - traced > 1000;
+  if (trace) traced = NbaNowMs();
+  if (g_bodies.empty()) {
+    if (trace) REXLOG_INFO("camera follow: no bodies");
+    return;
+  }
+  const uint32_t obj = g_bodies[std::min<size_t>(size_t(g_follow), g_bodies.size() - 1)];
+  if (!obj || !Readable(base + obj + kHips, 32)) {
+    if (trace) REXLOG_INFO("camera follow: player 0x{:08X} not readable", obj);
+    return;
+  }
+  float hips[3], chest[3];
+  for (int i = 0; i < 3; ++i) {
+    hips[i] = GetF(base + obj + kHips + 4 * i);
+    chest[i] = GetF(base + obj + kHips + 16 + 4 * i);
+  }
+  if (trace) {
+    std::string names;
+    for (const auto& [n, o] : g_players) names += " " + n + "@" + std::to_string(o);
+    REXLOG_INFO("camera follow: {} players:{} | following body {} 0x{:08X} hips ({:.2f} {:.2f} {:.2f})",
+                g_players.size(), names, g_follow, obj, hips[0], hips[1], hips[2]);
+  }
+  if (!(hips[1] > 0.5f && hips[1] < 60.0f)) return;
+  // facing: the way the upper body leans (hips -> chest, players stand bent forward), else
+  // where the player is going; smoothed
+  {
+    float tx = 0, tz = 0;
+    const float lx = hips[0] - chest[0], lz = hips[2] - chest[2];   // +0x850 sits behind: face away from it
+    const float lean = std::sqrt(lx * lx + lz * lz);
+    if (lean > 0.12f) {
+      tx = lx / lean;
+      tz = lz / lean;
+    } else if (g_have_hips) {
+      const float vx = hips[0] - g_last_hips[0], vz = hips[2] - g_last_hips[2];
+      const float speed = std::sqrt(vx * vx + vz * vz);
+      if (speed > 0.05f && speed < 5.0f) {
+        tx = vx / speed;
+        tz = vz / speed;
+      }
+    }
+    if (tx != 0 || tz != 0) {
+      g_face[0] += (tx - g_face[0]) * 0.12f;
+      g_face[1] += (tz - g_face[1]) * 0.12f;
+      const float fn = std::sqrt(g_face[0] * g_face[0] + g_face[1] * g_face[1]) + 1e-6f;
+      g_face[0] /= fn;
+      g_face[1] /= fn;
+    }
+  }
+  std::memcpy(g_last_hips, hips, sizeof(hips));
+  g_have_hips = true;
+  Cam c;
+  c.yaw = std::atan2(g_face[0], g_face[1]);
+  if (mode == kFirst) {
+    c.eye[0] = hips[0] + g_face[0] * 0.8f;
+    c.eye[1] = hips[1] + 8.2f;
+    c.eye[2] = hips[2] + g_face[1] * 0.8f;
+    c.pitch = -0.08f;
+  } else {
+    c.eye[0] = hips[0] - g_face[0] * 16.0f;
+    c.eye[1] = hips[1] + 9.0f;
+    c.eye[2] = hips[2] - g_face[1] * 16.0f;
+    c.pitch = -0.22f;
+    ShowHead(base);
+  }
+  g_free = c;
+}
+
 bool Near(const float a[3], const float b[3], float tol) {
   return std::abs(a[0] - b[0]) < tol && std::abs(a[1] - b[1]) < tol && std::abs(a[2] - b[2]) < tol;
 }
@@ -276,6 +403,7 @@ struct Shot {
   uint64_t at;
   bool off;
   float d[6];    // dx dy dz dyaw dpitch [field of view in degrees, 0 = the game's]
+  int follow = 0;  // kFirst / kBehind: d[0] is the player's number
 };
 
 std::vector<Shot> ParseShots() {
@@ -289,10 +417,13 @@ std::vector<Shot> ParseShots() {
     at = end + 1;
     const size_t colon = item.find(':');
     if (colon == std::string::npos) continue;
-    Shot s{std::strtoull(item.c_str(), nullptr, 10), false, {0, 0, 0, 0, 0, 0}};
+    Shot s{std::strtoull(item.c_str(), nullptr, 10), false, {0, 0, 0, 0, 0, 0}, 0};
     const std::string rest = item.substr(colon + 1);
     if (rest == "off") {
       s.off = true;
+    } else if (rest.rfind("fp:", 0) == 0 || rest.rfind("behind:", 0) == 0) {
+      s.follow = rest[0] == 'f' ? kFirst : kBehind;
+      s.d[0] = float(std::atoi(rest.c_str() + rest.find(':') + 1));
     } else {
       std::sscanf(rest.c_str(), "%f,%f,%f,%f,%f,%f", &s.d[0], &s.d[1], &s.d[2], &s.d[3], &s.d[4], &s.d[5]);
     }
@@ -368,7 +499,10 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
     const uint64_t now = NbaNowMs() - g_start;
     while (next < shots.size() && now >= shots[next].at) {
       const Shot& s = shots[next++];
-      if (s.off) {
+      if (s.follow) {
+        g_follow = int(s.d[0]);
+        g_mode = s.follow;
+      } else if (s.off) {
         g_mode = kGame;
         g_have_written = false;
         g_give_back = true;
@@ -380,10 +514,13 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
         g_fov = s.d[5];
         g_mode = kFree;
       }
-      REXLOG_INFO("camera: shot {} at {} ms ({})", next, now, s.off ? "game camera" : "free camera");
+      REXLOG_INFO("camera: shot {} at {} ms ({})", next, now,
+                  s.follow ? (s.follow == kFirst ? "first person" : "behind player")
+                           : s.off ? "game camera" : "free camera");
     }
   }
   GiveBack();
+  FollowPlayer(base);
   if (LogMode() == "trace") {     // once a second: what the hook sees and decides
     static uint64_t last = 0;
     const uint64_t now = NbaNowMs();
@@ -405,7 +542,7 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
                   ours_back, gameplay, g_replaced.load(), g_entered);
     }
   }
-  if (g_mode.load() != kFree || !g_have_game) return;
+  if (g_mode.load() == kGame || !g_have_game) return;
   float ge[3];
   g_game.Eye(ge);
   const View ours = g_free.ToView();
@@ -421,6 +558,20 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
   if (Near(e, mirror, 0.5f)) {
     (v * g_game.Inverse() * ours).Store(p);
     ++g_mirrored;
+  }
+}
+
+void NbaCameraPlayers(const std::vector<std::pair<std::string, uint32_t>>& players) {
+  bool changed;
+  {
+    std::lock_guard<std::mutex> g(g_lock);
+    changed = players != g_players;
+    g_players = players;
+  }
+  if (changed) {
+    std::vector<uint32_t> named;
+    for (const auto& pr : players) named.push_back(pr.second);
+    FindBodies(reinterpret_cast<uint8_t*>(NbaGuestBase()), named);
   }
 }
 
@@ -456,6 +607,9 @@ void NbaCameraUi() {
   ImGui::RadioButton("Game camera", &mode, kGame);
   ImGui::SameLine();
   ImGui::RadioButton("Free camera", &mode, kFree);
+  ImGui::RadioButton("First person (experimental)", &mode, kFirst);
+  ImGui::SameLine();
+  ImGui::RadioButton("Behind player (experimental)", &mode, kBehind);
   if (mode != before) {
     std::lock_guard<std::mutex> g(g_lock);
     if (mode == kFree && g_have_game) g_free = Cam::FromView(g_game);   // start where the game's camera is
@@ -463,7 +617,20 @@ void NbaCameraUi() {
     g_mode = mode;
   }
   std::lock_guard<std::mutex> g(g_lock);
-  if (mode == kFree) {
+  if (mode == kFirst || mode == kBehind) {
+    if (g_bodies.empty()) {
+      ImGui::TextDisabled("(no players found yet - start a match)");
+    } else {
+      const int n = int(g_bodies.size());
+      if (ImGui::ArrowButton("##prev", ImGuiDir_Left)) g_follow = (g_follow + n - 1) % n;
+      ImGui::SameLine();
+      ImGui::Text("player %d of %d", std::min(g_follow, n - 1) + 1, n);
+      ImGui::SameLine();
+      if (ImGui::ArrowButton("##next", ImGuiDir_Right)) g_follow = (g_follow + 1) % n;
+    }
+    ImGui::SliderFloat("field of view", &g_fov, 0.0f, 110.0f, g_fov < 1.0f ? "70 deg" : "%.0f deg");
+    ImGui::TextDisabled("looks the way the player's body leans");
+  } else if (mode == kFree) {
     ImGui::TextDisabled("numpad 8/5/4/6 move, 7/9 down/up, Shift faster,");
     ImGui::TextDisabled("right mouse drag to look");
     ImGui::Text("eye %.1f %.1f %.1f  yaw %.0f  pitch %.0f", g_free.eye[0], g_free.eye[1], g_free.eye[2],
