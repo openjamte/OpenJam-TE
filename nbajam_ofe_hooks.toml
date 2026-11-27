@@ -256,3 +256,10 @@ registers = ["r3", "r31"]
 address = 0x8280B740
 name = "NbaCameraPass"
 registers = ["r28", "r30"]
+
+# In-game camera: the end of sub_82818F00 (draw the scene) - the game's own camera
+# parameters go back once the scene is drawn with ours.
+[[midasm_hook]]
+address = 0x82819328
+name = "NbaCameraSceneDone"
+registers = ["r1"]

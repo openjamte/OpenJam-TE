@@ -62,15 +62,26 @@ void NbaRenderCaptureStart(rex::ui::ImGuiDrawer* drawer,
                            rex::ui::Presenter* presenter) {
   const std::string path = NbaEnv("NBAJAM_CAPTURE_PATH");
   if (path.empty() || !drawer || !presenter) return;
-  uint64_t delay = 60000;
-  const std::string timing = NbaEnv("NBAJAM_CAPTURE_AFTER_MS");
-  if (!timing.empty()) {
-    const auto [end, error] =
-        std::from_chars(timing.data(), timing.data() + timing.size(), delay);
-    if (error != std::errc{} || end != timing.data() + timing.size() || delay > 180000) {
-      REXLOG_ERROR("render capture: delay must be 0..180000 milliseconds");
+  // NBAJAM_CAPTURE_AFTER_MS: one delay, or a comma-separated list; with a list, "%d" in the
+  // path becomes the capture's number (1, 2, ...).
+  std::string timing = NbaEnv("NBAJAM_CAPTURE_AFTER_MS");
+  if (timing.empty()) timing = "60000";
+  int index = 0;
+  size_t at = 0;
+  while (at <= timing.size()) {
+    size_t comma = timing.find(',', at);
+    if (comma == std::string::npos) comma = timing.size();
+    uint64_t delay = 0;
+    const auto [end, error] = std::from_chars(timing.data() + at, timing.data() + comma, delay);
+    if (error != std::errc{} || end != timing.data() + comma || delay > 600000) {
+      REXLOG_ERROR("render capture: delays must be 0..600000 milliseconds");
       return;
     }
+    ++index;
+    std::string one = path;
+    const size_t mark = one.find("%d");
+    if (mark != std::string::npos) one.replace(mark, 2, std::to_string(index));
+    new RenderCapture(drawer, presenter, NbaPathFromUtf8(one), delay);
+    at = comma + 1;
   }
-  new RenderCapture(drawer, presenter, NbaPathFromUtf8(path), delay);
 }

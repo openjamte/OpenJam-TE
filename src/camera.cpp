@@ -27,10 +27,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -143,11 +145,134 @@ std::mutex g_lock;
 std::atomic<int> g_mode{kGame};
 Cam g_free;               // the free camera (guarded by g_lock)
 View g_game;              // the game's gameplay camera, as last seen (guarded)
+View g_written;           // what we last wrote, so it isn't mistaken for the game's camera
+bool g_have_written = false;
 bool g_have_game = false;
 std::atomic<uint32_t> g_replaced{0}, g_mirrored{0};
 
+// The game's camera shader parameters: a table found through the global at 0x82BCFBF0;
+// each entry points at a parameter whose current value is at +76. +0xDC projection,
+// +0xE0 view, +0xE8 camera position (x y z, w kept), +0xEC (view x projection) transposed.
+constexpr uint32_t kParamTable = 0x82BCFBF0;
+
+uint32_t GetU(const uint8_t* p) {
+  uint32_t w;
+  std::memcpy(&w, p, 4);
+  return __builtin_bswap32(w);
+}
+
+uint8_t* Param(uint8_t* base, uint32_t table, uint32_t off) {
+  if (!Readable(base + table + off, 4)) return nullptr;
+  const uint32_t param = GetU(base + table + off);
+  if (param < 0x40000000u || !Readable(base + param + 76, 4)) return nullptr;
+  const uint32_t buf = GetU(base + param + 76);
+  if (buf < 0x40000000u || !Readable(base + buf, 64)) return nullptr;
+  return base + buf;
+}
+
+// The game's camera keeps its state in these parameters, so while we fly it the game's camera
+// is frozen at our view; leaving free mode puts back what it had when we took over (once, on
+// the render thread), and it carries on from there.
+bool g_entered = false;          // guarded by g_lock
+bool g_give_back = false;
+uint8_t g_enter[3][64];
+uint8_t* g_enter_at[3] = {nullptr, nullptr, nullptr};
+
+void GiveBack() {   // with g_lock held, on the render thread
+  if (!g_give_back) return;
+  g_give_back = false;
+  if (!g_entered) return;
+  std::memcpy(g_enter_at[0], g_enter[0], 64);
+  std::memcpy(g_enter_at[1], g_enter[1], 16);
+  std::memcpy(g_enter_at[2], g_enter[2], 64);
+  g_entered = false;
+}
+
+bool g_borrowed = false;        // guarded by g_lock
+uint8_t g_saved[3][64];
+uint8_t* g_saved_at[3] = {nullptr, nullptr, nullptr};
+
+// Our camera into the game's camera parameters (view, position, view x projection).
+void WriteParams(uint8_t* base, const View& ours) {
+  if (!Readable(base + kParamTable, 4)) return;
+  const uint32_t table = GetU(base + kParamTable);
+  if (table < 0x40000000u) return;
+  uint8_t* proj = Param(base, table, 0xDC);
+  uint8_t* view = Param(base, table, 0xE0);
+  uint8_t* eye = Param(base, table, 0xE8);
+  uint8_t* vp = Param(base, table, 0xEC);
+  if (!proj || !view || !eye || !vp) return;
+  View p;
+  p.Load(proj);
+  // The game's camera also reads its own state back from these, so they're borrowed: saved
+  // here, ours written for the scene, and the game's put back when the scene is done
+  // (NbaCameraSceneDone). Saved once per scene - later passes keep the first copy.
+  // NBAJAM_CAMERA_PARAMS (tests): which parameters to write - any of view,eye,vp (default all)
+  // - and NBAJAM_CAMERA_RESTORE=1 to put the game's back at the end of the scene function.
+  static const std::string which = [] { std::string w = NbaEnv("NBAJAM_CAMERA_PARAMS"); return w.empty() ? std::string("view,eye,vp") : w; }();
+  static const bool restore = NbaEnvOn("NBAJAM_CAMERA_RESTORE");
+  if (!g_entered) {                 // the game's own values, from the moment free mode began
+    std::memcpy(g_enter[0], view, 64);
+    std::memcpy(g_enter[1], eye, 16);
+    std::memcpy(g_enter[2], vp, 64);
+    g_enter_at[0] = view; g_enter_at[1] = eye; g_enter_at[2] = vp;
+    g_entered = true;
+  }
+  if (restore && !g_borrowed) {
+    std::memcpy(g_saved[0], view, 64);
+    std::memcpy(g_saved[1], eye, 16);
+    std::memcpy(g_saved[2], vp, 64);
+    g_saved_at[0] = view; g_saved_at[1] = eye; g_saved_at[2] = vp;
+    g_borrowed = true;
+  }
+  if (which.find("view") != std::string::npos) ours.Store(view);
+  const View m = ours * p;
+  if (which.find("vp") != std::string::npos)
+    for (int i = 0; i < 4; ++i)
+      for (int j = 0; j < 4; ++j) PutF(vp + 4 * (i * 4 + j), m.m[j * 4 + i]);   // transposed
+  if (which.find("eye") != std::string::npos) {
+    float e[3];
+    ours.Eye(e);
+    for (int i = 0; i < 3; ++i) PutF(eye + 4 * i, e[i]);
+  }
+}
+
 bool Near(const float a[3], const float b[3], float tol) {
   return std::abs(a[0] - b[0]) < tol && std::abs(a[1] - b[1]) < tol && std::abs(a[2] - b[2]) < tol;
+}
+
+// NBAJAM_CAMERA_SHOTS="ms:dx,dy,dz,dyaw,dpitch;ms:off;..." - for unattended tests: at each
+// time (ms after start) switch to the free camera, placed at the game camera's position moved
+// by (dx, dy, dz) and turned by dyaw / dpitch degrees; "off" hands back to the game camera.
+const uint64_t g_start = NbaNowMs();
+
+struct Shot {
+  uint64_t at;
+  bool off;
+  float d[5];
+};
+
+std::vector<Shot> ParseShots() {
+  std::vector<Shot> out;
+  const std::string text = NbaEnv("NBAJAM_CAMERA_SHOTS");
+  size_t at = 0;
+  while (at < text.size()) {
+    size_t end = text.find(';', at);
+    if (end == std::string::npos) end = text.size();
+    const std::string item = text.substr(at, end - at);
+    at = end + 1;
+    const size_t colon = item.find(':');
+    if (colon == std::string::npos) continue;
+    Shot s{std::strtoull(item.c_str(), nullptr, 10), false, {0, 0, 0, 0, 0}};
+    const std::string rest = item.substr(colon + 1);
+    if (rest == "off") {
+      s.off = true;
+    } else {
+      std::sscanf(rest.c_str(), "%f,%f,%f,%f,%f", &s.d[0], &s.d[1], &s.d[2], &s.d[3], &s.d[4]);
+    }
+    out.push_back(s);
+  }
+  return out;
 }
 
 const std::string& LogMode() {
@@ -193,18 +318,52 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
   float e[3];
   v.Eye(e);
   // The gameplay camera: high above the floor, no roll (its right axis stays level).
-  const bool gameplay = e[1] > 8.0f && std::abs(v.R(1, 0)) < 1e-3f;
+  bool ours_back = false;
+  {
+    std::lock_guard<std::mutex> g(g_lock);
+    if (g_have_written) {
+      float w[3];
+      g_written.Eye(w);
+      ours_back = Near(e, w, 1e-3f) && std::abs(v.R(2, 2) - g_written.R(2, 2)) < 1e-5f &&
+                  std::abs(v.R(0, 2) - g_written.R(0, 2)) < 1e-5f;
+    }
+  }
+  // The gameplay camera: high above the floor, no roll (its right axis stays level) - and
+  // not our own matrix coming back through the parameters we wrote last frame.
+  const bool gameplay = !ours_back && e[1] > 8.0f && std::abs(v.R(1, 0)) < 1e-3f;
   std::lock_guard<std::mutex> g(g_lock);
   if (gameplay) {
     g_game = v;
     g_have_game = true;
+    static const std::vector<Shot> shots = ParseShots();
+    static size_t next = 0;
+    const uint64_t now = NbaNowMs() - g_start;
+    while (next < shots.size() && now >= shots[next].at) {
+      const Shot& s = shots[next++];
+      if (s.off) {
+        g_mode = kGame;
+        g_have_written = false;
+        g_give_back = true;
+      } else {
+        g_free = Cam::FromView(g_game);
+        for (int i = 0; i < 3; ++i) g_free.eye[i] += s.d[i];
+        g_free.yaw += s.d[3] / 57.2958f;
+        g_free.pitch += s.d[4] / 57.2958f;
+        g_mode = kFree;
+      }
+      REXLOG_INFO("camera: shot {} at {} ms ({})", next, now, s.off ? "game camera" : "free camera");
+    }
   }
+  GiveBack();
   if (g_mode.load() != kFree || !g_have_game) return;
   float ge[3];
   g_game.Eye(ge);
   const View ours = g_free.ToView();
-  if (Near(e, ge, 0.05f)) {
+  if (Near(e, ge, 0.05f) || ours_back) {
     ours.Store(p);
+    g_written = ours;
+    g_have_written = true;
+    WriteParams(base, ours);
     ++g_replaced;
     return;
   }
@@ -250,6 +409,7 @@ void NbaCameraUi() {
   if (mode != before) {
     std::lock_guard<std::mutex> g(g_lock);
     if (mode == kFree && g_have_game) g_free = Cam::FromView(g_game);   // start where the game's camera is
+    if (mode == kGame) { g_have_written = false; g_give_back = true; }
     g_mode = mode;
   }
   std::lock_guard<std::mutex> g(g_lock);
@@ -267,4 +427,14 @@ void NbaCameraUi() {
   } else {
     ImGui::TextDisabled("(no gameplay camera seen yet - start a match)");
   }
+}
+
+void NbaCameraSceneDone(PPCRegister& r1) {
+  (void)r1;
+  std::lock_guard<std::mutex> g(g_lock);
+  if (!g_borrowed) return;
+  std::memcpy(g_saved_at[0], g_saved[0], 64);
+  std::memcpy(g_saved_at[1], g_saved[1], 16);
+  std::memcpy(g_saved_at[2], g_saved[2], 64);
+  g_borrowed = false;
 }

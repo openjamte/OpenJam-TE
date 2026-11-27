@@ -10,6 +10,10 @@ struct ImGuiIO;
 // pass copies its view matrix from renderer+656 (r30) into the pass record (r28+160).
 void NbaCameraPass(PPCRegister& r28, PPCRegister& r30);
 
+// Mid-asm hook at loc_82819328, the end of sub_82818F00 (draw the scene): give the game its
+// own camera parameters back once the scene has been drawn with ours.
+void NbaCameraSceneDone(PPCRegister& r1);
+
 // From the live tweaks overlay: keyboard / mouse every frame, and the panel's controls.
 void NbaCameraInput(ImGuiIO& io);
 void NbaCameraUi();
