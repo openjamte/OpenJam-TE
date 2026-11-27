@@ -146,6 +146,7 @@ std::atomic<int> g_mode{kGame};
 Cam g_free;               // the free camera (guarded by g_lock)
 View g_game;              // the game's gameplay camera, as last seen (guarded)
 View g_written;           // what we last wrote, so it isn't mistaken for the game's camera
+View g_param_last;        // what we last wrote into the view parameter
 bool g_have_written = false;
 bool g_have_game = false;
 std::atomic<uint32_t> g_replaced{0}, g_mirrored{0};
@@ -221,6 +222,17 @@ void WriteParams(uint8_t* base, const View& ours) {
   // - and NBAJAM_CAMERA_RESTORE=1 to put the game's back at the end of the scene function.
   static const std::string which = [] { std::string w = NbaEnv("NBAJAM_CAMERA_PARAMS"); return w.empty() ? std::string("view,eye,vp") : w; }();
   static const bool restore = NbaEnvOn("NBAJAM_CAMERA_RESTORE");
+  {
+    // The game writes its live camera here every frame; whatever isn't our own last write is
+    // the game's camera now (so handing back, and "back to the game camera", use where it is).
+    View cur;
+    cur.Load(view);
+    if (cur.Plausible() && std::memcmp(cur.m, g_param_last.m, sizeof(cur.m)) != 0) {
+      float ce[3];
+      cur.Eye(ce);
+      if (ce[1] > 8.0f && std::abs(cur.R(1, 0)) < 1e-3f) g_game = cur;
+    }
+  }
   if (!g_entered) {                 // the game's own values, from the moment free mode began
     std::memcpy(g_enter[0], view, 64);
     std::memcpy(g_enter[1], eye, 16);
@@ -236,7 +248,10 @@ void WriteParams(uint8_t* base, const View& ours) {
     g_saved_at[0] = view; g_saved_at[1] = eye; g_saved_at[2] = vp;
     g_borrowed = true;
   }
-  if (which.find("view") != std::string::npos) ours.Store(view);
+  if (which.find("view") != std::string::npos) {
+    ours.Store(view);
+    g_param_last.Load(view);       // exactly the bytes now in the parameter
+  }
   const View m = ours * p;
   if (which.find("vp") != std::string::npos)
     for (int i = 0; i < 4; ++i)
@@ -346,6 +361,8 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
   if (gameplay) {
     g_game = v;
     g_have_game = true;
+  }
+  if (g_have_game) {
     static const std::vector<Shot> shots = ParseShots();
     static size_t next = 0;
     const uint64_t now = NbaNowMs() - g_start;
@@ -367,6 +384,27 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
     }
   }
   GiveBack();
+  if (LogMode() == "trace") {     // once a second: what the hook sees and decides
+    static uint64_t last = 0;
+    const uint64_t now = NbaNowMs();
+    if (now - last > 1000) {
+      last = now;
+      float ge[3] = {0, 0, 0}, pe[3] = {0, 0, 0};
+      if (g_have_game) g_game.Eye(ge);
+      if (Readable(base + kParamTable, 4)) {
+        const uint32_t table = GetU(base + kParamTable);
+        if (uint8_t* vp = table >= 0x40000000u ? Param(base, table, 0xE0) : nullptr) {
+          View pv;
+          pv.Load(vp);
+          pv.Eye(pe);
+        }
+      }
+      REXLOG_INFO("camera trace: mode {} renderer 0x{:08X} pass eye ({:.1f} {:.1f} {:.1f}) game ({:.1f} {:.1f} {:.1f}) "
+                  "view param ({:.1f} {:.1f} {:.1f}) ours_back {} gameplay {} replaced {} entered {}",
+                  g_mode.load(), renderer, e[0], e[1], e[2], ge[0], ge[1], ge[2], pe[0], pe[1], pe[2],
+                  ours_back, gameplay, g_replaced.load(), g_entered);
+    }
+  }
   if (g_mode.load() != kFree || !g_have_game) return;
   float ge[3];
   g_game.Eye(ge);
