@@ -173,10 +173,11 @@ uint8_t* Param(uint8_t* base, uint32_t table, uint32_t off) {
 // The game's camera keeps its state in these parameters, so while we fly it the game's camera
 // is frozen at our view; leaving free mode puts back what it had when we took over (once, on
 // the render thread), and it carries on from there.
+float g_fov = 0.0f;              // free camera's horizontal field of view in degrees; 0 = the game's
 bool g_entered = false;          // guarded by g_lock
 bool g_give_back = false;
-uint8_t g_enter[3][64];
-uint8_t* g_enter_at[3] = {nullptr, nullptr, nullptr};
+uint8_t g_enter[4][64];
+uint8_t* g_enter_at[4] = {nullptr, nullptr, nullptr, nullptr};
 
 void GiveBack() {   // with g_lock held, on the render thread
   if (!g_give_back) return;
@@ -185,6 +186,7 @@ void GiveBack() {   // with g_lock held, on the render thread
   std::memcpy(g_enter_at[0], g_enter[0], 64);
   std::memcpy(g_enter_at[1], g_enter[1], 16);
   std::memcpy(g_enter_at[2], g_enter[2], 64);
+  if (g_enter_at[3]) std::memcpy(g_enter_at[3], g_enter[3], 64);
   g_entered = false;
 }
 
@@ -203,7 +205,15 @@ void WriteParams(uint8_t* base, const View& ours) {
   uint8_t* vp = Param(base, table, 0xEC);
   if (!proj || !view || !eye || !vp) return;
   View p;
-  p.Load(proj);
+  p.Load(g_entered ? g_enter[3] : proj);   // the game's own lens, as it was when we took over
+  if (g_fov > 1.0f && p.m[0] > 0.0f) {
+    // horizontal scale = 1 / tan(fov / 2); the vertical keeps the game's aspect ratio
+    const float sx = 1.0f / std::tan(g_fov * 0.5f / 57.2958f);
+    const float aspect = p.m[5] / p.m[0];
+    p.m[0] = sx;
+    p.m[5] = sx * aspect;
+  }
+  p.Store(proj);
   // The game's camera also reads its own state back from these, so they're borrowed: saved
   // here, ours written for the scene, and the game's put back when the scene is done
   // (NbaCameraSceneDone). Saved once per scene - later passes keep the first copy.
@@ -215,7 +225,8 @@ void WriteParams(uint8_t* base, const View& ours) {
     std::memcpy(g_enter[0], view, 64);
     std::memcpy(g_enter[1], eye, 16);
     std::memcpy(g_enter[2], vp, 64);
-    g_enter_at[0] = view; g_enter_at[1] = eye; g_enter_at[2] = vp;
+    std::memcpy(g_enter[3], proj, 64);
+    g_enter_at[0] = view; g_enter_at[1] = eye; g_enter_at[2] = vp; g_enter_at[3] = proj;
     g_entered = true;
   }
   if (restore && !g_borrowed) {
@@ -249,7 +260,7 @@ const uint64_t g_start = NbaNowMs();
 struct Shot {
   uint64_t at;
   bool off;
-  float d[5];
+  float d[6];    // dx dy dz dyaw dpitch [field of view in degrees, 0 = the game's]
 };
 
 std::vector<Shot> ParseShots() {
@@ -263,12 +274,12 @@ std::vector<Shot> ParseShots() {
     at = end + 1;
     const size_t colon = item.find(':');
     if (colon == std::string::npos) continue;
-    Shot s{std::strtoull(item.c_str(), nullptr, 10), false, {0, 0, 0, 0, 0}};
+    Shot s{std::strtoull(item.c_str(), nullptr, 10), false, {0, 0, 0, 0, 0, 0}};
     const std::string rest = item.substr(colon + 1);
     if (rest == "off") {
       s.off = true;
     } else {
-      std::sscanf(rest.c_str(), "%f,%f,%f,%f,%f", &s.d[0], &s.d[1], &s.d[2], &s.d[3], &s.d[4]);
+      std::sscanf(rest.c_str(), "%f,%f,%f,%f,%f,%f", &s.d[0], &s.d[1], &s.d[2], &s.d[3], &s.d[4], &s.d[5]);
     }
     out.push_back(s);
   }
@@ -349,6 +360,7 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
         for (int i = 0; i < 3; ++i) g_free.eye[i] += s.d[i];
         g_free.yaw += s.d[3] / 57.2958f;
         g_free.pitch += s.d[4] / 57.2958f;
+        g_fov = s.d[5];
         g_mode = kFree;
       }
       REXLOG_INFO("camera: shot {} at {} ms ({})", next, now, s.off ? "game camera" : "free camera");
@@ -418,6 +430,7 @@ void NbaCameraUi() {
     ImGui::TextDisabled("right mouse drag to look");
     ImGui::Text("eye %.1f %.1f %.1f  yaw %.0f  pitch %.0f", g_free.eye[0], g_free.eye[1], g_free.eye[2],
                 g_free.yaw * 57.2958f, g_free.pitch * 57.2958f);
+    ImGui::SliderFloat("field of view", &g_fov, 0.0f, 110.0f, g_fov < 1.0f ? "game's" : "%.0f deg");
     if (ImGui::Button("Back to where the game camera is") && g_have_game) g_free = Cam::FromView(g_game);
     ImGui::TextDisabled("passes replaced %u, reflections %u", g_replaced.load(), g_mirrored.load());
   } else if (g_have_game) {
