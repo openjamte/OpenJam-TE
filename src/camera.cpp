@@ -1,0 +1,270 @@
+// NBA JAM: On Fire Edition - in-game camera control.
+//
+// Every render pass set up by sub_8280AF58 copies its view matrix from renderer+656 (r30) into
+// the pass record, from where it goes to the shaders. The matrix is row-major, row-vector
+// convention, big-endian floats: column 0 = camera right, 1 = up, 2 = back (the camera looks
+// down -z), row 3 = translation; the eye is -t * R^T. Hooking just before the copy, we
+// replace it:
+//
+// - the gameplay camera's passes (eye where the game's camera is) get our camera;
+// - passes that draw its mirror image (floor reflections: eye at -y) get the same change
+//   through their mirror transform: V' = V * inverse(V_game) * V_ours;
+// - anything else (shadows, menus, portraits) is left alone.
+//
+// The free camera is flown from the live tweaks overlay (F10 panel): numpad 8/5/4/6 move,
+// 7/9 down/up, Shift faster, right mouse drag to look. NBAJAM_CAMERA=log logs the passes.
+
+#include "camera.h"
+#include "guest_base.h"
+#include "host.h"
+
+#include <imgui.h>
+#include <rex/logging.h>
+#include <windows.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+namespace {
+
+bool Readable(const void* p, size_t n) {
+  MEMORY_BASIC_INFORMATION mbi{};
+  if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
+  if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
+  return reinterpret_cast<const uint8_t*>(p) + n <=
+         reinterpret_cast<const uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+}
+
+float GetF(const uint8_t* p) {
+  uint32_t w;
+  std::memcpy(&w, p, 4);
+  w = __builtin_bswap32(w);
+  float f;
+  std::memcpy(&f, &w, 4);
+  return f;
+}
+
+void PutF(uint8_t* p, float f) {
+  uint32_t w;
+  std::memcpy(&w, &f, 4);
+  w = __builtin_bswap32(w);
+  std::memcpy(p, &w, 4);
+}
+
+struct View {
+  float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  void Load(const uint8_t* p) { for (int i = 0; i < 16; ++i) m[i] = GetF(p + 4 * i); }
+  void Store(uint8_t* p) const { for (int i = 0; i < 16; ++i) PutF(p + 4 * i, m[i]); }
+  float R(int r, int c) const { return m[r * 4 + c]; }
+  bool Plausible() const {
+    if (std::abs(m[3]) > 1e-3f || std::abs(m[7]) > 1e-3f || std::abs(m[11]) > 1e-3f) return false;
+    if (std::abs(m[15] - 1.0f) > 1e-3f) return false;
+    for (int r = 0; r < 3; ++r) {
+      const float n = R(r, 0) * R(r, 0) + R(r, 1) * R(r, 1) + R(r, 2) * R(r, 2);
+      if (!(std::abs(n - 1.0f) < 1e-2f)) return false;
+    }
+    return true;
+  }
+  void Eye(float e[3]) const {
+    for (int i = 0; i < 3; ++i) e[i] = -(m[12] * R(i, 0) + m[13] * R(i, 1) + m[14] * R(i, 2));
+  }
+  // Inverse of a rigid view: [R 0; t 1]^-1 = [R^T 0; -t R^T 1].
+  View Inverse() const {
+    View o;
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j) o.m[i * 4 + j] = R(j, i);
+    float e[3];
+    Eye(e);
+    o.m[12] = e[0]; o.m[13] = e[1]; o.m[14] = e[2];
+    o.m[3] = o.m[7] = o.m[11] = 0; o.m[15] = 1;
+    return o;
+  }
+  View operator*(const View& b) const {
+    View o;
+    for (int i = 0; i < 4; ++i)
+      for (int j = 0; j < 4; ++j) {
+        float s = 0;
+        for (int k = 0; k < 4; ++k) s += m[i * 4 + k] * b.m[k * 4 + j];
+        o.m[i * 4 + j] = s;
+      }
+    return o;
+  }
+};
+
+// A camera as eye + yaw (about y; 0 looks down +z) + pitch (up positive).
+struct Cam {
+  float eye[3] = {0, 26, 89};
+  float yaw = 3.14159265f, pitch = -0.22f;
+  void Forward(float f[3]) const {
+    f[0] = std::sin(yaw) * std::cos(pitch);
+    f[1] = std::sin(pitch);
+    f[2] = std::cos(yaw) * std::cos(pitch);
+  }
+  View ToView() const {
+    float f[3];
+    Forward(f);
+    const float back[3] = {-f[0], -f[1], -f[2]};
+    // right = up_world x back, up = back x right
+    float right[3] = {back[2], 0.0f, -back[0]};
+    const float rn = std::sqrt(right[0] * right[0] + right[2] * right[2]);
+    right[0] /= rn; right[2] /= rn;
+    const float up[3] = {back[1] * right[2] - back[2] * right[1], back[2] * right[0] - back[0] * right[2],
+                         back[0] * right[1] - back[1] * right[0]};
+    const float* axis[3] = {right, up, back};
+    View v;
+    for (int j = 0; j < 3; ++j) {
+      for (int i = 0; i < 3; ++i) v.m[i * 4 + j] = axis[j][i];
+      v.m[12 + j] = -(eye[0] * axis[j][0] + eye[1] * axis[j][1] + eye[2] * axis[j][2]);
+    }
+    v.m[3] = v.m[7] = v.m[11] = 0;
+    v.m[15] = 1;
+    return v;
+  }
+  static Cam FromView(const View& v) {
+    Cam c;
+    v.Eye(c.eye);
+    const float f[3] = {-v.R(0, 2), -v.R(1, 2), -v.R(2, 2)};
+    c.pitch = std::asin(std::fmax(-1.0f, std::fmin(1.0f, f[1])));
+    c.yaw = std::atan2(f[0], f[2]);
+    return c;
+  }
+};
+
+enum Mode { kGame = 0, kFree = 1 };
+
+std::mutex g_lock;
+std::atomic<int> g_mode{kGame};
+Cam g_free;               // the free camera (guarded by g_lock)
+View g_game;              // the game's gameplay camera, as last seen (guarded)
+bool g_have_game = false;
+std::atomic<uint32_t> g_replaced{0}, g_mirrored{0};
+
+bool Near(const float a[3], const float b[3], float tol) {
+  return std::abs(a[0] - b[0]) < tol && std::abs(a[1] - b[1]) < tol && std::abs(a[2] - b[2]) < tol;
+}
+
+const std::string& LogMode() {
+  static const std::string mode = NbaEnv("NBAJAM_CAMERA");
+  return mode;
+}
+
+void Log(uint32_t renderer, const View& v) {
+  static std::mutex lock;
+  static std::unordered_map<uint32_t, uint32_t> calls;
+  static auto last = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> g(lock);
+  ++calls[renderer];
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last < std::chrono::seconds(2)) return;
+  last = now;
+  float e[3];
+  v.Eye(e);
+  std::string list;
+  for (const auto& [r, n] : calls) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), " 0x%08X:%u", r, n);
+    list += buf;
+  }
+  REXLOG_INFO("camera: renderers (calls in 2 s):{} | this one 0x{:08X} eye ({:.2f}, {:.2f}, {:.2f})", list,
+              renderer, e[0], e[1], e[2]);
+  calls.clear();
+}
+
+}  // namespace
+
+void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
+  (void)r28;
+  uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+  const uint32_t renderer = r30.u32;
+  uint8_t* p = base + renderer + 656;
+  if (!renderer || !Readable(p, 64)) return;
+  View v;
+  v.Load(p);
+  if (!v.Plausible()) return;
+  if (LogMode() == "log") Log(renderer, v);
+
+  float e[3];
+  v.Eye(e);
+  // The gameplay camera: high above the floor, no roll (its right axis stays level).
+  const bool gameplay = e[1] > 8.0f && std::abs(v.R(1, 0)) < 1e-3f;
+  std::lock_guard<std::mutex> g(g_lock);
+  if (gameplay) {
+    g_game = v;
+    g_have_game = true;
+  }
+  if (g_mode.load() != kFree || !g_have_game) return;
+  float ge[3];
+  g_game.Eye(ge);
+  const View ours = g_free.ToView();
+  if (Near(e, ge, 0.05f)) {
+    ours.Store(p);
+    ++g_replaced;
+    return;
+  }
+  const float mirror[3] = {ge[0], -ge[1], ge[2]};
+  if (Near(e, mirror, 0.5f)) {
+    (v * g_game.Inverse() * ours).Store(p);
+    ++g_mirrored;
+  }
+}
+
+void NbaCameraInput(ImGuiIO& io) {
+  if (g_mode.load() != kFree) return;
+  std::lock_guard<std::mutex> g(g_lock);
+  Cam& c = g_free;
+  const float dt = std::fmin(io.DeltaTime, 0.1f);
+  const float speed = (io.KeyShift ? 60.0f : 18.0f) * dt;
+  float f[3];
+  c.Forward(f);
+  const float right[3] = {-f[2], 0.0f, f[0]};
+  const float rn = std::sqrt(right[0] * right[0] + right[2] * right[2]) + 1e-6f;
+  float move[3] = {0, 0, 0};
+  auto add = [&](const float* d, float s) { for (int i = 0; i < 3; ++i) move[i] += d[i] * s; };
+  if (ImGui::IsKeyDown(ImGuiKey_Keypad8)) add(f, 1);
+  if (ImGui::IsKeyDown(ImGuiKey_Keypad5) || ImGui::IsKeyDown(ImGuiKey_Keypad2)) add(f, -1);
+  if (ImGui::IsKeyDown(ImGuiKey_Keypad6)) add(right, 1 / rn);
+  if (ImGui::IsKeyDown(ImGuiKey_Keypad4)) add(right, -1 / rn);
+  if (ImGui::IsKeyDown(ImGuiKey_Keypad9)) move[1] += 1;
+  if (ImGui::IsKeyDown(ImGuiKey_Keypad7)) move[1] -= 1;
+  for (int i = 0; i < 3; ++i) c.eye[i] += move[i] * speed;
+  // look: right mouse drag anywhere outside the panel
+  if (ImGui::IsMouseDown(ImGuiMouseButton_Right) && !io.WantCaptureMouse) {
+    c.yaw -= io.MouseDelta.x * 0.005f;
+    c.pitch = std::fmax(-1.5f, std::fmin(1.5f, c.pitch - io.MouseDelta.y * 0.005f));
+  }
+}
+
+void NbaCameraUi() {
+  int mode = g_mode.load();
+  const int before = mode;
+  ImGui::RadioButton("Game camera", &mode, kGame);
+  ImGui::SameLine();
+  ImGui::RadioButton("Free camera", &mode, kFree);
+  if (mode != before) {
+    std::lock_guard<std::mutex> g(g_lock);
+    if (mode == kFree && g_have_game) g_free = Cam::FromView(g_game);   // start where the game's camera is
+    g_mode = mode;
+  }
+  std::lock_guard<std::mutex> g(g_lock);
+  if (mode == kFree) {
+    ImGui::TextDisabled("numpad 8/5/4/6 move, 7/9 down/up, Shift faster,");
+    ImGui::TextDisabled("right mouse drag to look");
+    ImGui::Text("eye %.1f %.1f %.1f  yaw %.0f  pitch %.0f", g_free.eye[0], g_free.eye[1], g_free.eye[2],
+                g_free.yaw * 57.2958f, g_free.pitch * 57.2958f);
+    if (ImGui::Button("Back to where the game camera is") && g_have_game) g_free = Cam::FromView(g_game);
+    ImGui::TextDisabled("passes replaced %u, reflections %u", g_replaced.load(), g_mirrored.load());
+  } else if (g_have_game) {
+    float e[3];
+    g_game.Eye(e);
+    ImGui::TextDisabled("game camera at %.1f %.1f %.1f", e[0], e[1], e[2]);
+  } else {
+    ImGui::TextDisabled("(no gameplay camera seen yet - start a match)");
+  }
+}

@@ -249,3 +249,10 @@ registers = ["r3", "r31"]
 address = 0x82906DC4
 name = "NbaAnimRecordD"
 registers = ["r3", "r31"]
+
+# In-game camera (src/camera.cpp): a render pass's set-up, just before it copies its view
+# matrix from renderer+656 (r30) into the pass record (r28+160).
+[[midasm_hook]]
+address = 0x8280B740
+name = "NbaCameraPass"
+registers = ["r28", "r30"]

@@ -1,0 +1,15 @@
+// NBA JAM: On Fire Edition - in-game camera control. See camera.cpp.
+
+#pragma once
+
+#include <rex/ppc/context.h>
+
+struct ImGuiIO;
+
+// Mid-asm hook at loc_8280B740 in sub_8280AF58 (a render pass's set-up), just before the
+// pass copies its view matrix from renderer+656 (r30) into the pass record (r28+160).
+void NbaCameraPass(PPCRegister& r28, PPCRegister& r30);
+
+// From the live tweaks overlay: keyboard / mouse every frame, and the panel's controls.
+void NbaCameraInput(ImGuiIO& io);
+void NbaCameraUi();

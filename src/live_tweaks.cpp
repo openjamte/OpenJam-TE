@@ -21,6 +21,7 @@
 // match (the multiplier with the next launch).
 
 #include "live_tweaks.h"
+#include "camera.h"
 
 #include "guest_base.h"
 
@@ -188,6 +189,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     }
     Collect();
     if (animating_) Animate(io.DeltaTime);
+    NbaCameraInput(io);   // the free camera flies with the panel open or closed
     if (!open_) return;
 
     ImGui::SetNextWindowSize(ImVec2(380, 0), ImGuiCond_FirstUseEver);
@@ -196,6 +198,8 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
       ImGui::End();
       return;
     }
+    ImGui::SeparatorText("Camera");
+    NbaCameraUi();
     Players();
     ImGui::SeparatorText("Head size");
     Heads();

@@ -50,6 +50,7 @@ set(NBAJAMOFE_SOURCES
     src/live_tweaks.cpp
     src/autosave_notice.cpp
     src/anim_probe.cpp
+    src/camera.cpp
     src/host_pad.cpp
     src/window_title.cpp
     src/config_repair.cpp
