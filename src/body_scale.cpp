@@ -14,6 +14,7 @@
 #include <rex/logging.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -98,13 +99,41 @@ int Apply(const char* dof, float value) {   // with g_lock held
   return n;
 }
 
+// Feet scale around the ankle, which stands 0.65 above the floor in the rest pose: a foot k
+// times bigger puts its sole (k - 1) * 0.65 under the court. The ankle's offset down the shin
+// (<foot>.t, x; no animation touches it) is shortened by that much so big shoes stand on the
+// floor (approximate when the foot is tilted, e.g. on tiptoe).
+constexpr float kAnkleHeight = 0.65f;
+int LiftAnkles(float feet) {   // with g_lock held
+  static std::map<std::pair<uint32_t, uint32_t>, float> rest;   // the shin offsets as the game set them
+  uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+  int n = 0;
+  for (const char* dof : {"LeftFoot.t", "RightFoot.t"}) {
+    const auto it = g_slots.find(dof);
+    if (it == g_slots.end()) continue;
+    for (const auto& slot : it->second) {
+      const uint32_t values = Readable(base + slot.first + 64, 4) ? GetU(base + slot.first + 64) : 0;
+      uint8_t* p = base + values + 16 * slot.second;
+      if (values < 0x40000000u || !Readable(p, 16)) continue;
+      auto r = rest.find(slot);
+      if (r == rest.end()) r = rest.emplace(slot, GetF(p)).first;
+      const float lift = feet > 1.0f ? (feet - 1.0f) * kAnkleHeight : 0.0f;
+      PutF(p, std::max(r->second * 0.4f, r->second - lift));
+      ++n;
+    }
+  }
+  return n;
+}
+
 }  // namespace
 
 void NbaBodyRecord(uint32_t self, uint32_t index, const char* name) {
   // "StaticRig.LeftFoot.s" -> "LeftFoot.s"
   const char* dot = std::strchr(name, '.');
   const std::string key = dot ? dot + 1 : name;
-  if (key.size() < 2 || key.compare(key.size() - 2, 2, ".s") != 0) return;
+  const bool scale = key.size() > 2 && key.compare(key.size() - 2, 2, ".s") == 0;
+  const bool ankle = key == "LeftFoot.t" || key == "RightFoot.t";   // see LiftAnkles
+  if (!scale && !ankle) return;
   std::lock_guard<std::mutex> g(g_lock);
   auto& v = g_slots[key];
   for (const auto& s : v)
@@ -156,6 +185,7 @@ void NbaBodyTick() {
       part.value = value;
       int n = 0;
       for (const char* d : part.dofs) n += Apply(d, value);
+      if (&part == &Parts()[0]) LiftAnkles(value);
       REXLOG_INFO("body scale: {} = {:.2f} ({} slots)", part.label, value, n);
     }
   }
@@ -172,6 +202,7 @@ void NbaBodyUi() {
     ImGui::PushID(part.label);
     if (ImGui::SliderFloat(part.label, &part.value, 0.3f, 3.0f, "%.2fx")) {
       for (const char* d : part.dofs) Apply(d, part.value);
+      if (&part == &Parts()[0]) LiftAnkles(part.value);
       any_changed = true;
     }
     ImGui::PopID();
@@ -181,6 +212,7 @@ void NbaBodyUi() {
       part.value = 1.0f;
       for (const char* d : part.dofs) Apply(d, 1.0f);
     }
+    LiftAnkles(1.0f);
   }
   ImGui::TextDisabled("Shows on players created after the change (the next match).");
   (void)any_changed;
