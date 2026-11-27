@@ -263,3 +263,9 @@ registers = ["r28", "r30"]
 address = 0x82819328
 name = "NbaCameraSceneDone"
 registers = ["r1"]
+
+# Rig set-up: sub_82307BF0(this, index, name, value) stores one default value (NBAJAM_RIG_DUMP).
+[[midasm_hook]]
+address = 0x82307BF0
+name = "NbaRigDefault"
+registers = ["r3", "r4", "r5"]

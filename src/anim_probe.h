@@ -31,3 +31,6 @@ void NbaAnimRecordA(PPCRegister& r3, PPCRegister& r31);
 void NbaAnimRecordB(PPCRegister& r3, PPCRegister& r31);
 void NbaAnimRecordC(PPCRegister& r3, PPCRegister& r31);
 void NbaAnimRecordD(PPCRegister& r3, PPCRegister& r31);
+
+// Hook at the entry of sub_82307BF0 (rig set-up stores a default value): NBAJAM_RIG_DUMP.
+void NbaRigDefault(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5);

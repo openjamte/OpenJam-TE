@@ -5,6 +5,7 @@
 // which run every frame and what they are given. Off unless the variable is set.
 
 #include "anim_probe.h"
+#include "body_scale.h"
 
 #include "guest_base.h"
 #include "host.h"
@@ -541,3 +542,29 @@ void NbaAnimProbe_828BF970(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PP
   NbaAnimProbe(8, r3, r4, r5, r6, r7);
 }
 PROBE(9, 828BF0A8)
+
+// NBAJAM_RIG_DUMP=1: log every default value the rig set-up stores (sub_82307BF0(this, index,
+// name, value in v1)): which slot of the defaults array (this+64, 16 bytes each) holds which
+// DOF. Written to rig_dump.txt beside the exe.
+void NbaRigDefault(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5) {
+  uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+  char name[96] = {0};
+  if (r5.u32 && Readable(base + r5.u32, 1)) {
+    for (int i = 0; i < 95 && Readable(base + r5.u32 + i, 1); ++i) {
+      name[i] = char(base[r5.u32 + i]);
+      if (!name[i]) break;
+    }
+  }
+  NbaBodyRecord(r3.u32, r4.u32, name);   // body-part scaling (F10 panel)
+  static const bool on = NbaEnvOn("NBAJAM_RIG_DUMP");
+  if (!on) return;
+  static std::mutex lock;
+  static FILE* f = nullptr;
+  std::lock_guard<std::mutex> g(lock);
+  if (!f) {
+    f = std::fopen((NbaExeDir() / "rig_dump.txt").string().c_str(), "w");
+    if (!f) return;
+  }
+  std::fprintf(f, "this=%08X index=%u name=%s\n", r3.u32, r4.u32, name);
+  std::fflush(f);
+}

@@ -1,0 +1,14 @@
+// NBA JAM: On Fire Edition - body-part scaling. See body_scale.cpp.
+
+#pragma once
+
+#include <cstdint>
+
+// From the rig set-up hook (sub_82307BF0): one default value stored at (this, index) for DOF name.
+void NbaBodyRecord(uint32_t self, uint32_t index, const char* name);
+
+// Every overlay frame: applies NBAJAM_BODY once the rig is set up.
+void NbaBodyTick();
+
+// The F10 panel's "Body parts" section.
+void NbaBodyUi();

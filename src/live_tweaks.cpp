@@ -22,6 +22,7 @@
 
 #include "live_tweaks.h"
 #include "camera.h"
+#include "body_scale.h"
 
 #include "guest_base.h"
 
@@ -190,6 +191,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     Collect();
     if (animating_) Animate(io.DeltaTime);
     NbaCameraInput(io);   // the free camera flies with the panel open or closed
+    NbaBodyTick();
     if (!open_) return;
 
     ImGui::SetNextWindowSize(ImVec2(380, 0), ImGuiCond_FirstUseEver);
@@ -201,6 +203,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     ImGui::SeparatorText("Camera");
     NbaCameraUi();
     Players();
+    if (ImGui::CollapsingHeader("Body parts")) NbaBodyUi();
     ImGui::SeparatorText("Head size");
     Heads();
     ImGui::SeparatorText("Animate");
