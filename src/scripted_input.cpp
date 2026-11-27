@@ -35,7 +35,8 @@
 // the previous step, the button is held for NBAJAM_INPUT_HOLD ms (default
 // 150), and then the next step's delay begins. WAIT presses nothing.
 //
-// Buttons: A B X Y START BACK LB RB LT RT UP DOWN LEFT RIGHT WAIT.
+// Buttons: A B X Y START BACK LB RB LT RT UP DOWN LEFT RIGHT WAIT, and the left stick
+// pushed all the way: LSL LSR LSU LSD (left, right, up, down).
 // Join them with '+' to hold several at once, as in LT+Y.
 //
 // The title screen does not listen for START until roughly fifteen seconds
@@ -62,7 +63,16 @@
 
 #include <rex/logging.h>
 
+#include <atomic>
+
 namespace {
+
+// The left stick of the pad the game is listening to (the real one, or the script's), for the
+// camera's "your player" follow. -32768..32767, up positive.
+std::atomic<int> g_stick_x{0}, g_stick_y{0};
+
+int16_t GetS16(const uint8_t* p) { return int16_t(uint16_t(p[0]) << 8 | p[1]); }
+void PutS16(uint8_t* p, int v) { p[0] = uint8_t(uint16_t(v) >> 8); p[1] = uint8_t(v); }
 
 // The XINPUT_STATE the game passes sits at r1+208, so wButtons - the first
 // field of the gamepad, after the packet number - is at r1+212. The game
@@ -93,6 +103,7 @@ struct Step {
   uint64_t press_at = 0;   // ms since the first poll
   uint64_t release_at = 0;
   uint16_t bits = 0;
+  int lx = 0, ly = 0;   // left stick
   std::string name;
 };
 
@@ -168,6 +179,7 @@ void Parse() {
     // A step can hold more than one button at once, joined with '+', because
     // some things are deliberately two-button - BACK+Y swaps the mod.
     uint16_t bits = 0;
+    int lx = 0, ly = 0;
     bool known = true;
     for (size_t at = 0; at <= name.size() && known;) {
       const size_t plus = name.find('+', at);
@@ -175,6 +187,13 @@ void Parse() {
           name.substr(at, plus == std::string::npos ? std::string::npos : plus - at);
       at = (plus == std::string::npos) ? name.size() + 1 : plus + 1;
       if (one.empty()) continue;
+      if (one == "LSL" || one == "LSR" || one == "LSU" || one == "LSD") {
+        if (one == "LSL") lx = -32000;
+        if (one == "LSR") lx = 32000;
+        if (one == "LSU") ly = 32000;
+        if (one == "LSD") ly = -32000;
+        continue;
+      }
       bool hit = false;
       for (const auto& b : kButtons) {
         if (one == b.name) {
@@ -192,7 +211,7 @@ void Parse() {
       continue;
     }
     clock += delay;
-    g_steps.push_back({clock, clock + hold, bits, name});
+    g_steps.push_back({clock, clock + hold, bits, lx, ly, name});
     clock += hold;
   }
   g_active = !g_steps.empty();
@@ -256,6 +275,8 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
       REXLOG_INFO("pad {} is the one the chooser listens to", which);
     }
     if (present && r26.u32 == which) {
+      g_stick_x = GetS16(st + 8);
+      g_stick_y = GetS16(st + 10);
       if (NbaModPickerPad(uint16_t(st[4] << 8 | st[5]), st[6])) {
         Silence(st);
       }
@@ -295,11 +316,14 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
   }
 
   uint16_t inject = 0;
+  int lx = 0, ly = 0;
   int index = -1;
   for (size_t i = 0; i < g_steps.size(); ++i) {
     const Step& s = g_steps[i];
     if (t >= s.press_at && t < s.release_at) {
       inject |= s.bits;
+      if (s.lx) lx = s.lx;
+      if (s.ly) ly = s.ly;
       index = int(i);
     }
   }
@@ -315,10 +339,11 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
   // Present a connected pad whether or not one exists. Everything is big
   // endian: XINPUT_STATE is dwPacketNumber then XINPUT_GAMEPAD, which is
   // wButtons, two triggers, and four thumb axes.
-  static uint16_t last_buttons = 0xFFFF;
+  static uint64_t last_buttons = ~0ull;   // buttons and the left stick: a new packet when either changes
   static uint32_t packet = 0;
-  if (inject != last_buttons) {
-    last_buttons = inject;
+  const uint64_t state_now = uint64_t(inject) << 32 | uint64_t(uint16_t(lx)) << 16 | uint16_t(ly);
+  if (state_now != last_buttons) {
+    last_buttons = state_now;
     ++packet;
   }
 
@@ -331,7 +356,11 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
                                                 kFakeRightTrigger));
   st[4] = uint8_t(wbuttons >> 8);
   st[5] = uint8_t(wbuttons);
-  std::memset(st + 6, 0, 10);   // both sticks centred
+  std::memset(st + 6, 0, 10);   // both sticks centred, unless a step pushes the left one
+  PutS16(st + 8, lx);
+  PutS16(st + 10, ly);
+  g_stick_x = lx;
+  g_stick_y = ly;
   if (inject & kFakeLeftTrigger) st[6] = 0xFF;
   if (inject & kFakeRightTrigger) st[7] = 0xFF;
   // A test can ask for the left trigger to be held down for the whole run.
@@ -346,6 +375,10 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
   uint8_t* first = reinterpret_cast<uint8_t*>(NbaGuestBase() + r1.u32 + 96);
   first[6] = (std::max)(first[6], st[6]);
   first[7] = (std::max)(first[7], st[7]);
+  if (lx || ly) {   // the sticks are read from the first copy too
+    PutS16(first + 8, lx);
+    PutS16(first + 10, ly);
+  }
 
   r3.u32 = 0;   // ERROR_SUCCESS: tell the game the pad is there
   // A script drives the mod picker as a person would, which is what makes it
@@ -353,4 +386,9 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
   if (NbaModPickerPad(wbuttons, st[6])) {
     Silence(st);
   }
+}
+
+void NbaPadLeftStick(float* x, float* y) {
+  *x = float(g_stick_x.load()) / 32767.0f;
+  *y = float(g_stick_y.load()) / 32767.0f;
 }

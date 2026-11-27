@@ -12,3 +12,6 @@
 // sub_8299C658. r1 is the stack pointer the XINPUT_STATE sits on (at +208,
 // buttons at +212); r26 still holds the user index the call was made with.
 void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3);
+
+// The left stick of the pad the game listens to, -1..1 each way (up positive).
+void NbaPadLeftStick(float* x, float* y);

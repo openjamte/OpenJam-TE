@@ -15,6 +15,7 @@
 // 7/9 down/up, Shift faster, right mouse drag to look. NBAJAM_CAMERA=log logs the passes.
 
 #include "camera.h"
+#include "scripted_input.h"
 #include "guest_base.h"
 #include "host.h"
 
@@ -23,6 +24,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -144,10 +146,12 @@ enum Mode { kGame = 0, kFree = 1, kFirst = 2, kBehind = 3 };
 
 // Player objects (from the overlay): world position of the hips at +0x840 and a point higher
 // up the body at +0x850 (x y z w, big-endian). The head is ~8 units above the hips.
-constexpr uint32_t kHips = 0x840;
+// Where in the object: +0x840 in most matches, +0x950 in one with the Mavericks mascot (the
+// layout moves with the rosters loaded), so it's found by its shape - see FindHips.
+uint32_t g_hips = 0;   // guarded by g_lock; 0 = not found yet
 constexpr uint32_t kHeadScale = 0x104;
 std::vector<std::pair<std::string, uint32_t>> g_players;   // guarded by g_lock
-int g_follow = 0;                    // which player first person / behind follows
+int g_follow = -1;                   // which body first person / behind follows; -1 = yours (auto)
 float g_face[2] = {0.0f, -1.0f};     // smoothed facing (x, z)
 float g_last_hips[3] = {0, 0, 0};
 bool g_have_hips = false;
@@ -289,30 +293,192 @@ void ShowHead(uint8_t* base) {   // with g_lock held
 
 // The overlay's player objects (the named ones, with the head scale) don't keep the live
 // position; a second set of objects of the same class does - the "bodies", allocated just
-// below them. Which body is which named player isn't known yet (not address order, no shared
-// field found), so the camera follows bodies by number and the panel steps through them.
+// below them (or above, in some matches). Which body is which named player: see BodyName.
 std::vector<uint32_t> g_bodies;   // guarded by g_lock
 
-void FindBodies(uint8_t* base, std::vector<uint32_t> named) {   // not on the render thread
+void FindBodies(uint8_t* base, std::vector<uint32_t> named) {   // from the overlay's draw: keep it quick
+  const uint64_t t0 = NbaNowMs();
   std::vector<uint32_t> bodies;
   if (!named.empty()) {
     std::sort(named.begin(), named.end());
     const uint32_t lowest = named.front();
     if (Readable(base + lowest, 4)) {
       const uint32_t vtable = GetU(base + lowest);
+      // One VirtualQuery per region, not per address: asking 16k times took seconds, and this
+      // runs from the overlay's draw (the game stopped drawing while it retried on loading).
+      const uint8_t* ok_lo = nullptr;
+      const uint8_t* ok_hi = nullptr;
+      const uint8_t* bad_lo = nullptr;
+      const uint8_t* bad_hi = nullptr;
+      auto readable = [&](const uint8_t* p, size_t n) {
+        if (p >= ok_lo && p + n <= ok_hi) return true;
+        if (p >= bad_lo && p < bad_hi) return false;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(p, &mbi, sizeof(mbi))) return false;
+        const uint8_t* lo = reinterpret_cast<const uint8_t*>(mbi.BaseAddress);
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+          bad_lo = lo;
+          bad_hi = lo + mbi.RegionSize;
+          return false;
+        }
+        ok_lo = lo;
+        ok_hi = lo + mbi.RegionSize;
+        return p + n <= ok_hi;
+      };
       for (uint32_t a = lowest - 16; a > lowest - 0x40000; a -= 16) {
-        if (!Readable(base + a, 0x900)) continue;
+        if (!readable(base + a, 0x900)) continue;
         if (GetU(base + a) != vtable) continue;
         if (std::find(named.begin(), named.end(), a) != named.end()) continue;
         bodies.push_back(a);
         if (bodies.size() == named.size()) break;
       }
+      // Some matches (another roster) put them just above the named players instead.
+      if (bodies.size() < named.size()) {
+        bodies.clear();
+        const uint32_t highest = named.back();
+        for (uint32_t a = highest + 16; a < highest + 0x40000; a += 16) {
+          if (!readable(base + a, 0x900)) continue;
+          if (GetU(base + a) != vtable) continue;
+          bodies.push_back(a);
+          if (bodies.size() == named.size()) break;
+        }
+        if (bodies.size() < named.size()) bodies.clear();
+      }
     }
   }
   std::sort(bodies.begin(), bodies.end());
-  REXLOG_INFO("camera follow: {} players, {} bodies", named.size(), bodies.size());
+  REXLOG_INFO("camera follow: {} players, {} bodies ({} ms)", named.size(), bodies.size(), NbaNowMs() - t0);
   std::lock_guard<std::mutex> g(g_lock);
+  if (bodies != g_bodies) g_hips = 0;
   g_bodies = bodies;
+}
+
+// The position field: hips (x y z) with the chest point 16 bytes on, a little higher, and the
+// same hips again 0x630 bytes earlier. Looked for in every body; taken when two agree (players
+// standing at the origin during loading don't count).
+void FindHips(uint8_t* base) {   // with g_lock held
+  if (g_hips || g_bodies.size() < 2) return;
+  static uint64_t last = 0;
+  if (NbaNowMs() - last < 500) return;
+  last = NbaNowMs();
+  std::vector<uint32_t> found;
+  for (uint32_t obj : g_bodies) {
+    if (!Readable(base + obj, 0xEE0)) return;
+    for (uint32_t o = 0x700; o + 32 <= 0xEE0; o += 16) {
+      const uint8_t* p = base + obj + o;
+      const float x = GetF(p), y = GetF(p + 4), z = GetF(p + 8), cy = GetF(p + 20);
+      if (!(y > 1.0f && y < 10.0f && cy - y > 0.8f && cy - y < 6.0f)) continue;
+      if (!(std::abs(x) < 80.0f && std::abs(z) < 50.0f && std::abs(x) + std::abs(z) > 0.5f)) continue;
+      if (std::memcmp(p, p - 0x630, 12) != 0) continue;
+      found.push_back(o);
+      break;
+    }
+  }
+  for (size_t i = 0; i < found.size(); ++i)
+    if (std::count(found.begin(), found.end(), found[i]) >= 2) {
+      g_hips = found[i];
+      REXLOG_INFO("camera follow: positions at +0x{:X}", g_hips);
+      return;
+    }
+}
+
+// Which body is which named player isn't knowable from memory order: it differs between
+// matches (seen from straight above with NBAJAM_CAMERA_TOP), so bodies are shown by number.
+std::string BodyName(int i) { return "player " + std::to_string(i + 1); }
+
+// "Your player". First from the HUD (below); failing that, the body that moves the way the left
+// stick points: each body's step is compared with the stick turned into the court by the game
+// camera's heading; the scores decay, and the pick only changes when another is clearly ahead.
+constexpr uint32_t kP1Slot = 0x7060BD7C;
+constexpr uint32_t kSlotPos[2] = {0x7060D040, 0x7060D8E0};
+std::vector<float> g_score;
+std::vector<std::array<float, 3>> g_prev;
+int g_auto = 0;
+
+void TrackYours(uint8_t* base) {   // with g_lock held, on the render thread
+  const size_t n = g_bodies.size();
+  if (g_score.size() != n) {
+    g_score.assign(n, 0.0f);
+    g_prev.assign(n, {0, 0, 0});
+    g_auto = 0;
+  }
+  // The HUD knows. Its draw table at kP1Slot holds 4 x the HUD slot of the player P1 controls,
+  // and further on it keeps where each of the human side's two slots is on the court (x at
+  // kSlotPos[s], z 8 bytes on) - the same addresses in every match tested. Your player is the
+  // body standing there. The stick heuristic below is only the fallback.
+  if (g_hips && Readable(base + kP1Slot, 1)) {
+    const uint8_t f = base[kP1Slot];
+    if (f == 0 || f == 4) {
+      const uint32_t at = kSlotPos[f / 4];
+      if (Readable(base + at, 12)) {
+        const float px = GetF(base + at), pz = GetF(base + at + 8);
+        int best = -1;
+        float best_d = 4.0f;   // within 2 units
+        for (size_t i = 0; i < n; ++i) {
+          if (!Readable(base + g_bodies[i] + g_hips, 12)) continue;
+          const float dx = GetF(base + g_bodies[i] + g_hips) - px, dz = GetF(base + g_bodies[i] + g_hips + 8) - pz;
+          if (dx * dx + dz * dz < best_d) { best_d = dx * dx + dz * dz; best = int(i); }
+        }
+        if (best >= 0) {
+          g_auto = best;
+          return;
+        }
+      }
+    }
+  }
+  // This runs for every render pass (several a frame), so sample on a clock: every 250 ms each
+  // body's step since the last sample is set against where the stick points now.
+  static uint64_t last = 0;
+  static bool primed = false;
+  const uint64_t now = NbaNowMs();
+  if (now - last < 250) return;
+  last = now;
+  float sx, sy;
+  NbaPadLeftStick(&sx, &sy);
+  const float mag = std::sqrt(sx * sx + sy * sy);
+  float dir[2] = {0, 0};
+  if (mag > 0.5f && g_have_game) {
+    Cam gc = Cam::FromView(g_game);
+    float f[3];
+    gc.Forward(f);
+    const float fn = std::sqrt(f[0] * f[0] + f[2] * f[2]) + 1e-6f;
+    const float fx = f[0] / fn, fz = f[2] / fn;
+    const float rx = -fz, rz = fx;   // as the free camera's numpad 6
+    dir[0] = (rx * sx + fx * sy) / mag;
+    dir[1] = (rz * sx + fz * sy) / mag;
+  }
+  static const bool log_auto = NbaEnvOn("NBAJAM_CAMERA_AUTO_LOG");
+  std::string steps;
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t obj = g_bodies[i];
+    if (!obj || !g_hips || !Readable(base + obj + g_hips, 12)) continue;
+    std::array<float, 3> h = {GetF(base + obj + g_hips), GetF(base + obj + g_hips + 4), GetF(base + obj + g_hips + 8)};
+    const float vx = h[0] - g_prev[i][0], vz = h[2] - g_prev[i][2];
+    g_prev[i] = h;
+    if (!primed) continue;
+    const float sp = std::sqrt(vx * vx + vz * vz);
+    g_score[i] *= 0.9f;
+    if (dir[0] != 0 || dir[1] != 0) {
+      float c = 0;
+      if (sp > 0.4f && sp < 30.0f) c = (vx * dir[0] + vz * dir[1]) / sp;   // moving: how well it agrees
+      else c = -0.5f;                                                     // still while the stick is pushed
+      g_score[i] += c;
+      if (log_auto) {
+        char buf[80];
+        std::snprintf(buf, sizeof(buf), " [%zu step %.1f,%.1f agree %.2f]", i, vx, vz, c);
+        steps += buf;
+      }
+    }
+  }
+  primed = true;
+  int best = 0;
+  for (size_t i = 1; i < n; ++i)
+    if (g_score[i] > g_score[best]) best = int(i);
+  if (g_auto >= int(n)) g_auto = 0;
+  if (best != g_auto && g_score[best] > 1.5f && g_score[best] > g_score[g_auto] + 2.0f) g_auto = best;
+  if (log_auto && !steps.empty())
+    REXLOG_INFO("camera auto: stick ({:.2f} {:.2f}) court dir ({:.2f} {:.2f}) yours {}{}", sx, sy, dir[0], dir[1],
+                g_auto, steps);
 }
 
 void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
@@ -329,21 +495,27 @@ void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
     if (trace) REXLOG_INFO("camera follow: no bodies");
     return;
   }
-  const uint32_t obj = g_bodies[std::min<size_t>(size_t(g_follow), g_bodies.size() - 1)];
-  if (!obj || !Readable(base + obj + kHips, 32)) {
+  const int which = g_follow < 0 ? g_auto : std::min(g_follow, int(g_bodies.size()) - 1);
+  const uint32_t obj = g_bodies[size_t(which)];
+  FindHips(base);
+  if (!g_hips) {
+    if (trace) REXLOG_INFO("camera follow: positions not found yet");
+    return;
+  }
+  if (!obj || !Readable(base + obj + g_hips, 32)) {
     if (trace) REXLOG_INFO("camera follow: player 0x{:08X} not readable", obj);
     return;
   }
   float hips[3], chest[3];
   for (int i = 0; i < 3; ++i) {
-    hips[i] = GetF(base + obj + kHips + 4 * i);
-    chest[i] = GetF(base + obj + kHips + 16 + 4 * i);
+    hips[i] = GetF(base + obj + g_hips + 4 * i);
+    chest[i] = GetF(base + obj + g_hips + 16 + 4 * i);
   }
   if (trace) {
     std::string names;
     for (const auto& [n, o] : g_players) names += " " + n + "@" + std::to_string(o);
-    REXLOG_INFO("camera follow: {} players:{} | following body {} 0x{:08X} hips ({:.2f} {:.2f} {:.2f})",
-                g_players.size(), names, g_follow, obj, hips[0], hips[1], hips[2]);
+    REXLOG_INFO("camera follow: {} players:{} | following body {} ({}) 0x{:08X} hips ({:.2f} {:.2f} {:.2f})",
+                g_players.size(), names, which, BodyName(which), obj, hips[0], hips[1], hips[2]);
   }
   if (!(hips[1] > 0.5f && hips[1] < 60.0f)) return;
   // facing: the way the upper body leans (hips -> chest, players stand bent forward), else
@@ -386,6 +558,16 @@ void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
     c.eye[2] = hips[2] - g_face[1] * 16.0f;
     c.pitch = -0.22f;
     ShowHead(base);
+    // NBAJAM_CAMERA_TOP=1 (tests): straight down onto the followed position instead, so the
+    // player at the centre of the picture is the one that position belongs to
+    static const bool top = NbaEnvOn("NBAJAM_CAMERA_TOP");
+    if (top) {
+      c.eye[0] = hips[0];
+      c.eye[1] = hips[1] + 30.0f;
+      c.eye[2] = hips[2];
+      c.yaw = 0.0f;
+      c.pitch = -1.5f;
+    }
   }
   g_free = c;
 }
@@ -520,6 +702,10 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
     }
   }
   GiveBack();
+  if (!g_bodies.empty()) {
+    FindHips(base);
+    TrackYours(base);
+  }
   FollowPlayer(base);
   if (LogMode() == "trace") {     // once a second: what the hook sees and decides
     static uint64_t last = 0;
@@ -567,6 +753,12 @@ void NbaCameraPlayers(const std::vector<std::pair<std::string, uint32_t>>& playe
     std::lock_guard<std::mutex> g(g_lock);
     changed = players != g_players;
     g_players = players;
+    // the bodies may not exist yet when the players do (the selection screen): look again
+    static uint64_t retried = 0;
+    if (!changed && !players.empty() && g_bodies.size() < players.size() && NbaNowMs() - retried > 3000) {
+      retried = NbaNowMs();
+      changed = true;
+    }
   }
   if (changed) {
     std::vector<uint32_t> named;
@@ -621,12 +813,14 @@ void NbaCameraUi() {
     if (g_bodies.empty()) {
       ImGui::TextDisabled("(no players found yet - start a match)");
     } else {
+      // -1 = yours (auto), then each body by number
       const int n = int(g_bodies.size());
-      if (ImGui::ArrowButton("##prev", ImGuiDir_Left)) g_follow = (g_follow + n - 1) % n;
+      if (ImGui::ArrowButton("##prev", ImGuiDir_Left)) g_follow = g_follow < 0 ? n - 1 : g_follow - 1;
       ImGui::SameLine();
-      ImGui::Text("player %d of %d", std::min(g_follow, n - 1) + 1, n);
+      if (g_follow < 0) ImGui::Text("your player (P1) - now %s", BodyName(g_auto).c_str());
+      else ImGui::Text("player %d of %d", std::min(g_follow, n - 1) + 1, n);
       ImGui::SameLine();
-      if (ImGui::ArrowButton("##next", ImGuiDir_Right)) g_follow = (g_follow + 1) % n;
+      if (ImGui::ArrowButton("##next", ImGuiDir_Right)) g_follow = g_follow + 1 >= n ? -1 : g_follow + 1;
     }
     ImGui::SliderFloat("field of view", &g_fov, 0.0f, 110.0f, g_fov < 1.0f ? "70 deg" : "%.0f deg");
     ImGui::TextDisabled("looks the way the player's body leans");

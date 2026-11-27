@@ -4,7 +4,14 @@
 // them, and players take a copy of the defaults when they're created. At start-up the rig set-up
 // (sub_82307BF0(this, index, name, value)) stores each default at (*(this+64))[index], 16 bytes
 // each (x y z w, big-endian floats), and NbaBodyRecord notes which slot is which DOF. The panel
-// writes scales there; they show on players created afterwards (the next match).
+// writes scales there - for players the game creates later - and into every player's live pose.
+//
+// The live pose: each player has a block of joint values in rig order, rotation then position
+// then scale (16 bytes each), that the animation overwrites only where it animates; the scales
+// stay as they were copied, so writing them there shows at once. The game creates the players
+// once and reuses them for every match, so the defaults alone only reach the first match. The
+// blocks are found by the two ankle positions (LeftFoot.t, and RightFoot.t 288 bytes on), whose
+// y and z the panel never changes; the other joints' offsets from the ankle were mapped in a match.
 
 #include "body_scale.h"
 #include "guest_base.h"
@@ -20,7 +27,9 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -65,6 +74,24 @@ struct Part {
   float value = 1.0f;
 };
 
+// Where each scale sits in a live pose, in bytes from LeftFoot.t (the joint's position + 16).
+const std::map<std::string, int>& PoseOffsets() {
+  static const std::map<std::string, int> m = {
+      {"Hips.s", -144 + 16},     {"LeftUpLeg.s", -96 + 16},  {"LeftLeg.s", -48 + 16},
+      {"LeftFoot.s", 0 + 16},    {"RightUpLeg.s", 192 + 16}, {"RightLeg.s", 240 + 16},
+      {"RightFoot.s", 288 + 16}, {"Spine3.s", 624 + 16},     {"Neck.s", 720 + 16},
+      {"LeftHand.s", 1008 + 16}, {"LeftForeArm_Scale.s", 2112 + 16}, {"LeftArm_Scale.s", 2208 + 16},
+      {"RightHand.s", 2400 + 16}, {"RightForeArm_Scale.s", 3504 + 16}, {"RightArm_Scale.s", 3600 + 16},
+  };
+  return m;
+}
+constexpr int kRightAnkle = 288;
+
+std::vector<uint32_t> g_poses;      // guest address of LeftFoot.t in each live pose (g_lock)
+uint8_t g_sig[2][8];                // y z of LeftFoot.t / RightFoot.t as the game set them
+bool g_have_sig = false;
+float g_ankle_rest[2] = {0, 0};     // x of the same, before any lift
+
 std::vector<Part>& Parts() {
   static std::vector<Part> parts = {
       {"Feet (big shoes)", {"LeftFoot.s", "RightFoot.s"}},
@@ -104,9 +131,11 @@ int Apply(const char* dof, float value) {   // with g_lock held
 // (<foot>.t, x; no animation touches it) is shortened by that much so big shoes stand on the
 // floor (approximate when the foot is tilted, e.g. on tiptoe).
 constexpr float kAnkleHeight = 0.65f;
+void TakeSignature(uint8_t* base);
 int LiftAnkles(float feet) {   // with g_lock held
   static std::map<std::pair<uint32_t, uint32_t>, float> rest;   // the shin offsets as the game set them
   uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+  TakeSignature(base);   // before the first lift changes them
   int n = 0;
   for (const char* dof : {"LeftFoot.t", "RightFoot.t"}) {
     const auto it = g_slots.find(dof);
@@ -123,6 +152,126 @@ int LiftAnkles(float feet) {   // with g_lock held
     }
   }
   return n;
+}
+
+bool PoseOk(const uint8_t* base, uint32_t a) {   // a = LeftFoot.t in a pose
+  const uint8_t* p = base + a;
+  if (!Readable(p - 160, 160 + 3600 + 48)) return false;
+  if (std::memcmp(p + 4, g_sig[0], 8) != 0 || std::memcmp(p + kRightAnkle + 4, g_sig[1], 8) != 0) return false;
+  float q = 0;   // the slot before is the foot's rotation: a unit quaternion
+  for (int i = 0; i < 4; ++i) q += GetF(p - 16 + 4 * i) * GetF(p - 16 + 4 * i);
+  return q > 0.98f && q < 1.02f;
+}
+
+// The ankles as the game set them (from the rig defaults), once.
+void TakeSignature(uint8_t* base) {   // with g_lock held
+  if (g_have_sig) return;
+  const char* names[2] = {"LeftFoot.t", "RightFoot.t"};
+  uint8_t sig[2][8];
+  float rest[2];
+  for (int k = 0; k < 2; ++k) {
+    const auto it = g_slots.find(names[k]);
+    if (it == g_slots.end() || it->second.empty()) return;
+    const auto [self, index] = it->second.front();
+    if (!Readable(base + self + 64, 4)) return;
+    const uint32_t values = GetU(base + self + 64);
+    if (values < 0x40000000u || !Readable(base + values + 16 * index, 16)) return;
+    std::memcpy(sig[k], base + values + 16 * index + 4, 8);
+    rest[k] = GetF(base + values + 16 * index);
+  }
+  std::memcpy(g_sig, sig, sizeof(sig));
+  g_ankle_rest[0] = rest[0];   // taken before LiftAnkles first changes them (it calls this)
+  g_ankle_rest[1] = rest[1];
+  g_have_sig = true;
+}
+
+// Every live pose in guest memory (the main mapping only, not its mirrors). Not under g_lock.
+std::vector<uint32_t> ScanPoses(uint8_t* base, const uint8_t* sig0, const uint8_t* sig1) {
+  std::vector<uint32_t> found;
+  uint64_t a = 0x40000000ull;
+  while (a < 0xC0000000ull) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(base + a, &mbi, sizeof(mbi))) break;
+    const uint64_t start = uint64_t(reinterpret_cast<uint8_t*>(mbi.BaseAddress) - base);
+    const uint64_t end = std::min<uint64_t>(start + mbi.RegionSize, 0xC0000000ull);
+    if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+      for (uint64_t x = (std::max(start, a) + 15) & ~15ull; x + kRightAnkle + 16 <= end; x += 16) {
+        const uint8_t* p = base + x;
+        if (std::memcmp(p + 4, sig0, 8) == 0 && std::memcmp(p + kRightAnkle + 4, sig1, 8) == 0)
+          found.push_back(uint32_t(x));
+      }
+    }
+    if (end <= a) break;
+    a = end;
+  }
+  return found;
+}
+
+float Lifted(float rest, float feet) {
+  const float lift = feet > 1.0f ? (feet - 1.0f) * kAnkleHeight : 0.0f;
+  return std::max(rest * 0.4f, rest - lift);
+}
+
+// The panel's values into the live poses.
+int ApplyLive(uint8_t* base) {   // with g_lock held
+  int n = 0;
+  for (const uint32_t a : g_poses) {
+    if (!PoseOk(base, a)) continue;
+    for (const Part& part : Parts())
+      for (const char* d : part.dofs) {
+        const auto it = PoseOffsets().find(d);
+        if (it == PoseOffsets().end()) continue;
+        uint8_t* p = base + a + it->second;
+        PutF(p, part.value);
+        PutF(p + 4, part.value);
+        PutF(p + 8, part.value);
+      }
+    const float feet = Parts()[0].value;
+    PutF(base + a, Lifted(g_ankle_rest[0], feet));
+    PutF(base + a + kRightAnkle, Lifted(g_ankle_rest[1], feet));
+    ++n;
+  }
+  return n;
+}
+
+bool AnyChanged() {   // with g_lock held
+  for (const Part& part : Parts())
+    if (part.value != 1.0f) return true;
+  return false;
+}
+
+// Every 2 s while any part isn't 1x (and once after a reset): find the live poses - players come
+// and go with the menus - and keep them at the panel's values.
+void LiveThread() {
+  uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+  bool was_changed = false;
+  for (;;) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+    uint8_t sig0[8], sig1[8];
+    {
+      std::lock_guard<std::mutex> g(g_lock);
+      TakeSignature(base);
+      const bool changed = AnyChanged();
+      const bool go = g_have_sig && (changed || was_changed);
+      was_changed = changed;
+      if (!go) continue;
+      std::memcpy(sig0, g_sig[0], 8);
+      std::memcpy(sig1, g_sig[1], 8);
+    }
+    const std::vector<uint32_t> found = ScanPoses(base, sig0, sig1);
+    std::lock_guard<std::mutex> g(g_lock);
+    std::vector<uint32_t> ok;
+    for (const uint32_t a : found)
+      if (PoseOk(base, a)) ok.push_back(a);
+    if (ok != g_poses) REXLOG_INFO("body scale: {} live pose(s)", ok.size());
+    g_poses = ok;
+    ApplyLive(base);
+  }
+}
+
+void StartLive() {
+  static std::once_flag once;
+  std::call_once(once, [] { std::thread(LiveThread).detach(); });
 }
 
 }  // namespace
@@ -145,6 +294,10 @@ void NbaBodyRecord(uint32_t self, uint32_t index, const char* name) {
 void NbaBodyTick() {
   // NBAJAM_BODY="Feet=2,Hands=1.5" (labels up to the first space or bracket, any case):
   // applied once, a little after the rig set-up has stored its defaults.
+  {
+    std::lock_guard<std::mutex> g(g_lock);
+    if (!g_slots.empty() && NbaNowMs() - g_last_record > 2000) StartLive();
+  }
   static const std::string text = NbaEnv("NBAJAM_BODY");
   static bool done = false;
   if (done || text.empty()) return;
@@ -213,7 +366,11 @@ void NbaBodyUi() {
       for (const char* d : part.dofs) Apply(d, 1.0f);
     }
     LiftAnkles(1.0f);
+    any_changed = true;
   }
-  ImGui::TextDisabled("Shows on players created after the change (the next match).");
-  (void)any_changed;
+  if (any_changed) ApplyLive(reinterpret_cast<uint8_t*>(NbaGuestBase()));
+  if (g_poses.empty())
+    ImGui::TextDisabled("Shows once players are on court (looked for every 2 s while a part isn't 1x).");
+  else
+    ImGui::TextDisabled("Live on %d player pose(s).", int(g_poses.size()));
 }
