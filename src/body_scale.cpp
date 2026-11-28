@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -68,6 +69,18 @@ float GetF(const uint8_t* p) {
   return f;
 }
 
+// Big feet: a foot k times bigger is scaled less along its length than across, so it reads as a
+// chunky shoe rather than a long clown shoe. The foot joint's local x runs down the shoe to the
+// toe (the toe sits at +0.87 x), z across it, y mostly down through the heel (the bone is tilted
+// 34 degrees). g_foot_shape weighs each axis; NBAJAM_FOOT_SHAPE="wx,wy,wz" overrides it.
+// The shins grow along with the feet (kShinFollow of the extra), so the leg widens into the shoe.
+float g_foot_shape[3] = {0.5f, 1.0f, 1.0f};
+constexpr float kShinFollow = 0.33f;
+float g_feet = 1.0f;   // the Feet slider, for the shins (g_lock)
+void FootAxes(float k, float out[3]) {
+  for (int i = 0; i < 3; ++i) out[i] = 1.0f + (k - 1.0f) * g_foot_shape[i];
+}
+
 struct Part {
   const char* label;
   std::vector<const char*> dofs;
@@ -94,7 +107,7 @@ float g_ankle_rest[2] = {0, 0};     // x of the same, before any lift
 
 std::vector<Part>& Parts() {
   static std::vector<Part> parts = {
-      {"Feet (big shoes)", {"LeftFoot.s", "RightFoot.s"}},
+      {"Big feet", {"LeftFoot.s", "RightFoot.s"}},
       {"Hands", {"LeftHand.s", "RightHand.s"}},
       {"Forearms", {"LeftForeArm_Scale.s", "RightForeArm_Scale.s"}},
       {"Upper arms", {"LeftArm_Scale.s", "RightArm_Scale.s"}},
@@ -105,6 +118,18 @@ std::vector<Part>& Parts() {
       {"Whole player", {"Hips.s"}},
   };
   return parts;
+}
+
+bool IsFoot(const char* dof) { return std::strcmp(dof, "LeftFoot.s") == 0 || std::strcmp(dof, "RightFoot.s") == 0; }
+bool IsShin(const char* dof) { return std::strcmp(dof, "LeftLeg.s") == 0 || std::strcmp(dof, "RightLeg.s") == 0; }
+
+void PutScale(uint8_t* p, const char* dof, float value) {
+  if (IsShin(dof)) value *= 1.0f + (g_feet - 1.0f) * kShinFollow;
+  float v[3] = {value, value, value};
+  if (IsFoot(dof)) FootAxes(value, v);
+  PutF(p, v[0]);
+  PutF(p + 4, v[1]);
+  PutF(p + 8, v[2]);
 }
 
 // Write one scale into every slot that holds the DOF.
@@ -118,9 +143,7 @@ int Apply(const char* dof, float value) {   // with g_lock held
     const uint32_t values = GetU(base + self + 64);
     uint8_t* p = base + values + 16 * index;
     if (values < 0x40000000u || !Readable(p, 16)) continue;
-    PutF(p, value);
-    PutF(p + 4, value);
-    PutF(p + 8, value);
+    PutScale(p, dof, value);
     ++n;
   }
   return n;
@@ -131,7 +154,25 @@ int Apply(const char* dof, float value) {   // with g_lock held
 // (<foot>.t, x; no animation touches it) is shortened by that much so big shoes stand on the
 // floor (approximate when the foot is tilted, e.g. on tiptoe).
 constexpr float kAnkleHeight = 0.65f;
+// The floor straight below the ankle is (0.56, 0.83) along the foot's local (x, y), so scaling
+// those by (ax, ay) puts it (0.31 ax + 0.69 ay) ankle-heights down.
+float Lift(float feet) {
+  if (feet <= 1.0f) return 0.0f;
+  float a[3];
+  FootAxes(feet, a);
+  return kAnkleHeight * (0.31f * (a[0] - 1.0f) + 0.69f * (a[1] - 1.0f));
+}
 void TakeSignature(uint8_t* base);
+int LiftAnkles(float feet);
+// The feet also move the shins (see kShinFollow) and the ankles.
+void FeetChanged(float feet) {   // with g_lock held
+  g_feet = feet;
+  for (const Part& part : Parts())
+    for (const char* d : part.dofs)
+      if (IsShin(d)) Apply(d, part.value);
+  LiftAnkles(feet);
+}
+
 int LiftAnkles(float feet) {   // with g_lock held
   static std::map<std::pair<uint32_t, uint32_t>, float> rest;   // the shin offsets as the game set them
   uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
@@ -146,8 +187,7 @@ int LiftAnkles(float feet) {   // with g_lock held
       if (values < 0x40000000u || !Readable(p, 16)) continue;
       auto r = rest.find(slot);
       if (r == rest.end()) r = rest.emplace(slot, GetF(p)).first;
-      const float lift = feet > 1.0f ? (feet - 1.0f) * kAnkleHeight : 0.0f;
-      PutF(p, std::max(r->second * 0.4f, r->second - lift));
+      PutF(p, std::max(r->second * 0.4f, r->second - Lift(feet)));
       ++n;
     }
   }
@@ -207,10 +247,7 @@ std::vector<uint32_t> ScanPoses(uint8_t* base, const uint8_t* sig0, const uint8_
   return found;
 }
 
-float Lifted(float rest, float feet) {
-  const float lift = feet > 1.0f ? (feet - 1.0f) * kAnkleHeight : 0.0f;
-  return std::max(rest * 0.4f, rest - lift);
-}
+float Lifted(float rest, float feet) { return std::max(rest * 0.4f, rest - Lift(feet)); }
 
 // The panel's values into the live poses.
 int ApplyLive(uint8_t* base) {   // with g_lock held
@@ -221,12 +258,9 @@ int ApplyLive(uint8_t* base) {   // with g_lock held
       for (const char* d : part.dofs) {
         const auto it = PoseOffsets().find(d);
         if (it == PoseOffsets().end()) continue;
-        uint8_t* p = base + a + it->second;
-        PutF(p, part.value);
-        PutF(p + 4, part.value);
-        PutF(p + 8, part.value);
+        PutScale(base + a + it->second, d, part.value);
       }
-    const float feet = Parts()[0].value;
+    const float feet = g_feet = Parts()[0].value;
     PutF(base + a, Lifted(g_ankle_rest[0], feet));
     PutF(base + a + kRightAnkle, Lifted(g_ankle_rest[1], feet));
     ++n;
@@ -298,6 +332,12 @@ void NbaBodyTick() {
     std::lock_guard<std::mutex> g(g_lock);
     if (!g_slots.empty() && NbaNowMs() - g_last_record > 2000) StartLive();
   }
+  static const bool shape = [] {
+    const std::string t = NbaEnv("NBAJAM_FOOT_SHAPE");
+    if (!t.empty()) std::sscanf(t.c_str(), "%f,%f,%f", &g_foot_shape[0], &g_foot_shape[1], &g_foot_shape[2]);
+    return true;
+  }();
+  (void)shape;
   static const std::string text = NbaEnv("NBAJAM_BODY");
   static bool done = false;
   if (done || text.empty()) return;
@@ -338,7 +378,7 @@ void NbaBodyTick() {
       part.value = value;
       int n = 0;
       for (const char* d : part.dofs) n += Apply(d, value);
-      if (&part == &Parts()[0]) LiftAnkles(value);
+      if (&part == &Parts()[0]) FeetChanged(value);
       REXLOG_INFO("body scale: {} = {:.2f} ({} slots)", part.label, value, n);
     }
   }
@@ -355,7 +395,7 @@ void NbaBodyUi() {
     ImGui::PushID(part.label);
     if (ImGui::SliderFloat(part.label, &part.value, 0.3f, 3.0f, "%.2fx")) {
       for (const char* d : part.dofs) Apply(d, part.value);
-      if (&part == &Parts()[0]) LiftAnkles(part.value);
+      if (&part == &Parts()[0]) FeetChanged(part.value);
       any_changed = true;
     }
     ImGui::PopID();
@@ -365,7 +405,7 @@ void NbaBodyUi() {
       part.value = 1.0f;
       for (const char* d : part.dofs) Apply(d, 1.0f);
     }
-    LiftAnkles(1.0f);
+    FeetChanged(1.0f);
     any_changed = true;
   }
   if (any_changed) ApplyLive(reinterpret_cast<uint8_t*>(NbaGuestBase()));

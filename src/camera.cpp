@@ -142,7 +142,7 @@ struct Cam {
   }
 };
 
-enum Mode { kGame = 0, kFree = 1, kFirst = 2, kBehind = 3 };
+enum Mode { kGame = 0, kFree = 1, kFirst = 2, kBehind = 3, kView = 4, kDunk = 5 };
 
 // Player objects (from the overlay): world position of the hips at +0x840 and a point higher
 // up the body at +0x850 (x y z w, big-endian). The head is ~8 units above the hips.
@@ -225,7 +225,9 @@ void WriteParams(uint8_t* base, const View& ours) {
   View p;
   p.Load(g_entered ? g_enter[3] : proj);   // the game's own lens, as it was when we took over
   const int mode_now = g_mode.load();
-  const float fov = g_fov > 1.0f ? g_fov : (mode_now == kFirst || mode_now == kBehind) ? 70.0f : 0.0f;
+  const float fov = g_fov > 1.0f ? g_fov
+                    : (mode_now == kFirst || mode_now == kBehind) ? 70.0f
+                    : (mode_now == kView || mode_now == kDunk) ? 60.0f : 0.0f;
   if (fov > 1.0f && p.m[0] > 0.0f) {
     // horizontal scale = 1 / tan(fov / 2); the vertical keeps the game's aspect ratio
     const float sx = 1.0f / std::tan(fov * 0.5f / 57.2958f);
@@ -518,26 +520,45 @@ void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
                 g_players.size(), names, which, BodyName(which), obj, hips[0], hips[1], hips[2]);
   }
   if (!(hips[1] > 0.5f && hips[1] < 60.0f)) return;
-  // facing: the way the upper body leans (hips -> chest, players stand bent forward), else
-  // where the player is going; smoothed
+  // facing: where the player is going, measured every 100 ms; standing still, keep the last
+  // direction. The lean (hips -> chest; players stand bent forward) is only used until the
+  // player has moved: ball handlers lean back, so it points the wrong way with the ball.
   {
+    static uint32_t face_obj = 0;
+    static bool face_known = false;
+    static uint64_t sampled = 0;
+    static float from[3] = {0, 0, 0};
+    const uint64_t now = NbaNowMs();
+    if (obj != face_obj) {           // another player: start over
+      face_obj = obj;
+      face_known = false;
+      sampled = now;
+      std::memcpy(from, hips, sizeof(from));
+    }
     float tx = 0, tz = 0;
-    const float lx = hips[0] - chest[0], lz = hips[2] - chest[2];   // +0x850 sits behind: face away from it
-    const float lean = std::sqrt(lx * lx + lz * lz);
-    if (lean > 0.12f) {
-      tx = lx / lean;
-      tz = lz / lean;
-    } else if (g_have_hips) {
-      const float vx = hips[0] - g_last_hips[0], vz = hips[2] - g_last_hips[2];
-      const float speed = std::sqrt(vx * vx + vz * vz);
-      if (speed > 0.05f && speed < 5.0f) {
+    if (now - sampled >= 100) {
+      const float dt = float(now - sampled) / 1000.0f;
+      const float vx = (hips[0] - from[0]) / dt, vz = (hips[2] - from[2]) / dt;
+      const float speed = std::sqrt(vx * vx + vz * vz);   // court units a second
+      if (speed > 4.0f && speed < 80.0f) {
         tx = vx / speed;
         tz = vz / speed;
+        face_known = true;
+      }
+      sampled = now;
+      std::memcpy(from, hips, sizeof(from));
+    }
+    if (!face_known && tx == 0 && tz == 0) {
+      const float lx = hips[0] - chest[0], lz = hips[2] - chest[2];   // +0x850 sits behind: face away from it
+      const float lean = std::sqrt(lx * lx + lz * lz);
+      if (lean > 0.12f) {
+        tx = lx / lean;
+        tz = lz / lean;
       }
     }
     if (tx != 0 || tz != 0) {
-      g_face[0] += (tx - g_face[0]) * 0.12f;
-      g_face[1] += (tz - g_face[1]) * 0.12f;
+      g_face[0] += (tx - g_face[0]) * 0.3f;   // new directions come every 100 ms
+      g_face[1] += (tz - g_face[1]) * 0.3f;
       const float fn = std::sqrt(g_face[0] * g_face[0] + g_face[1] * g_face[1]) + 1e-6f;
       g_face[0] /= fn;
       g_face[1] /= fn;
@@ -560,6 +581,16 @@ void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
     ShowHead(base);
     // NBAJAM_CAMERA_TOP=1 (tests): straight down onto the followed position instead, so the
     // player at the centre of the picture is the one that position belongs to
+    // NBAJAM_CAMERA_FEET=1 (tests): side-on and low, looking at the followed player's feet
+    static const bool feet = NbaEnvOn("NBAJAM_CAMERA_FEET");
+    if (feet) {
+      const float sx = -g_face[1], sz = g_face[0];   // the player's side
+      c.eye[0] = hips[0] + sx * 9.0f;
+      c.eye[1] = 1.6f;
+      c.eye[2] = hips[2] + sz * 9.0f;
+      c.yaw = std::atan2(-sx, -sz);
+      c.pitch = -0.02f;
+    }
     static const bool top = NbaEnvOn("NBAJAM_CAMERA_TOP");
     if (top) {
       c.eye[0] = hips[0];
@@ -570,6 +601,179 @@ void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
     }
   }
   g_free = c;
+}
+
+// ------------------------------------------------------------------ set views and the dunk cam
+// The court (measured): long axis x, hoops at x = +-39.9, z = 0, rims 13.4 up; floor y = 0;
+// baselines about x = +-47, sidelines z = +-25. Players' hips stand about 4.4 up.
+constexpr float kHoopX = 39.9f, kRimY = 13.4f;
+
+Cam LookAt(float ex, float ey, float ez, float tx, float ty, float tz) {
+  Cam c;
+  c.eye[0] = ex; c.eye[1] = ey; c.eye[2] = ez;
+  const float dx = tx - ex, dy = ty - ey, dz = tz - ez;
+  c.yaw = std::atan2(dx, dz);
+  c.pitch = std::fmax(-1.55f, std::atan2(dy, std::sqrt(dx * dx + dz * dz)));
+  return c;
+}
+
+bool BodyHips(uint8_t* base, int i, float out[3]) {   // with g_lock held
+  if (i < 0 || i >= int(g_bodies.size()) || !g_hips || !Readable(base + g_bodies[size_t(i)] + g_hips, 12)) return false;
+  for (int k = 0; k < 3; ++k) out[k] = GetF(base + g_bodies[size_t(i)] + g_hips + 4 * k);
+  return out[1] > 0.3f && out[1] < 60.0f;
+}
+
+const char* const kViews[] = {
+    "Above the rim (your end)", "Top down, whole court", "Overhead on your player",
+    "High sideline", "High sideline, far side",
+    "Isometric, near left", "Isometric, near right", "Isometric, far left", "Isometric, far right",
+    "Baseline, left end", "Baseline, right end",
+};
+constexpr int kViewCount = int(sizeof(kViews) / sizeof(kViews[0]));
+int g_view = 0;   // g_lock
+
+Cam ViewCam(uint8_t* base, int view) {   // with g_lock held
+  float p1[3] = {0, 4.4f, 0};
+  const bool have = BodyHips(base, g_follow < 0 ? g_auto : g_follow, p1);
+  switch (view) {
+    case 0: {   // above the rim of the end your player is at (in front of the glass), looking up the court
+      const float sx = p1[0] < 0 ? -1.0f : 1.0f;
+      return LookAt(sx * (kHoopX - 1.0f), kRimY + 5.0f, 0.0f, sx * 8.0f, 2.0f, 0.0f);
+    }
+    case 1: return LookAt(0.0f, 92.0f, 0.01f, 0.0f, 0.0f, 0.0f);
+    case 2: return have ? LookAt(p1[0], p1[1] + 38.0f, p1[2] + 0.01f, p1[0], 0.0f, p1[2]) : LookAt(0, 92, 0.01f, 0, 0, 0);
+    case 3: return LookAt(0.0f, 48.0f, 78.0f, 0.0f, 0.0f, 0.0f);
+    case 4: return LookAt(0.0f, 48.0f, -78.0f, 0.0f, 0.0f, 0.0f);
+    case 5: return LookAt(-62.0f, 52.0f, 58.0f, 0.0f, 0.0f, 0.0f);
+    case 6: return LookAt(62.0f, 52.0f, 58.0f, 0.0f, 0.0f, 0.0f);
+    case 7: return LookAt(-62.0f, 52.0f, -58.0f, 0.0f, 0.0f, 0.0f);
+    case 8: return LookAt(62.0f, 52.0f, -58.0f, 0.0f, 0.0f, 0.0f);
+    case 9: return LookAt(-80.0f, 44.0f, 0.0f, 0.0f, 0.0f, 0.0f);   // high enough to see over the backboard
+    default: return LookAt(80.0f, 44.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+  }
+}
+
+float Smooth(float t) { t = std::fmax(0.0f, std::fmin(1.0f, t)); return t * t * (3.0f - 2.0f * t); }
+
+Cam Blend(const Cam& a, const Cam& b, float t) {
+  Cam c;
+  for (int i = 0; i < 3; ++i) c.eye[i] = a.eye[i] + (b.eye[i] - a.eye[i]) * t;
+  float dy = b.yaw - a.yaw;
+  while (dy > 3.14159265f) dy -= 6.2831853f;
+  while (dy < -3.14159265f) dy += 6.2831853f;
+  c.yaw = a.yaw + dy * t;
+  c.pitch = a.pitch + (b.pitch - a.pitch) * t;
+  return c;
+}
+
+// The dunk cam: when a player is high in the air near a hoop, circle them at their height, then
+// glide back to the view you had once they're down.
+bool g_dunk_cam = false;    // g_lock
+struct Dunk {
+  int phase = 0;            // 0 idle, 1 orbiting, 2 returning
+  int body = -1;
+  int prev = kGame;
+  uint64_t t0 = 0, landed = 0, back0 = 0;
+  float angle0 = 0;
+  Cam from, last;
+} g_dk;
+constexpr float kDunkOrbit = 6.2831853f / 1.8f;   // one turn in 1.8 s
+
+// Who is dunking: off the floor (hips above 10.5) near a rim; the highest, nearest one.
+int DunkerNow(uint8_t* base) {   // with g_lock held
+  int best = -1;
+  float best_score = -1e9f;
+  for (int i = 0; i < int(g_bodies.size()); ++i) {
+    float h[3];
+    if (!BodyHips(base, i, h)) continue;
+    const float dx = std::abs(h[0]) - kHoopX, dz = h[2], d = std::sqrt(dx * dx + dz * dz);
+    if (h[1] < 10.5f || d > 14.0f) continue;
+    const float score = h[1] - 0.5f * d;
+    if (score > best_score) { best_score = score; best = i; }
+  }
+  return best;
+}
+
+void DunkCam(uint8_t* base) {   // with g_lock held, every pass
+  static const bool env = NbaEnvOn("NBAJAM_CAMERA_DUNK");
+  if (env) g_dunk_cam = true;
+  const uint64_t now = NbaNowMs();
+  const int mode = g_mode.load();
+  if (g_dk.phase == 0) {
+    if (!g_dunk_cam || !g_have_game || mode == kFree) return;
+    const int i = DunkerNow(base);
+    float h[3];
+    if (i >= 0 && BodyHips(base, i, h)) {
+      {
+        g_dk.phase = 1;
+        g_dk.body = i;
+        g_dk.prev = mode;
+        g_dk.t0 = now;
+        g_dk.landed = 0;
+        g_dk.from = mode == kGame ? Cam::FromView(g_game) : g_free;
+        // start the circle where the camera already is, seen from the player
+        g_dk.angle0 = std::atan2(g_dk.from.eye[0] - h[0], g_dk.from.eye[2] - h[2]);
+        g_mode = kDunk;
+        REXLOG_INFO("camera: dunk cam on player {} at ({:.1f} {:.1f} {:.1f})", i + 1, h[0], h[1], h[2]);
+      }
+    }
+    return;
+  }
+  if (g_dk.phase == 1 && mode != kDunk) {   // the panel changed the mode: stop
+    g_dk.phase = 0;
+    return;
+  }
+  if (g_dk.phase != 1) return;
+  // for the first half second, keep picking: a defender can leave the floor first
+  if (now - g_dk.t0 < 500) {
+    const int i = DunkerNow(base);
+    if (i >= 0) g_dk.body = i;
+  }
+  float h[3];
+  const bool ok = BodyHips(base, g_dk.body, h);
+  if (ok) {
+    const float t = float(now - g_dk.t0) / 1000.0f;
+    const float a = g_dk.angle0 + kDunkOrbit * t;
+    // a full circle; where it passes behind the hoop (backboard, its support) it rises over them
+    const float ex = h[0] + 13.0f * std::sin(a), ez = h[2] + 13.0f * std::cos(a);
+    float ey = h[1] + 3.0f;
+    const float behind = std::fmax(0.0f, std::fmin(1.0f, (std::abs(ex) - (kHoopX - 5.0f)) / 4.0f)) *
+                         std::fmax(0.0f, std::fmin(1.0f, (9.0f - std::abs(ez)) / 4.0f));
+    if (ey < 23.0f) ey += (23.0f - ey) * behind;
+    const Cam orbit = LookAt(ex, ey, ez, h[0], h[1] + 1.5f, h[2]);
+    g_dk.last = Blend(g_dk.from, orbit, Smooth(t / 0.35f));
+    g_free = g_dk.last;
+    if (h[1] < 6.5f) { if (!g_dk.landed) g_dk.landed = now; } else g_dk.landed = 0;
+  }
+  if (!ok || (g_dk.landed && now - g_dk.landed > 350) || now - g_dk.t0 > 5000) {
+    g_dk.phase = 2;
+    g_dk.back0 = now;
+    if (g_dk.prev != kGame) g_mode = g_dk.prev;   // its own camera runs again; blended in DunkReturn
+  }
+}
+
+void DunkReturn() {   // with g_lock held, after the mode's own camera has set g_free
+  if (g_dk.phase != 2) return;
+  const float t = Smooth(float(NbaNowMs() - g_dk.back0) / 700.0f);
+  Cam target = g_free;
+  if (g_dk.prev == kGame) {
+    View v;
+    v.Load(g_enter[0]);   // the game's camera as it was when the dunk cam took over
+    target = g_entered && v.Plausible() ? Cam::FromView(v) : Cam::FromView(g_game);
+  }
+  g_free = Blend(g_dk.last, target, t);
+  if (t >= 1.0f) {
+    g_dk.phase = 0;
+    if (g_dk.prev == kGame) {
+      g_mode = kGame;
+      g_have_written = false;
+      g_give_back = true;
+    }
+  }
+}
+
+void ViewCamera(uint8_t* base) {   // with g_lock held
+  if (g_mode.load() == kView) g_free = ViewCam(base, g_view);
 }
 
 bool Near(const float a[3], const float b[3], float tol) {
@@ -603,6 +807,9 @@ std::vector<Shot> ParseShots() {
     const std::string rest = item.substr(colon + 1);
     if (rest == "off") {
       s.off = true;
+    } else if (rest.rfind("view:", 0) == 0) {
+      s.follow = kView;
+      s.d[0] = float(std::atoi(rest.c_str() + 5));
     } else if (rest.rfind("fp:", 0) == 0 || rest.rfind("behind:", 0) == 0) {
       s.follow = rest[0] == 'f' ? kFirst : kBehind;
       s.d[0] = float(std::atoi(rest.c_str() + rest.find(':') + 1));
@@ -681,7 +888,10 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
     const uint64_t now = NbaNowMs() - g_start;
     while (next < shots.size() && now >= shots[next].at) {
       const Shot& s = shots[next++];
-      if (s.follow) {
+      if (s.follow == kView) {
+        g_view = std::max(0, std::min(kViewCount - 1, int(s.d[0])));
+        g_mode = kView;
+      } else if (s.follow) {
         g_follow = int(s.d[0]);
         g_mode = s.follow;
       } else if (s.off) {
@@ -697,7 +907,7 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
         g_mode = kFree;
       }
       REXLOG_INFO("camera: shot {} at {} ms ({})", next, now,
-                  s.follow ? (s.follow == kFirst ? "first person" : "behind player")
+                  s.follow == kView ? "set view" : s.follow ? (s.follow == kFirst ? "first person" : "behind player")
                            : s.off ? "game camera" : "free camera");
     }
   }
@@ -706,7 +916,10 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
     FindHips(base);
     TrackYours(base);
   }
+  DunkCam(base);
   FollowPlayer(base);
+  ViewCamera(base);
+  DunkReturn();
   if (LogMode() == "trace") {     // once a second: what the hook sees and decides
     static uint64_t last = 0;
     const uint64_t now = NbaNowMs();
@@ -802,6 +1015,7 @@ void NbaCameraUi() {
   ImGui::RadioButton("First person (experimental)", &mode, kFirst);
   ImGui::SameLine();
   ImGui::RadioButton("Behind player (experimental)", &mode, kBehind);
+  ImGui::RadioButton("Views", &mode, kView);
   if (mode != before) {
     std::lock_guard<std::mutex> g(g_lock);
     if (mode == kFree && g_have_game) g_free = Cam::FromView(g_game);   // start where the game's camera is
@@ -809,6 +1023,17 @@ void NbaCameraUi() {
     g_mode = mode;
   }
   std::lock_guard<std::mutex> g(g_lock);
+  ImGui::SameLine();
+  ImGui::Checkbox("Dunk cam", &g_dunk_cam);
+  if (mode == kDunk) ImGui::TextDisabled("dunk cam: circling the dunk");
+  if (mode == kView) {
+    if (ImGui::ArrowButton("##vprev", ImGuiDir_Left)) g_view = (g_view + kViewCount - 1) % kViewCount;
+    ImGui::SameLine();
+    if (ImGui::ArrowButton("##vnext", ImGuiDir_Right)) g_view = (g_view + 1) % kViewCount;
+    ImGui::SameLine();
+    ImGui::Text("%s", kViews[g_view]);
+    ImGui::SliderFloat("field of view", &g_fov, 0.0f, 110.0f, g_fov < 1.0f ? "60 deg" : "%.0f deg");
+  }
   if (mode == kFirst || mode == kBehind) {
     if (g_bodies.empty()) {
       ImGui::TextDisabled("(no players found yet - start a match)");
