@@ -25,3 +25,8 @@ void NbaCameraPlayers(const std::vector<std::pair<std::string, uint32_t>>& playe
 // From the live tweaks overlay: keyboard / mouse every frame, and the panel's controls.
 void NbaCameraInput(ImGuiIO& io);
 void NbaCameraUi();
+
+// Mid-asm hook at 0x823F1A2C, the end of sub_823F1888 (the game sets its view: View,
+// gCameraPos, tViewProjection): ours goes in straight away, so what the game builds later in
+// the frame (camera-facing head cards and sprites) is built for our camera too.
+void NbaCameraSetView(PPCRegister& r27);

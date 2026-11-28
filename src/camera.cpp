@@ -1075,3 +1075,21 @@ void NbaCameraSceneDone(PPCRegister& r1) {
   std::memcpy(g_saved_at[2], g_saved[2], 64);
   g_borrowed = false;
 }
+
+void NbaCameraSetView(PPCRegister& r27) {
+  static const bool late_only = NbaEnvOn("NBAJAM_CAMERA_LATE_ONLY");   // tests: the old behaviour
+  if (late_only) return;
+  uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+  std::lock_guard<std::mutex> g(g_lock);
+  if (g_mode.load() == kGame || !g_have_game) return;
+  if (!Readable(base + kParamTable, 4) || r27.u32 != GetU(base + kParamTable)) return;
+  uint8_t* view = Param(base, r27.u32, 0xE0);
+  if (!view) return;
+  View cur;
+  cur.Load(view);
+  if (!cur.Plausible()) return;
+  float ce[3];
+  cur.Eye(ce);
+  if (!(ce[1] > 8.0f && std::abs(cur.R(1, 0)) < 1e-3f)) return;   // the gameplay camera only
+  WriteParams(base, g_free.ToView());
+}
