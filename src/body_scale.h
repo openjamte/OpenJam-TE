@@ -15,3 +15,6 @@ void NbaBodyUi();
 
 // From the overlay's animation: multiply everyone's feet and whole-body size (1 = off).
 void NbaBodyAnimate(float feet, float body);
+
+// Which way the player standing at court position (x, z) faces (unit x, z), from their pose.
+bool NbaBodyFacing(float x, float z, float* fx, float* fz);

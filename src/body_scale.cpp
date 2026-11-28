@@ -380,6 +380,103 @@ std::vector<uint32_t> ScanPoses(uint8_t* base, const uint8_t* sig0, const uint8_
 float Lifted(float rest, float feet) { return std::max(rest * 0.4f, rest - Lift(feet)); }
 
 // The panel's values into the live poses.
+// Whole player: the game copies each player's height scale into their pose (Reference.s)
+// every frame from a small table, one float per player on court (found next to nothing else
+// useful, e.g. at 0xBFC6F764). We find the table once a match - the floats in a row that match
+// the poses' height scales - learn which entry feeds which pose by nudging each one, and write
+// the game's value times ours there, so the game carries it every frame.
+struct HeightTable {
+  uint32_t at = 0;              // guest address of entry 0; 0 = not found
+  int n = 0;
+  float orig[8] = {};
+  uint32_t pose[8] = {};        // which pose (LeftFoot.t address) each entry feeds
+  float written[8] = {};
+};
+HeightTable g_heights;          // g_lock
+
+float RefScale(uint8_t* base, uint32_t a) { return GetF(base + a + PoseOffset(0, 's')); }
+
+// Not under g_lock (it sleeps); returns the table for these poses, or one with at == 0.
+HeightTable FindHeights(uint8_t* base, const std::vector<uint32_t>& poses) {
+  HeightTable h;
+  std::vector<uint32_t> players;
+  std::vector<float> want;
+  for (const uint32_t a : poses) {
+    const uint8_t* t = base + a + PoseOffset(1, 't');
+    if (!Readable(base + a + PoseOffset(0, 's'), 4) || (GetF(t) == 0.0f && GetF(t + 8) == 0.0f)) continue;
+    players.push_back(a);
+    want.push_back(RefScale(base, a));
+  }
+  const int n = int(players.size());
+  if (n < 1 || n > 8) return h;
+  auto matches = [&](const uint8_t* q) {   // the n floats at q are exactly the wanted ones, in any order
+    std::vector<float> got(static_cast<size_t>(n));
+    std::vector<float> w = want;
+    for (int i = 0; i < n; ++i) got[size_t(i)] = GetF(q + 4 * i);
+    std::sort(got.begin(), got.end());
+    std::sort(w.begin(), w.end());
+    return got == w;
+  };
+  uint32_t first_bits;
+  std::memcpy(&first_bits, &want[0], 4);
+  first_bits = __builtin_bswap32(first_bits);
+  uint64_t a = 0x40000000ull;
+  while (a < 0xC0000000ull && !h.at) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(base + a, &mbi, sizeof(mbi))) break;
+    const uint64_t start = uint64_t(reinterpret_cast<uint8_t*>(mbi.BaseAddress) - base);
+    const uint64_t end = std::min<uint64_t>(start + mbi.RegionSize, 0xC0000000ull);
+    const bool code = start >= 0x82000000ull && start < 0x83000000ull;
+    if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && !code &&
+        (mbi.Protect & 0xFF) != PAGE_READONLY) {
+      for (uint64_t x = std::max(start, a); x + 4 * n <= end && !h.at; x += 4) {
+        if (std::memcmp(base + x, &first_bits, 4) != 0) continue;
+        for (int back = 0; back < n && !h.at; ++back) {
+          const uint64_t s0 = x - 4 * uint64_t(back);
+          if (s0 < start || s0 + 4 * n > end) continue;
+          bool inside_pose = false;   // not one of the poses' own copies
+          for (const uint32_t p : poses) inside_pose |= s0 >= p - 400 && s0 < p + 4000;
+          if (!inside_pose && matches(base + s0)) h.at = uint32_t(s0);
+        }
+      }
+    }
+    if (end <= a) break;
+    a = end;
+  }
+  if (!h.at) return h;
+  h.n = n;
+  for (int i = 0; i < n; ++i) h.orig[i] = h.written[i] = GetF(base + h.at + 4 * i);
+  // which pose each entry feeds: nudge it and watch
+  for (int i = 0; i < n; ++i) {
+    uint8_t* q = base + h.at + 4 * i;
+    const float v = h.orig[i], nudged = v * 1.0005f;
+    PutF(q, nudged);
+    for (int tries = 0; tries < 10 && !h.pose[i]; ++tries) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      for (const uint32_t p : players)
+        if (std::abs(RefScale(base, p) - nudged) < 1e-6f) h.pose[i] = p;
+    }
+    PutF(q, v);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  int fed = 0;
+  for (int i = 0; i < n; ++i) fed += h.pose[i] != 0;
+  if (fed == 0) {   // a copy the game doesn't read from (the HUD keeps one): not it
+    REXLOG_INFO("body scale: 0x{:08X} looked like the height table but feeds no pose", h.at);
+    return HeightTable{};
+  }
+  REXLOG_INFO("body scale: height table at 0x{:08X}, {} players ({} matched to poses)", h.at, n, fed);
+  return h;
+}
+
+// Still ours? The game rewrites the table for a new match.
+bool HeightsCurrent(uint8_t* base) {   // with g_lock held
+  if (!g_heights.at || !Readable(base + g_heights.at, 4 * g_heights.n)) return false;
+  for (int i = 0; i < g_heights.n; ++i)
+    if (std::abs(GetF(base + g_heights.at + 4 * i) - g_heights.written[i]) > 1e-6f) return false;
+  return true;
+}
+
 int RoleOfPose(uint8_t* base, uint32_t a) {   // 0 you, 1 teammate, -1 not known from the HUD
   const uint8_t* t = base + a + PoseOffset(1, 't');   // AITrajectory: the player's court position
   return NbaCameraRole(GetF(t), GetF(t + 8));
@@ -410,21 +507,21 @@ int ApplyLive(uint8_t* base) {   // with g_lock held
       uint8_t* q = base + a + PoseOffset(j, 's');
       PutF(q, sc[0]); PutF(q + 4, sc[1]); PutF(q + 8, sc[2]);
     }
-    {   // whole player: the game's height scale (Reference.s) times ours; the game rewrites it
-        // for a new player, which is how a changed value is told from our own last write
-      static std::map<uint32_t, std::pair<float, float>> ref;   // pose -> (game's value, ours written)
-      uint8_t* q = base + a + PoseOffset(0, 's');
-      const float now = GetF(q);
-      auto it = ref.find(a);
-      if (it == ref.end() || std::abs(now - it->second.second) > 1e-6f) it = ref.insert_or_assign(a, std::make_pair(now, now)).first;
-      const float want = it->second.first * RoleBody(roles[k]);
-      PutF(q, want); PutF(q + 4, want); PutF(q + 8, want);
-      it->second.second = want;
-    }
     const float feet = RoleFeet(roles[k]);
     PutF(base + a, Lifted(g_ankle_rest[0], feet));
     PutF(base + a + kRightAnkle, Lifted(g_ankle_rest[1], feet));
     ++n;
+  }
+  // whole player: through the game's height table
+  if (HeightsCurrent(base)) {
+    for (int i = 0; i < g_heights.n; ++i) {
+      int role = -1;
+      for (size_t k = 0; k < g_poses.size(); ++k)
+        if (g_poses[k] == g_heights.pose[i]) role = roles[k];
+      const float v = g_heights.orig[i] * RoleBody(role);
+      PutF(base + g_heights.at + 4 * i, v);
+      g_heights.written[i] = v;
+    }
   }
   g_feet = Parts()[kFeetPart].value;
   return n;
@@ -496,15 +593,25 @@ void LiveThread() {
       std::lock_guard<std::mutex> g(g_lock);
       TakeSignature(base);
       const bool changed = AnyChanged();
-      static const bool test = !NbaEnv("NBAJAM_POSE_TEST").empty();
-      const bool go = g_have_sig && (changed || was_changed || test);
+      // The poses are always kept (the camera reads each player's facing from them); memory is
+      // searched again only when one stops looking like a pose, or every 10 s for new ones.
+      static uint64_t scanned = 0;
+      bool valid = !g_poses.empty();
+      for (const uint32_t a : g_poses) valid = valid && PoseOk(base, a);
+      const bool rescan = !valid || NbaNowMs() - scanned > 10000;
+      if (!g_have_sig) continue;
+      if (!rescan) {
+        if (changed || was_changed) ApplyLive(base);
+        was_changed = changed;
+        continue;
+      }
+      scanned = NbaNowMs();
       was_changed = changed;
-      if (!go) continue;
       std::memcpy(sig0, g_sig[0], 8);
       std::memcpy(sig1, g_sig[1], 8);
     }
     const std::vector<uint32_t> found = ScanPoses(base, sig0, sig1);
-    std::lock_guard<std::mutex> g(g_lock);
+    std::unique_lock<std::mutex> g(g_lock);
     std::vector<uint32_t> ok;
     for (const uint32_t a : found)
       if (PoseOk(base, a)) ok.push_back(a);
@@ -514,6 +621,15 @@ void LiveThread() {
       REXLOG_INFO("body scale: {} live pose(s) (LeftFoot.t at{})", ok.size(), list);
     }
     g_poses = ok;
+    const bool find = !HeightsCurrent(base) && !ok.empty();
+    if (find) {   // a new match (or none found yet): look for the height table, without the lock
+      g_heights = HeightTable{};
+      const std::vector<uint32_t> poses = ok;
+      g.unlock();
+      HeightTable h = FindHeights(base, poses);
+      g.lock();
+      g_heights = h;
+    }
     ApplyLive(base);
     PoseTest(base);
   }
@@ -656,4 +772,28 @@ void NbaBodyAnimate(float feet, float body) {
   g_anim_feet = feet;
   g_anim_body = body;
   ApplyLive(reinterpret_cast<uint8_t*>(NbaGuestBase()));
+}
+
+bool NbaBodyFacing(float x, float z, float* fx, float* fz) {
+  std::lock_guard<std::mutex> g(g_lock);
+  uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+  uint32_t best = 0;
+  float best_d = 2.0f * 2.0f;
+  for (const uint32_t a : g_poses) {
+    const uint8_t* t = base + a + PoseOffset(1, 't');
+    if (!Readable(t - 16, 32)) continue;
+    const float dx = GetF(t) - x, dz = GetF(t + 8) - z;
+    if (dx * dx + dz * dz < best_d) { best_d = dx * dx + dz * dz; best = a; }
+  }
+  if (!best) return false;
+  // AITrajectory's rotation: its local +x is where the player faces (checked against running)
+  const uint8_t* q = base + best + PoseOffset(1, 'q');
+  const float qx = GetF(q), qy = GetF(q + 4), qz = GetF(q + 8), qw = GetF(q + 12);
+  const float vx = 1.0f - 2.0f * (qy * qy + qz * qz);   // (1,0,0) rotated: x and z
+  const float vz = 2.0f * (qx * qz - qw * qy);
+  const float n = std::sqrt(vx * vx + vz * vz);
+  if (!(n > 0.1f)) return false;
+  *fx = vx / n;
+  *fz = vz / n;
+  return true;
 }

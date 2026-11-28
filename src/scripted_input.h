@@ -15,3 +15,6 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3);
 
 // The left stick of the pad the game listens to, -1..1 each way (up positive).
 void NbaPadLeftStick(float* x, float* y);
+
+// The real pad's right stick (x right, y up, -1..1), for looking around with our camera.
+void NbaPadRightStick(float* x, float* y);

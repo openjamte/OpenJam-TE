@@ -71,6 +71,7 @@ namespace {
 // The left stick of the pad the game is listening to (the real one, or the script's), for the
 // camera's "your player" follow. -32768..32767, up positive.
 std::atomic<int> g_stick_x{0}, g_stick_y{0};
+std::atomic<int> g_rstick_x{0}, g_rstick_y{0};
 
 int16_t GetS16(const uint8_t* p) { return int16_t(uint16_t(p[0]) << 8 | p[1]); }
 void PutS16(uint8_t* p, int v) { p[0] = uint8_t(uint16_t(v) >> 8); p[1] = uint8_t(v); }
@@ -291,6 +292,9 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
     if (present && r26.u32 == which) {
       g_stick_x = GetS16(st + 8);
       g_stick_y = GetS16(st + 10);
+      const uint8_t* first = reinterpret_cast<uint8_t*>(NbaGuestBase() + r1.u32 + 96);
+      g_rstick_x = GetS16(first + 12);
+      g_rstick_y = GetS16(first + 14);
       if (NbaModPickerPad(uint16_t(st[4] << 8 | st[5]), st[6])) {
         Silence(st);
       }
@@ -410,4 +414,9 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
 void NbaPadLeftStick(float* x, float* y) {
   *x = float(g_stick_x.load()) / 32767.0f;
   *y = float(g_stick_y.load()) / 32767.0f;
+}
+
+void NbaPadRightStick(float* x, float* y) {
+  *x = float(g_rstick_x.load()) / 32767.0f;
+  *y = float(g_rstick_y.load()) / 32767.0f;
 }

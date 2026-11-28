@@ -15,6 +15,7 @@
 // 7/9 down/up, Shift faster, right mouse drag to look. NBAJAM_CAMERA=log logs the passes.
 
 #include "camera.h"
+#include "body_scale.h"
 #include "scripted_input.h"
 #include "guest_base.h"
 #include "host.h"
@@ -483,6 +484,27 @@ void TrackYours(uint8_t* base) {   // with g_lock held, on the render thread
                 g_auto, steps);
 }
 
+// Right stick: look around / orbit, springing back when let go.
+float g_look_yaw = 0.0f, g_look_pitch = 0.0f;   // g_lock
+bool g_fp_eyes = false;                          // g_lock: first person from the eyes, not over the shoulder
+void UpdateLook() {   // with g_lock held, every pass
+  static uint64_t last = 0;
+  const uint64_t now = NbaNowMs();
+  const float dt = last ? std::fmin(0.1f, float(now - last) / 1000.0f) : 0.0f;
+  last = now;
+  float rx, ry;
+  NbaPadRightStick(&rx, &ry);
+  const bool active = std::abs(rx) > 0.2f || std::abs(ry) > 0.2f;
+  if (active) {
+    g_look_yaw += rx * 2.4f * dt;
+    g_look_pitch = std::fmax(-0.6f, std::fmin(0.8f, g_look_pitch + ry * 1.6f * dt));
+  } else {
+    const float k = std::exp(-dt * 2.5f);
+    g_look_yaw *= k;
+    g_look_pitch *= k;
+  }
+}
+
 void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
   const int mode = g_mode.load();
   if (mode != kFirst && mode != kBehind) {
@@ -536,7 +558,13 @@ void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
       std::memcpy(from, hips, sizeof(from));
     }
     float tx = 0, tz = 0;
-    if (now - sampled >= 100) {
+    float px, pz;
+    const bool from_pose = NbaBodyFacing(hips[0], hips[2], &px, &pz);
+    if (from_pose) {   // the pose knows: no guessing
+      tx = px;
+      tz = pz;
+      face_known = true;
+    } else if (now - sampled >= 100) {
       const float dt = float(now - sampled) / 1000.0f;
       const float vx = (hips[0] - from[0]) / dt, vz = (hips[2] - from[2]) / dt;
       const float speed = std::sqrt(vx * vx + vz * vz);   // court units a second
@@ -557,8 +585,9 @@ void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
       }
     }
     if (tx != 0 || tz != 0) {
-      g_face[0] += (tx - g_face[0]) * 0.3f;   // new directions come every 100 ms
-      g_face[1] += (tz - g_face[1]) * 0.3f;
+      const float k = from_pose ? 0.06f : 0.3f;   // the pose: every pass; travel: every 100 ms
+      g_face[0] += (tx - g_face[0]) * k;
+      g_face[1] += (tz - g_face[1]) * k;
       const float fn = std::sqrt(g_face[0] * g_face[0] + g_face[1] * g_face[1]) + 1e-6f;
       g_face[0] /= fn;
       g_face[1] /= fn;
@@ -568,16 +597,26 @@ void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
   g_have_hips = true;
   Cam c;
   c.yaw = std::atan2(g_face[0], g_face[1]);
-  if (mode == kFirst) {
-    c.eye[0] = hips[0] + g_face[0] * 0.8f;
+  // the right stick turns the view round the player (behind) or the head (first person)
+  const float ly = g_look_yaw, cy = std::cos(ly), sy = std::sin(ly);
+  const float dx = g_face[0] * cy + g_face[1] * sy, dz = -g_face[0] * sy + g_face[1] * cy;
+  const float rx = -dz, rz = dx;   // the player's right as we look
+  c.yaw = std::atan2(dx, dz);
+  if (mode == kFirst && g_fp_eyes) {
+    c.eye[0] = hips[0] + dx * 0.8f;
     c.eye[1] = hips[1] + 8.2f;
-    c.eye[2] = hips[2] + g_face[1] * 0.8f;
-    c.pitch = -0.08f;
+    c.eye[2] = hips[2] + dz * 0.8f;
+    c.pitch = -0.08f + g_look_pitch;
+  } else if (mode == kFirst) {   // close, just behind the right shoulder: you see yourself and the ball
+    c.eye[0] = hips[0] - dx * 7.0f + rx * 2.5f;
+    c.eye[1] = hips[1] + 5.5f - g_look_pitch * 3.0f;
+    c.eye[2] = hips[2] - dz * 7.0f + rz * 2.5f;
+    c.pitch = -0.12f + g_look_pitch;
   } else {
-    c.eye[0] = hips[0] - g_face[0] * 16.0f;
-    c.eye[1] = hips[1] + 9.0f;
-    c.eye[2] = hips[2] - g_face[1] * 16.0f;
-    c.pitch = -0.22f;
+    c.eye[0] = hips[0] - dx * 16.0f;
+    c.eye[1] = hips[1] + 9.0f - g_look_pitch * 10.0f;
+    c.eye[2] = hips[2] - dz * 16.0f;
+    c.pitch = -0.22f + g_look_pitch;
     ShowHead(base);
     // NBAJAM_CAMERA_TOP=1 (tests): straight down onto the followed position instead, so the
     // player at the centre of the picture is the one that position belongs to
@@ -833,7 +872,10 @@ void DunkReturn() {   // with g_lock held, after the mode's own camera has set g
 }
 
 void ViewCamera(uint8_t* base) {   // with g_lock held
-  if (g_mode.load() == kView) g_free = ViewCam(base, g_view);
+  if (g_mode.load() != kView) return;
+  g_free = ViewCam(base, g_view);
+  g_free.yaw += g_look_yaw;   // the right stick looks around
+  g_free.pitch = std::fmax(-1.55f, std::fmin(1.2f, g_free.pitch + g_look_pitch));
 }
 
 bool Near(const float a[3], const float b[3], float tol) {
@@ -977,6 +1019,7 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
     TrackYours(base);
   }
   CheckPaused(base);
+  UpdateLook();
   DunkCam(base);
   FollowPlayer(base);
   ViewCamera(base);
@@ -1073,7 +1116,7 @@ void NbaCameraUi() {
   ImGui::RadioButton("Game camera", &mode, kGame);
   ImGui::SameLine();
   ImGui::RadioButton("Free camera", &mode, kFree);
-  ImGui::RadioButton("First person (experimental)", &mode, kFirst);
+  ImGui::RadioButton("Close behind / first person", &mode, kFirst);
   ImGui::SameLine();
   ImGui::RadioButton("Behind player (experimental)", &mode, kBehind);
   ImGui::RadioButton("Views", &mode, kView);
@@ -1115,7 +1158,8 @@ void NbaCameraUi() {
       if (ImGui::ArrowButton("##next", ImGuiDir_Right)) g_follow = g_follow + 1 >= n ? -1 : g_follow + 1;
     }
     ImGui::SliderFloat("field of view", &g_fov, 0.0f, 110.0f, g_fov < 1.0f ? "70 deg" : "%.0f deg");
-    ImGui::TextDisabled("looks the way the player's body leans");
+    if (mode == kFirst) ImGui::Checkbox("From the eyes (true first person)", &g_fp_eyes);
+    ImGui::TextDisabled("right stick looks around; faces the way the player runs");
   } else if (mode == kFree) {
     ImGui::TextDisabled("numpad 8/5/4/6 move, 7/9 down/up, Shift faster,");
     ImGui::TextDisabled("right mouse drag to look");
