@@ -12,3 +12,6 @@ void NbaBodyTick();
 
 // The F10 panel's "Body parts" section.
 void NbaBodyUi();
+
+// From the overlay's animation: multiply everyone's feet and whole-body size (1 = off).
+void NbaBodyAnimate(float feet, float body);

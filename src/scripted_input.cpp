@@ -45,6 +45,7 @@
 // 3000:START;3000:START" and then A presses reliably reach a match.
 
 #include "scripted_input.h"
+#include "camera.h"
 #include "guest_base.h"
 
 #include "autosave_notice.h"
@@ -274,6 +275,19 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
       which = r26.u32;
       REXLOG_INFO("pad {} is the one the chooser listens to", which);
     }
+    // Our camera looks another way than the game's: turn the left stick so "up" means away
+    // from our camera (the game reads it against its own broadcast view). The game reads the
+    // sticks from its first copy of the pad state (r1+96).
+    if (present) {
+      uint8_t* first = reinterpret_cast<uint8_t*>(NbaGuestBase() + r1.u32 + 96);
+      float x = GetS16(first + 8) / 32767.0f, y = GetS16(first + 10) / 32767.0f;
+      if ((x != 0 || y != 0) && NbaCameraStick(&x, &y)) {
+        const int ix = int(std::max(-1.0f, std::min(1.0f, x)) * 32767.0f);
+        const int iy = int(std::max(-1.0f, std::min(1.0f, y)) * 32767.0f);
+        PutS16(first + 8, ix);
+        PutS16(first + 10, iy);
+      }
+    }
     if (present && r26.u32 == which) {
       g_stick_x = GetS16(st + 8);
       g_stick_y = GetS16(st + 10);
@@ -375,7 +389,12 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
   uint8_t* first = reinterpret_cast<uint8_t*>(NbaGuestBase() + r1.u32 + 96);
   first[6] = (std::max)(first[6], st[6]);
   first[7] = (std::max)(first[7], st[7]);
-  if (lx || ly) {   // the sticks are read from the first copy too
+  if (lx || ly) {   // the sticks are read from the first copy too (turned to our camera, as a real pad's)
+    float x = lx / 32767.0f, y = ly / 32767.0f;
+    if (NbaCameraStick(&x, &y)) {
+      lx = int(std::max(-1.0f, std::min(1.0f, x)) * 32767.0f);
+      ly = int(std::max(-1.0f, std::min(1.0f, y)) * 32767.0f);
+    }
     PutS16(first + 8, lx);
     PutS16(first + 10, ly);
   }

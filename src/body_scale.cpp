@@ -14,6 +14,7 @@
 // y and z the panel never changes; the other joints' offsets from the ankle were mapped in a match.
 
 #include "body_scale.h"
+#include "camera.h"
 #include "guest_base.h"
 #include "host.h"
 
@@ -24,6 +25,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -83,68 +85,198 @@ void FootAxes(float k, float out[3]) {
 
 struct Part {
   const char* label;
-  std::vector<const char*> dofs;
+  std::vector<std::string> joints;   // rig joints it scales (each one's ".s")
   float value = 1.0f;
 };
 
-// Where each scale sits in a live pose, in bytes from LeftFoot.t (the joint's position + 16).
-const std::map<std::string, int>& PoseOffsets() {
-  static const std::map<std::string, int> m = {
-      {"Hips.s", -144 + 16},     {"LeftUpLeg.s", -96 + 16},  {"LeftLeg.s", -48 + 16},
-      {"LeftFoot.s", 0 + 16},    {"RightUpLeg.s", 192 + 16}, {"RightLeg.s", 240 + 16},
-      {"RightFoot.s", 288 + 16}, {"Spine3.s", 624 + 16},     {"Neck.s", 720 + 16},
-      {"LeftHand.s", 1008 + 16}, {"LeftForeArm_Scale.s", 2112 + 16}, {"LeftArm_Scale.s", 2208 + 16},
-      {"RightHand.s", 2400 + 16}, {"RightForeArm_Scale.s", 3504 + 16}, {"RightArm_Scale.s", 3600 + 16},
-  };
-  return m;
-}
 constexpr int kRightAnkle = 288;
+
+// The player rig's joints in order (player_rig in bounce.cba); a live pose holds one 48-byte
+// entry per joint in this order - rotation, translation, scale, 16 bytes each - with
+// LeftFoot (joint 5) at the address a pose is known by.
+constexpr const char* kRigJoints[] = {
+    "Reference",  // 0, parent -1
+    "AITrajectory",  // 1, parent 0
+    "Hips",  // 2, parent 1
+    "LeftUpLeg",  // 3, parent 2
+    "LeftLeg",  // 4, parent 3
+    "LeftFoot",  // 5, parent 4
+    "LeftToeBase",  // 6, parent 5
+    "LeftFootEnd",  // 7, parent 6
+    "LeftUpLegTwist",  // 8, parent 3
+    "RightUpLeg",  // 9, parent 2
+    "RightLeg",  // 10, parent 9
+    "RightFoot",  // 11, parent 10
+    "RightToeBase",  // 12, parent 11
+    "RightFootEnd",  // 13, parent 12
+    "RightUpLegTwist",  // 14, parent 9
+    "Spine",  // 15, parent 2
+    "Spine1",  // 16, parent 15
+    "Spine2",  // 17, parent 16
+    "Spine3",  // 18, parent 17
+    "Spine4",  // 19, parent 18
+    "Neck",  // 20, parent 19
+    "Head",  // 21, parent 20
+    "Head_End",  // 22, parent 21
+    "LeftShoulder",  // 23, parent 18
+    "LeftArm",  // 24, parent 23
+    "LeftForeArm",  // 25, parent 24
+    "LeftHand",  // 26, parent 25
+    "LeftHandThumb1",  // 27, parent 26
+    "LeftHandThumb2",  // 28, parent 27
+    "LeftHandThumb3",  // 29, parent 28
+    "LeftHandThumbEnd",  // 30, parent 29
+    "LeftHandIndex1",  // 31, parent 26
+    "LeftHandIndex2",  // 32, parent 31
+    "LeftHandIndex3",  // 33, parent 32
+    "LeftHandIndexEnd",  // 34, parent 33
+    "LeftHandMiddle1",  // 35, parent 26
+    "LeftHandMiddle2",  // 36, parent 35
+    "LeftHandMiddle3",  // 37, parent 36
+    "LeftHandMiddleEnd",  // 38, parent 37
+    "LeftHandRing1",  // 39, parent 26
+    "LeftHandRing2",  // 40, parent 39
+    "LeftHandRing3",  // 41, parent 40
+    "LeftHandRingEnd",  // 42, parent 41
+    "LeftHandPinky1",  // 43, parent 26
+    "LeftHandPinky2",  // 44, parent 43
+    "LeftHandPinky3",  // 45, parent 44
+    "LeftHandPinkyEnd",  // 46, parent 45
+    "LeftHandAux",  // 47, parent 26
+    "LeftForeArmTwist",  // 48, parent 25
+    "LeftForeArm_Scale",  // 49, parent 25
+    "LeftArmTwist",  // 50, parent 24
+    "LeftArm_Scale",  // 51, parent 24
+    "RightShoulder",  // 52, parent 18
+    "RightArm",  // 53, parent 52
+    "RightForeArm",  // 54, parent 53
+    "RightHand",  // 55, parent 54
+    "RightHandThumb1",  // 56, parent 55
+    "RightHandThumb2",  // 57, parent 56
+    "RightHandThumb3",  // 58, parent 57
+    "RightHandThumbEnd",  // 59, parent 58
+    "RightHandIndex1",  // 60, parent 55
+    "RightHandIndex2",  // 61, parent 60
+    "RightHandIndex3",  // 62, parent 61
+    "RightHandIndexEnd",  // 63, parent 62
+    "RightHandMiddle1",  // 64, parent 55
+    "RightHandMiddle2",  // 65, parent 64
+    "RightHandMiddle3",  // 66, parent 65
+    "RightHandMiddleEnd",  // 67, parent 66
+    "RightHandRing1",  // 68, parent 55
+    "RightHandRing2",  // 69, parent 68
+    "RightHandRing3",  // 70, parent 69
+    "RightHandRingEnd",  // 71, parent 70
+    "RightHandPinky1",  // 72, parent 55
+    "RightHandPinky2",  // 73, parent 72
+    "RightHandPinky3",  // 74, parent 73
+    "RightHandPinkyEnd",  // 75, parent 74
+    "RightHandAux",  // 76, parent 55
+    "RightForeArmTwist",  // 77, parent 54
+    "RightForeArm_Scale",  // 78, parent 54
+    "RightArmTwist",  // 79, parent 53
+    "RightArm_Scale",  // 80, parent 53
+    "RightAnkleEffectorAux",  // 81, parent 1
+    "LeftAnkleEffectorAux",  // 82, parent 1
+    "Ball_Scale_Translate",  // 83, parent 1
+    "Ball_Rotate",  // 84, parent 83
+    "Trajectory",  // 85, parent 1
+    "TrajectoryEnd",  // 86, parent 85
+    "PropAux",  // 87, parent 1
+};
+constexpr int kRigCount = int(sizeof(kRigJoints) / sizeof(kRigJoints[0]));
+int JointIndex(const std::string& name) {
+  for (int i = 0; i < kRigCount; ++i)
+    if (name == kRigJoints[i]) return i;
+  return -1;
+}
+// kind: 'q' rotation, 't' translation, 's' scale
+int PoseOffset(int joint, char kind) { return (joint - 5) * 48 + (kind == 'q' ? -16 : kind == 't' ? 0 : 16); }
 
 std::vector<uint32_t> g_poses;      // guest address of LeftFoot.t in each live pose (g_lock)
 uint8_t g_sig[2][8];                // y z of LeftFoot.t / RightFoot.t as the game set them
 bool g_have_sig = false;
 float g_ankle_rest[2] = {0, 0};     // x of the same, before any lift
 
+// Scaling in this rig is uneven: a hand's scale alone spreads long thin fingers (seen in game),
+// so the hand is scaled with all its finger joints; but scaling every joint of the body compounds
+// (arms balloon), so the whole player uses the game's own size instead - the Reference joint's
+// scale, which the game sets to each player's height scale (ScaledHeight) - multiplied.
+std::vector<std::string> HandJoints() {
+  std::vector<std::string> out;
+  for (const char* side : {"Left", "Right"}) {
+    out.push_back(std::string(side) + "Hand");
+    for (const char* f : {"Thumb", "Index", "Middle", "Ring", "Pinky"})
+      for (int n = 1; n <= 3; ++n) out.push_back(std::string(side) + "Hand" + f + std::to_string(n));
+  }
+  return out;
+}
+enum { kFeetPart = 0, kWholePart = 8 };
 std::vector<Part>& Parts() {
   static std::vector<Part> parts = {
-      {"Big feet", {"LeftFoot.s", "RightFoot.s"}},
-      {"Hands", {"LeftHand.s", "RightHand.s"}},
-      {"Forearms", {"LeftForeArm_Scale.s", "RightForeArm_Scale.s"}},
-      {"Upper arms", {"LeftArm_Scale.s", "RightArm_Scale.s"}},
-      {"Shins", {"LeftLeg.s", "RightLeg.s"}},
-      {"Thighs", {"LeftUpLeg.s", "RightUpLeg.s"}},
-      {"Neck", {"Neck.s"}},
-      {"Chest", {"Spine3.s"}},
-      {"Whole player", {"Hips.s"}},
+      {"Big feet", {"LeftFoot", "RightFoot"}},
+      {"Hands", HandJoints()},
+      {"Forearms", {"LeftForeArm_Scale", "RightForeArm_Scale"}},
+      {"Upper arms", {"LeftArm_Scale", "RightArm_Scale"}},
+      {"Shins", {"LeftLeg", "RightLeg"}},
+      {"Thighs", {"LeftUpLeg", "RightUpLeg"}},
+      {"Neck", {"Neck"}},
+      {"Chest", {"Spine3"}},
+      {"Whole player", {}},   // the Reference joint, multiplied: see ApplyLive
   };
   return parts;
 }
 
-bool IsFoot(const char* dof) { return std::strcmp(dof, "LeftFoot.s") == 0 || std::strcmp(dof, "RightFoot.s") == 0; }
-bool IsShin(const char* dof) { return std::strcmp(dof, "LeftLeg.s") == 0 || std::strcmp(dof, "RightLeg.s") == 0; }
+// Per player on court, by role (from the HUD: you, your teammate, the other two), on top of the
+// sliders above; and what the overlay's animation sets for everyone.
+constexpr int kRoles = 4;
+const char* kRoleNames[kRoles] = {"You (P1)", "Teammate", "Opponent 1", "Opponent 2"};
+float g_role_feet[kRoles] = {1, 1, 1, 1}, g_role_body[kRoles] = {1, 1, 1, 1};
+float g_anim_feet = 1.0f, g_anim_body = 1.0f;
 
-void PutScale(uint8_t* p, const char* dof, float value) {
-  if (IsShin(dof)) value *= 1.0f + (g_feet - 1.0f) * kShinFollow;
-  float v[3] = {value, value, value};
-  if (IsFoot(dof)) FootAxes(value, v);
-  PutF(p, v[0]);
-  PutF(p + 4, v[1]);
-  PutF(p + 8, v[2]);
+bool IsFootJoint(const std::string& j) { return j == "LeftFoot" || j == "RightFoot"; }
+bool IsShinJoint(const std::string& j) { return j == "LeftLeg" || j == "RightLeg"; }
+
+float RoleFeet(int role) { return Parts()[kFeetPart].value * (role >= 0 ? g_role_feet[role] : 1.0f) * g_anim_feet; }
+float RoleBody(int role) { return Parts()[kWholePart].value * (role >= 0 ? g_role_body[role] : 1.0f) * g_anim_body; }
+
+// Every touched joint's scale (x y z) for one role (-1 = no role: the sliders only).
+std::map<std::string, std::array<float, 3>> Combined(int role) {   // with g_lock held
+  std::map<std::string, std::array<float, 3>> out;
+  const float feet = RoleFeet(role), body = RoleBody(role);
+  for (size_t k = 0; k < Parts().size(); ++k) {
+    const Part& part = Parts()[k];
+    const float v = k == kFeetPart ? feet : k == kWholePart ? body : part.value;
+    for (const std::string& j : part.joints) {
+      auto it = out.emplace(j, std::array<float, 3>{1, 1, 1}).first;
+      float a[3] = {v, v, v};
+      if (k == kFeetPart) FootAxes(v, a);
+      for (int i = 0; i < 3; ++i) it->second[size_t(i)] *= a[i];
+    }
+  }
+  const float shin = 1.0f + (feet - 1.0f) * kShinFollow;   // the shins follow the feet
+  for (const char* j : {"LeftLeg", "RightLeg"}) {
+    auto it = out.emplace(j, std::array<float, 3>{1, 1, 1}).first;
+    for (float& c : it->second) c *= shin;
+  }
+  return out;
 }
 
-// Write one scale into every slot that holds the DOF.
-int Apply(const char* dof, float value) {   // with g_lock held
-  const auto it = g_slots.find(dof);
-  if (it == g_slots.end()) return 0;
+// The rig defaults (used for players built from now on): the sliders only.
+int ApplyDefaults() {   // with g_lock held
   uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
   int n = 0;
-  for (const auto& [self, index] : it->second) {
-    if (!Readable(base + self + 64, 4)) continue;
-    const uint32_t values = GetU(base + self + 64);
-    uint8_t* p = base + values + 16 * index;
-    if (values < 0x40000000u || !Readable(p, 16)) continue;
-    PutScale(p, dof, value);
-    ++n;
+  for (const auto& [joint, sc] : Combined(-1)) {
+    const auto it = g_slots.find(joint + ".s");
+    if (it == g_slots.end()) continue;
+    for (const auto& [self, index] : it->second) {
+      if (!Readable(base + self + 64, 4)) continue;
+      const uint32_t values = GetU(base + self + 64);
+      uint8_t* q = base + values + 16 * index;
+      if (values < 0x40000000u || !Readable(q, 16)) continue;
+      PutF(q, sc[0]); PutF(q + 4, sc[1]); PutF(q + 8, sc[2]);
+      ++n;
+    }
   }
   return n;
 }
@@ -167,9 +299,7 @@ int LiftAnkles(float feet);
 // The feet also move the shins (see kShinFollow) and the ankles.
 void FeetChanged(float feet) {   // with g_lock held
   g_feet = feet;
-  for (const Part& part : Parts())
-    for (const char* d : part.dofs)
-      if (IsShin(d)) Apply(d, part.value);
+  ApplyDefaults();
   LiftAnkles(feet);
 }
 
@@ -250,28 +380,108 @@ std::vector<uint32_t> ScanPoses(uint8_t* base, const uint8_t* sig0, const uint8_
 float Lifted(float rest, float feet) { return std::max(rest * 0.4f, rest - Lift(feet)); }
 
 // The panel's values into the live poses.
+int RoleOfPose(uint8_t* base, uint32_t a) {   // 0 you, 1 teammate, -1 not known from the HUD
+  const uint8_t* t = base + a + PoseOffset(1, 't');   // AITrajectory: the player's court position
+  return NbaCameraRole(GetF(t), GetF(t + 8));
+}
+
 int ApplyLive(uint8_t* base) {   // with g_lock held
-  int n = 0;
+  // roles first: the HUD gives you and your teammate; the other two players on court are the
+  // opponents, in pose order; a pose standing at the very centre is not a player on court
+  std::vector<int> roles;
+  int next_opponent = 2;
   for (const uint32_t a : g_poses) {
+    int role = -1;
+    if (PoseOk(base, a)) {
+      const uint8_t* t = base + a + PoseOffset(1, 't');
+      const bool at_origin = GetF(t) == 0.0f && GetF(t + 8) == 0.0f;
+      role = RoleOfPose(base, a);
+      if (role < 0 && !at_origin && next_opponent < kRoles) role = next_opponent++;
+    }
+    roles.push_back(role);
+  }
+  int n = 0;
+  for (size_t k = 0; k < g_poses.size(); ++k) {
+    const uint32_t a = g_poses[k];
     if (!PoseOk(base, a)) continue;
-    for (const Part& part : Parts())
-      for (const char* d : part.dofs) {
-        const auto it = PoseOffsets().find(d);
-        if (it == PoseOffsets().end()) continue;
-        PutScale(base + a + it->second, d, part.value);
-      }
-    const float feet = g_feet = Parts()[0].value;
+    for (const auto& [joint, sc] : Combined(roles[k])) {
+      const int j = JointIndex(joint);
+      if (j < 0) continue;
+      uint8_t* q = base + a + PoseOffset(j, 's');
+      PutF(q, sc[0]); PutF(q + 4, sc[1]); PutF(q + 8, sc[2]);
+    }
+    {   // whole player: the game's height scale (Reference.s) times ours; the game rewrites it
+        // for a new player, which is how a changed value is told from our own last write
+      static std::map<uint32_t, std::pair<float, float>> ref;   // pose -> (game's value, ours written)
+      uint8_t* q = base + a + PoseOffset(0, 's');
+      const float now = GetF(q);
+      auto it = ref.find(a);
+      if (it == ref.end() || std::abs(now - it->second.second) > 1e-6f) it = ref.insert_or_assign(a, std::make_pair(now, now)).first;
+      const float want = it->second.first * RoleBody(roles[k]);
+      PutF(q, want); PutF(q + 4, want); PutF(q + 8, want);
+      it->second.second = want;
+    }
+    const float feet = RoleFeet(roles[k]);
     PutF(base + a, Lifted(g_ankle_rest[0], feet));
     PutF(base + a + kRightAnkle, Lifted(g_ankle_rest[1], feet));
     ++n;
   }
+  g_feet = Parts()[kFeetPart].value;
   return n;
 }
 
 bool AnyChanged() {   // with g_lock held
   for (const Part& part : Parts())
     if (part.value != 1.0f) return true;
-  return false;
+  for (int r = 0; r < kRoles; ++r)
+    if (g_role_feet[r] != 1.0f || g_role_body[r] != 1.0f) return true;
+  return g_anim_feet != 1.0f || g_anim_body != 1.0f;
+}
+
+// NBAJAM_POSE_TEST (tests): "ms:Joint.s=v,Joint.t=k;ms:..." from that time after start, set a
+// joint's scale to v, or its translation to k times what it was, in every live pose.
+std::map<std::pair<uint32_t, int>, std::array<float, 3>> g_t_rest;   // (pose, joint) -> translation as found
+void PoseTest(uint8_t* base) {   // with g_lock held
+  static const std::string text = NbaEnv("NBAJAM_POSE_TEST");
+  static const uint64_t start = NbaNowMs();
+  if (text.empty()) return;
+  const uint64_t t = NbaNowMs() - start;
+  std::string active;
+  size_t at = 0;
+  while (at < text.size()) {   // the last step whose time has come
+    size_t end = text.find(';', at);
+    if (end == std::string::npos) end = text.size();
+    const std::string step = text.substr(at, end - at);
+    at = end + 1;
+    const size_t colon = step.find(':');
+    if (colon != std::string::npos && std::strtoull(step.c_str(), nullptr, 10) <= t) active = step.substr(colon + 1);
+  }
+  static std::string shown;
+  if (active != shown) { shown = active; REXLOG_INFO("pose test: {}", active); }
+  size_t p = 0;
+  while (p < active.size()) {
+    size_t e = active.find(',', p);
+    if (e == std::string::npos) e = active.size();
+    const std::string item = active.substr(p, e - p);
+    p = e + 1;
+    const size_t dot = item.find('.'), eq = item.find('=');
+    if (dot == std::string::npos || eq == std::string::npos) continue;
+    const int j = JointIndex(item.substr(0, dot));
+    const char kind = item[dot + 1];
+    const float v = std::strtof(item.c_str() + eq + 1, nullptr);
+    if (j < 0) continue;
+    for (const uint32_t a : g_poses) {
+      uint8_t* q = base + a + PoseOffset(j, kind);
+      if (!Readable(q, 12)) continue;
+      if (kind == 's') {
+        PutF(q, v); PutF(q + 4, v); PutF(q + 8, v);
+      } else if (kind == 't') {
+        auto r = g_t_rest.find({a, j});
+        if (r == g_t_rest.end()) r = g_t_rest.emplace(std::make_pair(a, j), std::array<float, 3>{GetF(q), GetF(q + 4), GetF(q + 8)}).first;
+        for (int k = 0; k < 3; ++k) PutF(q + 4 * k, r->second[size_t(k)] * v);
+      }
+    }
+  }
 }
 
 // Every 2 s while any part isn't 1x (and once after a reset): find the live poses - players come
@@ -286,7 +496,8 @@ void LiveThread() {
       std::lock_guard<std::mutex> g(g_lock);
       TakeSignature(base);
       const bool changed = AnyChanged();
-      const bool go = g_have_sig && (changed || was_changed);
+      static const bool test = !NbaEnv("NBAJAM_POSE_TEST").empty();
+      const bool go = g_have_sig && (changed || was_changed || test);
       was_changed = changed;
       if (!go) continue;
       std::memcpy(sig0, g_sig[0], 8);
@@ -297,9 +508,14 @@ void LiveThread() {
     std::vector<uint32_t> ok;
     for (const uint32_t a : found)
       if (PoseOk(base, a)) ok.push_back(a);
-    if (ok != g_poses) REXLOG_INFO("body scale: {} live pose(s)", ok.size());
+    if (ok != g_poses) {
+      std::string list;
+      for (const uint32_t a : ok) list += fmt::format(" 0x{:08X}", a);
+      REXLOG_INFO("body scale: {} live pose(s) (LeftFoot.t at{})", ok.size(), list);
+    }
     g_poses = ok;
     ApplyLive(base);
+    PoseTest(base);
   }
 }
 
@@ -376,9 +592,8 @@ void NbaBodyTick() {
       for (char& c : label) c = char(std::tolower(static_cast<unsigned char>(c)));
       if (label.rfind(key, 0) != 0) continue;
       part.value = value;
-      int n = 0;
-      for (const char* d : part.dofs) n += Apply(d, value);
-      if (&part == &Parts()[0]) FeetChanged(value);
+      const int n = ApplyDefaults();
+      if (&part == &Parts()[kFeetPart]) FeetChanged(value);
       REXLOG_INFO("body scale: {} = {:.2f} ({} slots)", part.label, value, n);
     }
   }
@@ -394,17 +609,37 @@ void NbaBodyUi() {
   for (Part& part : Parts()) {
     ImGui::PushID(part.label);
     if (ImGui::SliderFloat(part.label, &part.value, 0.3f, 3.0f, "%.2fx")) {
-      for (const char* d : part.dofs) Apply(d, part.value);
-      if (&part == &Parts()[0]) FeetChanged(part.value);
+      ApplyDefaults();
+      if (&part == &Parts()[kFeetPart]) FeetChanged(part.value);
       any_changed = true;
     }
     ImGui::PopID();
   }
-  if (ImGui::Button("Reset body parts")) {
-    for (Part& part : Parts()) {
-      part.value = 1.0f;
-      for (const char* d : part.dofs) Apply(d, 1.0f);
+  ImGui::SeparatorText("Per player on court");
+  if (ImGui::BeginTable("##roles", 3, ImGuiTableFlags_SizingStretchProp)) {
+    ImGui::TableSetupColumn("player", ImGuiTableColumnFlags_WidthFixed, 90.0f);
+    ImGui::TableSetupColumn("feet");
+    ImGui::TableSetupColumn("size");
+    for (int r = 0; r < kRoles; ++r) {
+      ImGui::PushID(r);
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::TextUnformatted(kRoleNames[r]);
+      ImGui::TableSetColumnIndex(1);
+      ImGui::SetNextItemWidth(-1);
+      any_changed |= ImGui::SliderFloat("##feet", &g_role_feet[r], 0.3f, 3.0f, "feet %.2fx");
+      ImGui::TableSetColumnIndex(2);
+      ImGui::SetNextItemWidth(-1);
+      any_changed |= ImGui::SliderFloat("##size", &g_role_body[r], 0.3f, 2.5f, "size %.2fx");
+      ImGui::PopID();
     }
+    ImGui::EndTable();
+  }
+  ImGui::TextDisabled("You and your teammate come from the HUD; on top of the sliders above.");
+  if (ImGui::Button("Reset body parts")) {
+    for (Part& part : Parts()) part.value = 1.0f;
+    for (int r = 0; r < kRoles; ++r) g_role_feet[r] = g_role_body[r] = 1.0f;
+    ApplyDefaults();
     FeetChanged(1.0f);
     any_changed = true;
   }
@@ -413,4 +648,12 @@ void NbaBodyUi() {
     ImGui::TextDisabled("Shows once players are on court (looked for every 2 s while a part isn't 1x).");
   else
     ImGui::TextDisabled("Live on %d player pose(s).", int(g_poses.size()));
+}
+
+void NbaBodyAnimate(float feet, float body) {
+  std::lock_guard<std::mutex> g(g_lock);
+  if (feet == g_anim_feet && body == g_anim_body) return;
+  g_anim_feet = feet;
+  g_anim_body = body;
+  ApplyLive(reinterpret_cast<uint8_t*>(NbaGuestBase()));
 }

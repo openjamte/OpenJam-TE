@@ -30,3 +30,11 @@ void NbaCameraUi();
 // gCameraPos, tViewProjection): ours goes in straight away, so what the game builds later in
 // the frame (camera-facing head cards and sprites) is built for our camera too.
 void NbaCameraSetView(PPCRegister& r27);
+
+// From the pad hook: turn a left stick (x right, y up, -1..1) so it is relative to our camera
+// rather than the game's. False (unchanged) when the game's camera is in use.
+bool NbaCameraStick(float* x, float* y);
+
+// For the body sliders: who stands at court position (x, z) - 0 you (P1), 1 your teammate (the
+// HUD's two human slots), -1 someone else or not known.
+int NbaCameraRole(float x, float z);
