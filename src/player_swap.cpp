@@ -278,6 +278,12 @@ struct Loaded {
   std::string own;       // the texture it was loaded as
   std::string shows;     // the texture whose pixels are there now
   Xpr layout;            // the loaded one's (the memory's) layout
+  bool loose = false;    // found by the slower search (kept for the match: the quick one misses it)
+  std::string snap;      // 32 bytes from its middle as last seen / written: still there = still it
+  void Snap() { snap.assign(reinterpret_cast<const char*>(Base() + at + layout.length / 2), 32); }
+  bool Still() const {
+    return snap.size() == 32 && std::memcmp(Base() + at + layout.length / 2, snap.data(), 32) == 0;
+  }
 };
 
 // One player on court.
@@ -349,6 +355,49 @@ std::vector<std::pair<int, uint32_t>> ScanPages() {
 
 const Archive& ArchiveFor(Kind k) { return k == kName ? g_hud_ast : g_players_ast; }
 
+// A texture whose pixels in memory differ in places from its file (the HUD's name under P1 is
+// one): the page where most of 16 samples spread through it match, or 0.
+uint32_t FindLoose(const std::vector<uint8_t>& px) {
+  if (px.size() < 0x2000) return 0;
+  std::vector<size_t> at;
+  for (int i = 1; i <= 16; ++i) {
+    size_t o = (px.size() * size_t(i) / 17) & ~size_t(31);
+    // a stretch with some variety in it (blank ones match empty memory)
+    while (o + 32 < px.size()) {
+      int distinct = 0;
+      bool seen[256] = {};
+      for (size_t k = 0; k < 32; ++k) if (!seen[px[o + k]]) { seen[px[o + k]] = true; ++distinct; }
+      if (distinct >= 8) break;
+      o += 32;
+    }
+    if (o + 32 < px.size()) at.push_back(o);
+  }
+  if (at.size() < 10) return 0;
+  uint8_t* base = Base();
+  uint32_t best = 0;
+  size_t best_n = 0;
+  uint64_t a = 0xA0000000ull;
+  while (a < 0xC0000000ull) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(base + a, &mbi, sizeof(mbi))) break;
+    const uint64_t start = uint64_t(reinterpret_cast<uint8_t*>(mbi.BaseAddress) - base);
+    const uint64_t end = start + mbi.RegionSize;
+    const DWORD prot = mbi.Protect & 0xFF;
+    if (mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_GUARD) && prot != PAGE_NOACCESS) {
+      for (uint64_t p = ((start < a ? a : start) + 0xFFF) & ~0xFFFull; p + px.size() <= end; p += 0x1000) {
+        size_t n = 0;
+        for (size_t i = 0; i < at.size(); ++i) {
+          if (std::memcmp(base + p + at[i], px.data() + at[i], 32) == 0) ++n;
+          if (n + (at.size() - i - 1) <= best_n) break;   // can't beat the best
+        }
+        if (n > best_n) { best_n = n; best = uint32_t(p); }
+      }
+    }
+    a = end > a ? end : a + 0x1000;
+  }
+  return best_n >= 10 ? best : 0;
+}
+
 std::string TexOf(const Player& p, int pack, Kind k) {
   if (k == kName) return p.name_tex;
   if (p.packs.empty()) return "";
@@ -363,7 +412,7 @@ void Survey() {
   // we wrote another player's pixels to no longer looks like its own texture)
   std::vector<Loaded> loaded;
   for (const Loaded& old : g_loaded)
-    if (old.shows != old.own) loaded.push_back(old);
+    if ((old.shows != old.own || old.loose) && old.Still()) loaded.push_back(old);
   for (const auto& [pi, at] : pages) {
     const Print& pr = g_prints[size_t(pi)];
     bool known = false;
@@ -424,13 +473,42 @@ void Survey() {
     for (int k = 0; k < kKinds; ++k) s.tex[k] = find(TexOf(g_index[size_t(who)], pack, Kind(k)));
     slots.push_back(s);
   }
+  // names the samples missed (P1's): look for them by more of their pixels
+  for (Slot& sl : slots) {
+    if (sl.tex[kName] >= 0) continue;
+    const std::string want = g_index[size_t(sl.original)].name_tex;
+    if (want.empty()) continue;
+    static std::map<std::string, uint64_t> tried;   // the slow search at most once a minute per name
+    if (tried.count(want) && NbaNowMs() - tried[want] < 60000) continue;
+    tried[want] = NbaNowMs();
+    const std::vector<uint8_t> file = g_hud_ast.Read(want);
+    const Xpr x = Parse(file);
+    if (!x.ok) continue;
+    const std::vector<uint8_t> px(file.begin() + x.data, file.end());
+    const uint32_t at = FindLoose(px);
+    if (!at) continue;
+    Loaded l;
+    l.at = at;
+    l.own = want;
+    l.shows = want;
+    l.layout.ok = true;
+    l.layout.data = 0;
+    l.layout.length = x.length;
+    l.layout.shape = x.shape;
+    l.loose = true;
+    l.Snap();
+    loaded.push_back(l);
+    sl.tex[kName] = int(loaded.size()) - 1;
+    REXLOG_INFO("player swap: {} found by its pixels at 0x{:08X}", want, at);
+  }
   // a steady order for the panel: by team, then as listed
   std::sort(slots.begin(), slots.end(), [](const Slot& x, const Slot& y) {
     const Player& a = g_index[size_t(x.original)];
     const Player& b = g_index[size_t(y.original)];
     return a.team != b.team ? a.team < b.team : x.original < y.original;
   });
-  const bool changed = slots.size() != g_slots.size();
+  bool changed = slots.size() != g_slots.size();
+  for (size_t i = 0; !changed && i < slots.size(); ++i) changed = slots[i].original != g_slots[i].original;
   if (changed) {
     std::string found;
     for (const Loaded& l : loaded) found += " " + l.own;
@@ -474,6 +552,7 @@ std::string Apply(Slot& s, int to) {
     std::memcpy(Base() + l.at + l.layout.data, file.data() + x.data, x.length);
     if (kernel && kernel->memory()) kernel->memory()->InvalidateHostWrite(l.at + l.layout.data, x.length);
     l.shows = want;
+    l.Snap();
     done += std::string(done.empty() ? "" : ", ") + kKindNames[k];
   }
   // the ratings: the match keeps them as rating / 10 per match slot; find this player's slot
