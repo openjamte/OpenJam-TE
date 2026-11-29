@@ -1,0 +1,41 @@
+diff --git a/include/rex/system/xmemory.h b/include/rex/system/xmemory.h
+index 0c39a42..da93aac 100644
+--- a/include/rex/system/xmemory.h
++++ b/include/rex/system/xmemory.h
+@@ -506,6 +506,12 @@ class Memory {
+   // watched. Must be called with global critical region locking depth of 1.
+   // TODO(Triang3l): Implement data providers - this is why locking depth of 1
+   // will be required in the future.
++  // Tell everything that keeps a copy of guest physical memory (the GPU's shared memory and
++  // texture cache) that a range written from the host has changed, whether or not those
++  // pages were being watched. `virtual_address` is in one of the physical views (A/C/E).
++  // Returns whether the address was in a physical heap.
++  bool InvalidateHostWrite(uint32_t virtual_address, uint32_t length);
++
+   bool TriggerPhysicalMemoryCallbacks(
+       std::unique_lock<std::recursive_mutex> global_lock_locked_once, uint32_t virtual_address,
+       uint32_t length, bool is_write, bool unwatch_exact_range, bool unprotect = true);
+diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
+index 76cc877..fd52ad6 100644
+--- a/src/system/xmemory.cpp
++++ b/src/system/xmemory.cpp
+@@ -641,6 +641,19 @@ bool Memory::AccessViolationCallbackThunk(
+       std::move(global_lock_locked_once), host_address, is_write);
+ }
+ 
++bool Memory::InvalidateHostWrite(uint32_t virtual_address, uint32_t length) {
++  BaseHeap* heap = LookupHeap(virtual_address);
++  if (!heap || heap->heap_type() != memory::HeapType::kGuestPhysical || !length) {
++    return false;
++  }
++  const uint32_t physical = static_cast<PhysicalHeap*>(heap)->GetPhysicalAddress(virtual_address);
++  auto lock = global_critical_region_.Acquire();
++  for (auto invalidation_callback : physical_memory_invalidation_callbacks_) {
++    invalidation_callback->first(invalidation_callback->second, physical, length, true);
++  }
++  return true;
++}
++
+ bool Memory::TriggerPhysicalMemoryCallbacks(
+     std::unique_lock<std::recursive_mutex> global_lock_locked_once, uint32_t virtual_address,
+     uint32_t length, bool is_write, bool unwatch_exact_range, bool unprotect) {

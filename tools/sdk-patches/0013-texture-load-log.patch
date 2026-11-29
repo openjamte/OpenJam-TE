@@ -1,0 +1,32 @@
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+index 76f5600..5193ed7 100644
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -9,7 +9,9 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <cstdlib>
+ #include <algorithm>
++#include <atomic>
+ #include <cstdint>
+ #include <utility>
+ 
+@@ -369,6 +371,17 @@ uint32_t TextureCache::GuestToHostSwizzle(uint32_t guest_swizzle, uint32_t host_
+ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pending_load_out,
+                                       PendingSharedMemoryRange* pending_ranges_out,
+                                       size_t& pending_range_count_out) {
++  {   // REX_TEXTURE_LOG=1: every texture load, with where its data is (debugging)
++    static const bool log_loads = [] { const char* v = std::getenv("REX_TEXTURE_LOG"); return v && *v == '1'; }();
++    if (log_loads) {
++      const TextureKey& k = texture.key();
++      REXLOG_INFO("texture load: base 0x{:08X} mips 0x{:08X} {}x{} format {} tiled {} endian {} pitch {}",
++                  uint32_t(k.base_page) << 12, uint32_t(k.mip_page) << 12, k.width_minus_1 + 1,
++                  k.height_minus_1 + 1, uint32_t(k.format), uint32_t(k.tiled), uint32_t(k.endianness),
++                  uint32_t(k.pitch));
++    }
++  }
++
+   uint32_t outdated_mask = texture.outdated_mask();
+   if (!outdated_mask) {
+     return false;

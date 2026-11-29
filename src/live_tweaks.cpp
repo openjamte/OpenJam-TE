@@ -24,6 +24,7 @@
 #include "camera.h"
 #include "settings.h"
 #include "sound_packs.h"
+#include "player_swap.h"
 #include "music.h"
 #include "host.h"
 #include "scripted_input.h"
@@ -253,6 +254,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     Collect();
     if (g_reset_asked.exchange(false)) DoResetAll();   // tests (NBAJAM_MUSIC_TEST ms:reset)
     NbaSettingsTick();
+    NbaPlayerSwapStart();
     if (heads_all_ && head_ != 1.0f && !animating_) {
       const uint64_t now = NbaNowMs();
       for (Player& p : players_)
@@ -264,6 +266,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     if (animating_) Animate(io.DeltaTime);
     NbaCameraInput(io);   // the free camera flies with the panel open or closed
     NbaBodyTick();
+    if (!open_) NbaPlayerSwapNote();
     if (NbaCameraModeOn() && !open_) {   // a small reminder while the sticks are the camera's
       const ImVec2 ds = io.DisplaySize;
       ImGui::SetNextWindowPos(ImVec2(ds.x * 0.5f, ds.y - 12.0f), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
@@ -290,7 +293,13 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
       switch (page_) {
         case kCameraPage: NbaCameraUi(); break;
         case kBodyPage: NbaBodyUi(); break;
-        case kHeadsPage: Players(); Heads(); break;
+        case kHeadsPage:
+          ImGui::SeparatorText("SWAP PLAYERS");
+          NbaPlayerSwapUi();
+          ImGui::SeparatorText("HEAD SIZE");
+          Players();
+          Heads();
+          break;
         default:
           Music();
           ImGui::SeparatorText("SOUND");
@@ -429,9 +438,11 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
       return;
     }
     g_overlay_open = open_;
-    if (!open_ && (buttons & kBack)) {   // BACK + d-pad left / right: change song
+    if (!open_ && (buttons & kBack)) {   // BACK + d-pad: left / right change song, up / down swap players
       if (pressed & kRight) NbaMusicNext();
       if (pressed & kLeft) NbaMusicPrevious();
+      if (pressed & kUp) NbaPlayerSwapPad(1);
+      if (pressed & kDown) NbaPlayerSwapPad(0);
     }
     if (!open_) {
       if (nav_on_) {
