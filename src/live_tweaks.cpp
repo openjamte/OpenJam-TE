@@ -22,6 +22,7 @@
 
 #include "live_tweaks.h"
 #include "camera.h"
+#include "music.h"
 #include "host.h"
 #include "scripted_input.h"
 #include "mod_picker.h"
@@ -245,6 +246,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
         case kBodyPage: NbaBodyUi(); break;
         case kHeadsPage: Players(); Heads(); break;
         default:
+          Music();
           ImGui::SeparatorText("ANIMATE");
           Animation();
 #ifdef _WIN32
@@ -315,12 +317,27 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
   void Footer(float s) {
     ImGui::Separator();
     ImGui::PushFont(NbaTextFont(), 15.0f * s);
-    ImGui::TextColored(kQuietV, "LB/RB page  A choose  B back  LT+BACK close");
+    ImGui::TextColored(kQuietV, "LB/RB page  A choose  B back  hold BACK close");
     ImGui::PopFont();
   }
 
+  // ---------------------------------------------------------- music
+  void Music() {
+    ImGui::SeparatorText("MUSIC");
+    static const char* lists[] = {"Title screen", "Menus", "In game"};
+    int pl, n, c;
+    if (NbaMusicNowPlaying(&pl, &n, &c))
+      ImGui::Text("%s: song %d of %d", pl >= 0 && pl < 3 ? lists[pl] : "Playlist", n, c);
+    else
+      ImGui::TextDisabled("(no music playing yet)");
+    if (ImGui::Button("< Previous")) NbaMusicPrevious();
+    ImGui::SameLine();
+    if (ImGui::Button("Next >")) NbaMusicNext();
+    ImGui::TextDisabled("Any time: hold BACK and press d-pad left / right.");
+  }
+
   // ---------------------------------------------------------- the controller
-  // LT + BACK opens and closes it from the pad (F10 from the keyboard). While it's open the
+  // Hold BACK (or LT + BACK) to open and close it from the pad (F10 from the keyboard). While it's open the
   // pad drives the panel - ImGui's own gamepad navigation, fed from the pad filter - and the
   // game is handed an untouched pad.
   void PadControl(ImGuiIO& io) {
@@ -329,13 +346,30 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     NbaPadRaw(&buttons, &lt);
     const uint16_t pressed = uint16_t(buttons & ~last_buttons_);
     last_buttons_ = buttons;
-    if (lt >= 128 && (pressed & kBack)) {
+    // BACK held on its own for half a second (or LT + BACK) opens / closes the panel. Any other
+    // button during the hold (d-pad for songs, say) cancels it.
+    bool toggle = lt >= 128 && (pressed & kBack);
+    if (pressed & kBack) {
+      back_since_ = NbaNowMs();
+      back_spoilt_ = toggle;
+    } else if (buttons & kBack) {
+      if (buttons & ~kBack) back_spoilt_ = true;
+      if (!back_spoilt_ && NbaNowMs() - back_since_ >= 500) {
+        toggle = true;
+        back_spoilt_ = true;   // once per hold
+      }
+    }
+    if (toggle) {
       open_ = !open_;
       if (open_) focus_ = true;
       g_overlay_open = open_;
       return;
     }
     g_overlay_open = open_;
+    if (!open_ && (buttons & kBack)) {   // BACK + d-pad left / right: change song
+      if (pressed & kRight) NbaMusicNext();
+      if (pressed & kLeft) NbaMusicPrevious();
+    }
     if (!open_) {
       if (nav_on_) {
         io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
@@ -519,6 +553,8 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
   int page_ = kCameraPage;
   int pushed_colours_ = 0;
   uint16_t last_buttons_ = 0;
+  uint64_t back_since_ = 0;
+  bool back_spoilt_ = true;
   bool cursor_ = false;
   std::vector<Player> players_;
   float head_ = 1.0f;

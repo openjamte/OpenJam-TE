@@ -1126,6 +1126,10 @@ void NbaCameraPlayers(const std::vector<std::pair<std::string, uint32_t>>& playe
   }
 }
 
+// The real pad's left stick and triggers, for flying the free camera while the panel is open
+// (the panel only uses the d-pad and face buttons). The most-pushed pad wins.
+std::atomic<int> g_fly_x[4], g_fly_y[4], g_fly_lt[4], g_fly_rt[4];
+
 void NbaCameraInput(ImGuiIO& io) {
   if (g_mode.load() != kFree) return;
   std::lock_guard<std::mutex> g(g_lock);
@@ -1144,6 +1148,25 @@ void NbaCameraInput(ImGuiIO& io) {
   if (ImGui::IsKeyDown(ImGuiKey_Keypad4)) add(right, -1 / rn);
   if (ImGui::IsKeyDown(ImGuiKey_Keypad9)) move[1] += 1;
   if (ImGui::IsKeyDown(ImGuiKey_Keypad7)) move[1] -= 1;
+  // the pad: right stick looks (always); with the panel open the left stick flies and the
+  // triggers go down / up (closed, those still play the game)
+  float rx, ry;
+  NbaPadRightStick(&rx, &ry);
+  if (std::abs(rx) > 0.2f) c.yaw -= rx * 2.2f * dt;
+  if (std::abs(ry) > 0.2f) c.pitch = std::fmax(-1.5f, std::fmin(1.5f, c.pitch + ry * 1.6f * dt));
+  if (NbaOverlayWantsPad()) {
+    int bx = 0, by = 0, lt = 0, rt = 0;
+    for (int u = 0; u < 4; ++u) {
+      const int x = g_fly_x[u].load(), y = g_fly_y[u].load();
+      if (x * x + y * y > bx * bx + by * by) { bx = x; by = y; }
+      lt = std::max(lt, g_fly_lt[u].load());
+      rt = std::max(rt, g_fly_rt[u].load());
+    }
+    const float lx = bx / 32767.0f, ly = by / 32767.0f;
+    if (std::abs(ly) > 0.2f) add(f, ly);
+    if (std::abs(lx) > 0.2f) add(right, lx / rn);
+    move[1] += (rt - lt) / 255.0f;
+  }
   for (int i = 0; i < 3; ++i) c.eye[i] += move[i] * speed;
   // look: right mouse drag anywhere outside the panel
   if (ImGui::IsMouseDown(ImGuiMouseButton_Right) && !io.WantCaptureMouse) {
@@ -1206,6 +1229,8 @@ void NbaCameraUi() {
   } else if (mode == kFree) {
     ImGui::TextDisabled("numpad 8/5/4/6 move, 7/9 down/up, Shift faster,");
     ImGui::TextDisabled("right mouse drag to look");
+    ImGui::TextDisabled("pad: right stick looks; with this panel open");
+    ImGui::TextDisabled("left stick flies, LT / RT down / up");
     ImGui::Text("eye %.1f %.1f %.1f  yaw %.0f  pitch %.0f", g_free.eye[0], g_free.eye[1], g_free.eye[2],
                 g_free.yaw * 57.2958f, g_free.pitch * 57.2958f);
     ImGui::SliderFloat("field of view", &g_fov, 0.0f, 110.0f, g_fov < 1.0f ? "game's" : "%.0f deg");
@@ -1286,14 +1311,22 @@ int NbaCameraRole(float x, float z) {
 
 void NbaInputFilter(uint32_t user, rex::input::X_INPUT_STATE* state) {
   auto& pad = state->gamepad;
+  if (user < 4) {
+    g_fly_x[user] = static_cast<int16_t>(pad.thumb_lx);
+    g_fly_y[user] = static_cast<int16_t>(pad.thumb_ly);
+    g_fly_lt[user] = pad.left_trigger;
+    g_fly_rt[user] = pad.right_trigger;
+  }
   NbaPadRecordRaw(user, static_cast<uint16_t>(pad.buttons), pad.left_trigger);
   if (NbaOverlayWantsPad()) {   // the F10 panel is open: an untouched pad for the game
+    // ...but the right stick still turns our camera (the panel doesn't use it), so a view can
+    // be tried out with the panel up
+    NbaPadSetRightStick(user, static_cast<int16_t>(pad.thumb_rx), static_cast<int16_t>(pad.thumb_ry));
     pad.buttons = uint16_t(0);
     pad.left_trigger = 0;
     pad.right_trigger = 0;
     pad.thumb_lx = int16_t(0); pad.thumb_ly = int16_t(0);
     pad.thumb_rx = int16_t(0); pad.thumb_ry = int16_t(0);
-    NbaPadSetRightStick(user, 0, 0);
     return;
   }
   NbaPadSetRightStick(user, static_cast<int16_t>(pad.thumb_rx), static_cast<int16_t>(pad.thumb_ry));

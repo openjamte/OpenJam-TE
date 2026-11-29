@@ -46,6 +46,7 @@
 
 #include "scripted_input.h"
 #include "camera.h"
+#include "music.h"
 #include "guest_base.h"
 
 #include "autosave_notice.h"
@@ -238,6 +239,23 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
   // src/window_title.cpp counts them to put a rate in the window title.
   if (r26.u32 == 0) {
     NbaGuestFrame();
+    NbaMusicPump(r3);   // songs asked for from the overlay / pad, on this game thread
+    {   // NBAJAM_MUSIC_TEST="ms:next;ms:prev;..." (tests)
+      static const std::string plan = NbaEnv("NBAJAM_MUSIC_TEST");
+      static size_t at = 0;
+      static uint64_t start = NbaNowMs();
+      if (at < plan.size()) {
+        size_t end = plan.find_first_of(";,", at);
+        if (end == std::string::npos) end = plan.size();
+        const std::string step = plan.substr(at, end - at);
+        const size_t colon = step.find(':');
+        if (colon != std::string::npos && NbaNowMs() - start >= std::strtoull(step.c_str(), nullptr, 10)) {
+          REXLOG_INFO("music test: {}", step);
+          if (step.substr(colon + 1) == "next") NbaMusicNext(); else NbaMusicPrevious();
+          at = end + 1;
+        }
+      }
+    }
   }
   std::call_once(g_once, Parse);
   if (!g_active) {
