@@ -150,6 +150,26 @@ void Begin(uint32_t guest, unsigned long long len, unsigned long long secs) {
 }  // namespace
 
 void NbaMemWatchBuilt(uint32_t obj, const std::string& name) {
+  // NBAJAM_DUMP_PLAYER="record_name|ms|bytes|path": that player's object, so long after it's
+  // set up, to a file (comparing runs with different ratings)
+  {
+    static std::atomic<bool> dumped{false};
+    static const std::string dump = NbaEnv("NBAJAM_DUMP_PLAYER");
+    char who[96] = {}, path[400] = {};
+    unsigned long long ms = 0, bytes = 0;
+    if (!dumped.load() && std::sscanf(dump.c_str(), "%95[a-z_]|%llu|%llu|%399[^|]", who, &ms, &bytes, path) == 4 &&
+        name == who && !dumped.exchange(true)) {
+      const std::string out = path;
+      std::thread([obj, ms, bytes, out] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        FILE* f = std::fopen(out.c_str(), "wb");
+        if (!f) return;
+        std::fwrite(reinterpret_cast<uint8_t*>(NbaGuestBase()) + obj, 1, bytes, f);
+        std::fclose(f);
+        REXLOG_INFO("mem watch: dumped 0x{:08X} + {} to {}", obj, bytes, out);
+      }).detach();
+    }
+  }
   // NBAJAM_MEM_WATCH="built:record_name|hexoffset|bytes|seconds": from the moment that player's
   // object is set up at match start
   static std::atomic<bool> done{false};

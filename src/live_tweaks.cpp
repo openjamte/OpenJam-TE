@@ -702,7 +702,7 @@ void NbaLivePlayerBuilt(PPCRegister& r31) {
     std::lock_guard<std::mutex> guard(g_lock);
     if (g_built.size() < 256) g_built.push_back(r31.u32);
   }
-  static const bool watching = !NbaEnv("NBAJAM_MEM_WATCH").empty();
+  static const bool watching = !NbaEnv("NBAJAM_MEM_WATCH").empty() || !NbaEnv("NBAJAM_DUMP_PLAYER").empty();
   if (watching) {
     bool refl = false;
     if (IsPlayer(r31.u32, &refl) && !refl) NbaMemWatchBuilt(r31.u32, NameOf(r31.u32));
