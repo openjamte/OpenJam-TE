@@ -60,6 +60,7 @@ set(NBAJAMOFE_SOURCES
     src/video_tab.cpp
     src/music.cpp
     src/settings.cpp
+    src/sound_packs.cpp
     src/render_capture.cpp
     src/graphics_backend.cpp
 )

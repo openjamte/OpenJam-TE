@@ -23,6 +23,7 @@
 #include "live_tweaks.h"
 #include "camera.h"
 #include "settings.h"
+#include "sound_packs.h"
 #include "music.h"
 #include "host.h"
 #include "scripted_input.h"
@@ -292,6 +293,8 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
         case kHeadsPage: Players(); Heads(); break;
         default:
           Music();
+          ImGui::SeparatorText("SOUND");
+          NbaSoundUi();
           ImGui::SeparatorText("ANIMATE");
           Animation();
 #ifdef _WIN32

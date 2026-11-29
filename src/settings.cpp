@@ -14,6 +14,7 @@
 #include <rex/logging.h>
 
 #include "host.h"
+#include "sound_packs.h"
 
 namespace {
 
@@ -54,6 +55,7 @@ void RunAll(bool save) {
   NbaCameraSettings(save);
   NbaBodySettings(save);
   NbaOverlaySettings(save);
+  NbaSoundSettings(save);
 }
 
 }  // namespace
@@ -100,6 +102,7 @@ void NbaSettingsTick() {
     }
     Load();
     RunAll(false);
+    NbaSoundStart();   // applies the saved sound choices once the game has its banks loaded
     RunAll(true);
     written = Serialise();   // what's there now counts as saved
     last = NbaNowMs();

@@ -172,6 +172,25 @@ Cam g_free;               // the free camera (guarded by g_lock)
 View g_game;              // the game's gameplay camera, as last seen (guarded)
 View g_written;           // what we last wrote, so it isn't mistaken for the game's camera
 View g_param_last;        // what we last wrote into the view parameter
+// The last few cameras we wrote, from either place that writes: one of these coming back
+// must never be taken for the game's camera (with a camera-mode offset that fed on itself and
+// flew the camera off into the dark until the game's camera moved).
+View g_recent[8];
+int g_recent_n = 0, g_recent_at = 0;
+void Remember(const View& v) {
+  g_recent[g_recent_at] = v;
+  g_recent_at = (g_recent_at + 1) % 8;
+  if (g_recent_n < 8) ++g_recent_n;
+}
+bool OursRecently(const View& v) {
+  for (int i = 0; i < g_recent_n; ++i) {
+    const View& w = g_recent[i];
+    bool same = true;
+    for (int k = 0; k < 16 && same; ++k) same = std::abs(v.m[k] - w.m[k]) < 1e-3f;
+    if (same) return true;
+  }
+  return false;
+}
 bool g_have_written = false;
 bool g_have_game = false;
 std::atomic<uint32_t> g_replaced{0}, g_mirrored{0};
@@ -222,6 +241,7 @@ uint8_t* g_saved_at[3] = {nullptr, nullptr, nullptr};
 
 // Our camera into the game's camera parameters (view, position, view x projection).
 void WriteParams(uint8_t* base, const View& ours) {
+  Remember(ours);
   if (!Readable(base + kParamTable, 4)) return;
   const uint32_t table = GetU(base + kParamTable);
   if (table < 0x40000000u) return;
@@ -260,7 +280,7 @@ void WriteParams(uint8_t* base, const View& ours) {
     if (cur.Plausible() && std::memcmp(cur.m, g_param_last.m, sizeof(cur.m)) != 0) {
       float ce[3];
       cur.Eye(ce);
-      if (ce[1] > 8.0f && std::abs(cur.R(1, 0)) < 1e-3f) g_game = cur;
+      if (ce[1] > 8.0f && std::abs(cur.R(1, 0)) < 1e-3f && !OursRecently(cur)) g_game = cur;
     }
   }
   if (!g_entered) {                 // the game's own values, from the moment free mode began
@@ -1052,6 +1072,7 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
       ours_back = Near(e, w, 1e-3f) && std::abs(v.R(2, 2) - g_written.R(2, 2)) < 1e-5f &&
                   std::abs(v.R(0, 2) - g_written.R(0, 2)) < 1e-5f;
     }
+    ours_back = ours_back || OursRecently(v);
   }
   // The gameplay camera: high above the floor, no roll (its right axis stays level) - and
   // not our own matrix coming back through the parameters we wrote last frame.
