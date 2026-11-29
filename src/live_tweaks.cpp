@@ -22,6 +22,9 @@
 
 #include "live_tweaks.h"
 #include "camera.h"
+#include "host.h"
+#include "scripted_input.h"
+#include "mod_picker.h"
 #include "body_scale.h"
 
 #include "guest_base.h"
@@ -37,6 +40,8 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -178,6 +183,23 @@ const char* kTargetNames[kTargets] = {"Heads", "Shoes", "Bodies", "Heads and sho
 const char* kStyleNames[kStyles] = {"Pulse (together)", "Wave (one after another)",
                                     "Wobble (random)", "Grow and pop"};
 
+std::atomic<bool> g_overlay_open{false};
+
+// The front end's look (the mod picker's palette): dark navy plates, orange for what's chosen.
+constexpr ImU32 kOrange = IM_COL32(255, 162, 60, 255);
+const ImVec4 kOrangeV(1.0f, 0.635f, 0.235f, 1.0f);
+const ImVec4 kPlate(0.027f, 0.047f, 0.082f, 0.94f);
+const ImVec4 kRow(0.063f, 0.11f, 0.188f, 0.96f);
+const ImVec4 kRowHot(0.227f, 0.157f, 0.07f, 0.96f);
+const ImVec4 kEdge(0.149f, 0.212f, 0.306f, 1.0f);
+const ImVec4 kNameV(0.96f, 0.97f, 0.98f, 1.0f);
+const ImVec4 kQuietV(0.59f, 0.65f, 0.725f, 1.0f);
+enum Page { kCameraPage, kBodyPage, kHeadsPage, kFunPage, kPages };
+const char* kPageNames[kPages] = {"CAMERA", "BODY", "HEADS", "FUN"};
+// XINPUT button bits
+constexpr uint16_t kUp = 0x1, kDown = 0x2, kLeft = 0x4, kRight = 0x8, kBack = 0x20,
+                   kLB = 0x100, kRB = 0x200, kA = 0x1000, kB = 0x2000;
+
 class LiveTweaks : public rex::ui::ImGuiDialog {
  public:
   explicit LiveTweaks(rex::ui::ImGuiDrawer* drawer) : ImGuiDialog(drawer) {}
@@ -185,6 +207,15 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
  protected:
   void OnDraw(ImGuiIO& io) override {
     if (ImGui::IsKeyPressed(ImGuiKey_F10, false)) open_ = !open_;
+    {   // NBAJAM_OVERLAY_PAGE=n (tests): open on that page at start-up
+      static const std::string want = NbaEnv("NBAJAM_OVERLAY_PAGE");
+      static bool done = false;
+      if (!done && !want.empty()) { done = true; open_ = true; page_ = std::atoi(want.c_str()) % kPages; }
+      // NBAJAM_OVERLAY_CYCLE=ms (tests): step through the pages, one every ms
+      static const int cycle = std::atoi(NbaEnv("NBAJAM_OVERLAY_CYCLE").c_str());
+      if (cycle > 0) page_ = int(NbaNowMs() / uint64_t(cycle)) % kPages;
+    }
+    PadControl(io);
     // The game window hides the system cursor; ImGui draws its own while the
     // panel is up, and stops when it closes.
     if (open_ != cursor_) {
@@ -197,27 +228,139 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     NbaBodyTick();
     if (!open_) return;
 
-    ImGui::SetNextWindowSize(ImVec2(380, 0), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowPos(ImVec2(40, 80), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Live tweaks (F10)", &open_)) {
-      ImGui::End();
+    // Sized to the window: the front end is laid out for 720 lines.
+    const float s = std::max(1.0f, std::min(3.0f, io.DisplaySize.y / 720.0f));
+    PushLook(s);
+    ImGui::SetNextWindowPos(ImVec2(28 * s, 70 * s), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(470 * s, 0), ImGuiCond_Always);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, io.DisplaySize.y - 140 * s));
+    if (focus_) { ImGui::SetNextWindowFocus(); focus_ = false; }
+    const bool shown = ImGui::Begin("##livetweaks", nullptr,
+                                    ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
+    if (shown) {
+      Header(s);
+      switch (page_) {
+        case kCameraPage: NbaCameraUi(); break;
+        case kBodyPage: NbaBodyUi(); break;
+        case kHeadsPage: Players(); Heads(); break;
+        default:
+          ImGui::SeparatorText("ANIMATE");
+          Animation();
+#ifdef _WIN32
+          // The multiplier is in the game's read-only data, which only the Windows
+          // path knows how to open safely (see Write).
+          ImGui::SeparatorText("BIG HEAD CHEAT");
+          BigHead();
+#endif
+      }
+      Footer(s);
+    }
+    ImGui::End();
+    PopLook();
+  }
+
+  // ---------------------------------------------------------- the game's look
+  void PushLook(float s) {
+    ImGui::PushFont(NbaTextFont(), 19.0f * s);
+    const std::pair<ImGuiCol, ImVec4> colours[] = {
+        {ImGuiCol_WindowBg, kPlate},        {ImGuiCol_Border, kOrangeV},
+        {ImGuiCol_Text, kNameV},            {ImGuiCol_TextDisabled, kQuietV},
+        {ImGuiCol_FrameBg, kRow},           {ImGuiCol_FrameBgHovered, kRowHot},
+        {ImGuiCol_FrameBgActive, kRowHot},  {ImGuiCol_SliderGrab, kOrangeV},
+        {ImGuiCol_SliderGrabActive, kOrangeV}, {ImGuiCol_CheckMark, kOrangeV},
+        {ImGuiCol_Button, kRow},            {ImGuiCol_ButtonHovered, kRowHot},
+        {ImGuiCol_ButtonActive, kRowHot},   {ImGuiCol_Header, kRowHot},
+        {ImGuiCol_HeaderHovered, kRowHot},  {ImGuiCol_HeaderActive, kRowHot},
+        {ImGuiCol_Separator, kEdge},        {ImGuiCol_NavCursor, kOrangeV},
+        {ImGuiCol_PopupBg, kPlate},         {ImGuiCol_TableRowBg, kRow},
+        {ImGuiCol_ScrollbarBg, kRow},       {ImGuiCol_ScrollbarGrab, kEdge},
+        {ImGuiCol_ScrollbarGrabHovered, kOrangeV}, {ImGuiCol_ScrollbarGrabActive, kOrangeV},
+        {ImGuiCol_ResizeGrip, kRow},        {ImGuiCol_ResizeGripHovered, kOrangeV},
+        {ImGuiCol_ResizeGripActive, kOrangeV},
+    };
+    for (const auto& [c, v] : colours) ImGui::PushStyleColor(c, v);
+    pushed_colours_ = int(std::size(colours));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14 * s, 12 * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8 * s, 6 * s));
+  }
+  void PopLook() {
+    ImGui::PopStyleVar(5);
+    ImGui::PopStyleColor(pushed_colours_);
+    ImGui::PopFont();
+  }
+
+  void Header(float s) {
+    ImGui::PushFont(NbaDisplayFont(), 30.0f * s);
+    ImGui::TextColored(kOrangeV, "LIVE TWEAKS");
+    ImGui::PopFont();
+    // the pages, LB / RB between them
+    ImGui::PushFont(NbaDisplayFont(), 17.0f * s);
+    for (int i = 0; i < kPages; ++i) {
+      if (i) ImGui::SameLine(0, 14 * s);
+      if (i == page_) {
+        ImGui::TextColored(kOrangeV, "%s", kPageNames[i]);
+      } else {
+        ImGui::TextColored(kQuietV, "%s", kPageNames[i]);
+        if (ImGui::IsItemClicked()) page_ = i;
+      }
+    }
+    ImGui::PopFont();
+    ImGui::Separator();
+  }
+
+  void Footer(float s) {
+    ImGui::Separator();
+    ImGui::PushFont(NbaTextFont(), 15.0f * s);
+    ImGui::TextColored(kQuietV, "LB/RB page  A choose  B back  LT+BACK close");
+    ImGui::PopFont();
+  }
+
+  // ---------------------------------------------------------- the controller
+  // LT + BACK opens and closes it from the pad (F10 from the keyboard). While it's open the
+  // pad drives the panel - ImGui's own gamepad navigation, fed from the pad filter - and the
+  // game is handed an untouched pad.
+  void PadControl(ImGuiIO& io) {
+    uint16_t buttons = 0;
+    uint8_t lt = 0;
+    NbaPadRaw(&buttons, &lt);
+    const uint16_t pressed = uint16_t(buttons & ~last_buttons_);
+    last_buttons_ = buttons;
+    if (lt >= 128 && (pressed & kBack)) {
+      open_ = !open_;
+      if (open_) focus_ = true;
+      g_overlay_open = open_;
       return;
     }
-    ImGui::SeparatorText("Camera");
-    NbaCameraUi();
-    Players();
-    if (ImGui::CollapsingHeader("Body parts")) NbaBodyUi();
-    ImGui::SeparatorText("Head size");
-    Heads();
-    ImGui::SeparatorText("Animate");
-    Animation();
-#ifdef _WIN32
-    // The multiplier is in the game's read-only data, which only the Windows
-    // path knows how to open safely (see Write).
-    ImGui::SeparatorText("Big Head cheat");
-    BigHead();
-#endif
-    ImGui::End();
+    g_overlay_open = open_;
+    if (!open_) {
+      if (nav_on_) {
+        io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+        nav_on_ = false;
+      }
+      return;
+    }
+    if (!nav_on_) {
+      io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+      io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+      nav_on_ = true;
+    }
+    if (pressed & kLB) page_ = (page_ + kPages - 1) % kPages;
+    if (pressed & kRB) page_ = (page_ + 1) % kPages;
+    if ((pressed & kB) && !ImGui::IsAnyItemActive()) {   // B with nothing grabbed: close
+      open_ = false;
+      g_overlay_open = false;
+      return;
+    }
+    io.AddKeyEvent(ImGuiKey_GamepadDpadUp, buttons & kUp);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadDown, buttons & kDown);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadLeft, buttons & kLeft);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadRight, buttons & kRight);
+    io.AddKeyEvent(ImGuiKey_GamepadFaceDown, buttons & kA);
+    io.AddKeyEvent(ImGuiKey_GamepadFaceRight, buttons & kB);
   }
 
  private:
@@ -371,6 +514,11 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
   }
 
   bool open_ = false;
+  bool focus_ = false;
+  bool nav_on_ = false;
+  int page_ = kCameraPage;
+  int pushed_colours_ = 0;
+  uint16_t last_buttons_ = 0;
   bool cursor_ = false;
   std::vector<Player> players_;
   float head_ = 1.0f;
@@ -392,3 +540,5 @@ void NbaLiveTweaksCreate(rex::ui::ImGuiDrawer* drawer) {
   new LiveTweaks(drawer);  // owned by the drawer from here on
   REXLOG_INFO("live tweaks: F10 opens the panel");
 }
+
+bool NbaOverlayWantsPad() { return g_overlay_open.load(); }

@@ -18,3 +18,6 @@ void NbaLivePlayerBuilt(PPCRegister& r31);
 
 // Start drawing. Safe to call once the ImGui drawer exists.
 void NbaLiveTweaksCreate(rex::ui::ImGuiDrawer* drawer);
+
+// While the F10 panel is open it has the controller: the game is handed an untouched pad.
+bool NbaOverlayWantsPad();

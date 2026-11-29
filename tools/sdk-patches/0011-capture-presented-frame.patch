@@ -1,0 +1,155 @@
+diff --git a/include/rex/ui/presenter.h b/include/rex/ui/presenter.h
+index afb4a30..2d2876a 100644
+--- a/include/rex/ui/presenter.h
++++ b/include/rex/ui/presenter.h
+@@ -108,6 +108,12 @@ struct RawImage {
+   std::vector<uint8_t> data;
+ };
+ 
++// The final frame as shown - the game's picture with every UI layer (overlays) drawn on top.
++// Ask for one; the next presented frame is copied (where the surface allows reading it back)
++// and can then be taken, once. Vulkan only for now.
++void RequestPresentedFrameCapture();
++bool TakePresentedFrameCapture(RawImage& image_out);
++
+ // The presenter displays up to two layers of content on a host surface:
+ // - Guest output image, focusing on lowering latency and maintaining stable
+ //   frame pacing, with various scaling and sharpening methods and letterboxing;
+diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+index 23645ef..96e9d2a 100644
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <mutex>
+ #include <algorithm>
+ #include <atomic>
+ #include <cstddef>
+@@ -60,6 +61,25 @@ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_relaxed, true, "UI/Vulkan",
+ 
+ namespace rex {
+ namespace ui {
++
++namespace {
++std::atomic<bool> g_frame_capture_wanted{false};
++std::mutex g_frame_capture_lock;
++RawImage g_frame_capture;
++bool g_frame_capture_ready = false;
++}  // namespace
++
++void RequestPresentedFrameCapture() { g_frame_capture_wanted = true; }
++
++bool TakePresentedFrameCapture(RawImage& image_out) {
++  std::lock_guard<std::mutex> lock(g_frame_capture_lock);
++  if (!g_frame_capture_ready) return false;
++  image_out = std::move(g_frame_capture);
++  g_frame_capture = RawImage();
++  g_frame_capture_ready = false;
++  return true;
++}
++
+ namespace vulkan {
+ 
+ #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
+@@ -1333,6 +1353,10 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+   swapchain_create_info.imageExtent = image_extent;
+   swapchain_create_info.imageArrayLayers = 1;
+   swapchain_create_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++  if (surface_capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
++    // so the presented frame can be captured (RequestPresentedFrameCapture)
++    swapchain_create_info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++  }
+   uint32_t swapchain_queue_family_indices[2];
+   if (queue_family_index_graphics_compute != queue_family_index_present) {
+     // Using concurrent sharing mode to avoid an explicit ownership transfer
+@@ -1840,6 +1864,9 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+                 swapchain_effect, paint_context_.swapchain_render_pass);
+             if (swapchain_effect_pipeline.swapchain_pipeline == VK_NULL_HANDLE) {
+               guest_output_flow.effect_count = 0;
++            } else {
++              swapchain_effect_pipeline.swapchain_format =
++                  paint_context_.swapchain_render_pass_format;
+             }
+           }
+         }
+@@ -2153,6 +2180,47 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+ 
+   dfn.vkCmdEndRenderPass(draw_command_buffer);
+ 
++  // A capture of the frame as presented: copy the swapchain image (now in the present layout,
++  // with the UI on it) to a readback buffer, then back to the present layout.
++  VkBuffer capture_buffer = VK_NULL_HANDLE;
++  VkDeviceMemory capture_memory = VK_NULL_HANDLE;
++  const VkExtent2D capture_extent = paint_context_.swapchain_extent;
++  if (execute_ui_drawers && g_frame_capture_wanted.exchange(false) &&
++      swapchain_image_index < paint_context_.swapchain_images.size() &&
++      util::CreateDedicatedAllocationBuffer(
++          vulkan_device_, VkDeviceSize(4) * capture_extent.width * capture_extent.height,
++          VK_BUFFER_USAGE_TRANSFER_DST_BIT, util::MemoryPurpose::kReadback, capture_buffer,
++          capture_memory)) {
++    const VkImage image = paint_context_.swapchain_images[swapchain_image_index];
++    VkImageMemoryBarrier barrier = {};
++    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++    barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
++    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    barrier.image = image;
++    barrier.subresourceRange = util::InitializeSubresourceRange();
++    dfn.vkCmdPipelineBarrier(draw_command_buffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
++    VkBufferImageCopy copy = {};
++    copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++    copy.imageSubresource.layerCount = 1;
++    copy.imageExtent.width = capture_extent.width;
++    copy.imageExtent.height = capture_extent.height;
++    copy.imageExtent.depth = 1;
++    dfn.vkCmdCopyImageToBuffer(draw_command_buffer, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                               capture_buffer, 1, &copy);
++    barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    barrier.dstAccessMask = 0;
++    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++    dfn.vkCmdPipelineBarrier(draw_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1,
++                             &barrier);
++  }
++
+   dfn.vkEndCommandBuffer(draw_command_buffer);
+ 
+   VkPipelineStageFlags acquire_semaphore_wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+@@ -2227,6 +2295,30 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+     }
+   }
+ 
++  if (capture_buffer != VK_NULL_HANDLE) {
++    paint_context_.submission_tracker.AwaitAllSubmissionsCompletion();   // the copy is done
++    const VkDevice device = vulkan_device_->device();
++    void* mapped = nullptr;
++    if (dfn.vkMapMemory(device, capture_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS) {
++      RawImage image;
++      image.width = capture_extent.width;
++      image.height = capture_extent.height;
++      image.stride = size_t(image.width) * 4;
++      image.data.resize(image.stride * image.height);
++      std::memcpy(image.data.data(), mapped, image.data.size());
++      dfn.vkUnmapMemory(device, capture_memory);
++      const VkFormat format = paint_context_.swapchain_render_pass_format;
++      if (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB) {
++        for (size_t i = 0; i + 3 < image.data.size(); i += 4) std::swap(image.data[i], image.data[i + 2]);
++      }
++      std::lock_guard<std::mutex> lock(g_frame_capture_lock);
++      g_frame_capture = std::move(image);
++      g_frame_capture_ready = true;
++    }
++    dfn.vkDestroyBuffer(device, capture_buffer, nullptr);
++    dfn.vkFreeMemory(device, capture_memory, nullptr);
++  }
++
+   VkPresentInfoKHR present_info;
+   present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+   present_info.pNext = nullptr;

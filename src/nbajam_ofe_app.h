@@ -17,6 +17,7 @@
 #include "host.h"
 #include "menu_exit.h"
 #include "live_tweaks.h"
+#include "camera.h"
 #include "mod_picker.h"
 #include "null_page.h"
 #include "render_capture.h"
@@ -249,6 +250,10 @@ class NbajamOfeApp : public rex::ReXApp {
     // the game's own input still while it does; see src/mod_picker.cpp.
     NbaModPickerUseInput(
         static_cast<rex::input::InputSystem*>(runtime()->input_system()));
+    // Every pad state passes the camera's filter (sticks turned to our camera, the right stick
+    // read for looking around) and every vibration the rumble switch; see src/camera.cpp.
+    rex::input::InputSystem::SetStateFilter(NbaInputFilter);
+    rex::input::InputSystem::SetVibrationFilter(NbaVibrationFilter);
     // The Video tab is changed from the game's thread, and fullscreen has to
     // be switched from the window's; see src/video_settings.cpp.
     NbaVideoUseUiThread([this](std::function<void()> fn) {

@@ -18,3 +18,10 @@ void NbaPadLeftStick(float* x, float* y);
 
 // The real pad's right stick (x right, y up, -1..1), for looking around with our camera.
 void NbaPadRightStick(float* x, float* y);
+
+// From the runtime's pad filter: the right stick a real pad (user 0-3) is sending.
+void NbaPadSetRightStick(uint32_t user, int x, int y);
+
+// The real pads' buttons and left trigger as last read (all pads together), for the overlay.
+void NbaPadRecordRaw(uint32_t user, uint16_t buttons, uint8_t left_trigger);
+void NbaPadRaw(uint16_t* buttons, uint8_t* left_trigger);

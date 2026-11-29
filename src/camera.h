@@ -38,3 +38,9 @@ bool NbaCameraStick(float* x, float* y);
 // For the body sliders: who stands at court position (x, z) - 0 you (P1), 1 your teammate (the
 // HUD's two human slots), -1 someone else or not known.
 int NbaCameraRole(float x, float z);
+
+namespace rex::input { struct X_INPUT_STATE; struct X_INPUT_VIBRATION; }
+// The runtime's pad filters (registered at start-up): every pad state the game is given, and
+// every vibration it asks for (false = dropped).
+void NbaInputFilter(uint32_t user, rex::input::X_INPUT_STATE* state);
+bool NbaVibrationFilter(uint32_t user, rex::input::X_INPUT_VIBRATION* vibration);

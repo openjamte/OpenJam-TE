@@ -23,7 +23,18 @@ class RenderCapture final : public rex::ui::ImGuiDialog {
   void OnDraw(ImGuiIO&) override {
     if (NbaNowMs() < due_) return;
     rex::ui::RawImage image;
-    if (!presenter_->CaptureGuestOutput(image) || !image.width || !image.height ||
+    // NBAJAM_CAPTURE_FULL=1: the frame as shown, overlays and all (asked for here, copied by
+    // the presenter on the next frame, taken on a later draw)
+    static const bool full = NbaEnvOn("NBAJAM_CAPTURE_FULL");
+    if (full) {
+      if (!asked_) {
+        rex::ui::RequestPresentedFrameCapture();
+        asked_ = true;
+        return;
+      }
+      if (!rex::ui::TakePresentedFrameCapture(image)) return;
+    }
+    if ((!full && !presenter_->CaptureGuestOutput(image)) || !image.width || !image.height ||
         image.stride < size_t(image.width) * 4 ||
         image.data.size() < (size_t(image.height) - 1) * image.stride +
                                 size_t(image.width) * 4) {
@@ -55,6 +66,7 @@ class RenderCapture final : public rex::ui::ImGuiDialog {
   rex::ui::Presenter* presenter_;
   std::filesystem::path path_;
   uint64_t due_;
+  bool asked_ = false;
 };
 }  // namespace
 

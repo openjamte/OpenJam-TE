@@ -107,6 +107,7 @@ struct Step {
   uint16_t bits = 0;
   int lx = 0, ly = 0;   // left stick
   std::string name;
+  int rx = 0, ry = 0;   // right stick
 };
 
 std::vector<Step> g_steps;
@@ -181,7 +182,7 @@ void Parse() {
     // A step can hold more than one button at once, joined with '+', because
     // some things are deliberately two-button - BACK+Y swaps the mod.
     uint16_t bits = 0;
-    int lx = 0, ly = 0;
+    int lx = 0, ly = 0, rx = 0, ry = 0;
     bool known = true;
     for (size_t at = 0; at <= name.size() && known;) {
       const size_t plus = name.find('+', at);
@@ -194,6 +195,13 @@ void Parse() {
         if (one == "LSR") lx = 32000;
         if (one == "LSU") ly = 32000;
         if (one == "LSD") ly = -32000;
+        continue;
+      }
+      if (one == "RSL" || one == "RSR" || one == "RSU" || one == "RSD") {   // right stick
+        if (one == "RSL") rx = -32000;
+        if (one == "RSR") rx = 32000;
+        if (one == "RSU") ry = 32000;
+        if (one == "RSD") ry = -32000;
         continue;
       }
       bool hit = false;
@@ -213,7 +221,7 @@ void Parse() {
       continue;
     }
     clock += delay;
-    g_steps.push_back({clock, clock + hold, bits, lx, ly, name});
+    g_steps.push_back({clock, clock + hold, bits, lx, ly, name, rx, ry});
     clock += hold;
   }
   g_active = !g_steps.empty();
@@ -276,25 +284,12 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
       which = r26.u32;
       REXLOG_INFO("pad {} is the one the chooser listens to", which);
     }
-    // Our camera looks another way than the game's: turn the left stick so "up" means away
-    // from our camera (the game reads it against its own broadcast view). The game reads the
-    // sticks from its first copy of the pad state (r1+96).
-    if (present) {
-      uint8_t* first = reinterpret_cast<uint8_t*>(NbaGuestBase() + r1.u32 + 96);
-      float x = GetS16(first + 8) / 32767.0f, y = GetS16(first + 10) / 32767.0f;
-      if ((x != 0 || y != 0) && NbaCameraStick(&x, &y)) {
-        const int ix = int(std::max(-1.0f, std::min(1.0f, x)) * 32767.0f);
-        const int iy = int(std::max(-1.0f, std::min(1.0f, y)) * 32767.0f);
-        PutS16(first + 8, ix);
-        PutS16(first + 10, iy);
-      }
-    }
+    // (A real pad's sticks are turned to our camera, and its right stick read, in the runtime's
+    // pad filter - see NbaInputFilter in camera.cpp; the game doesn't read real pads here.)
     if (present && r26.u32 == which) {
       g_stick_x = GetS16(st + 8);
       g_stick_y = GetS16(st + 10);
-      const uint8_t* first = reinterpret_cast<uint8_t*>(NbaGuestBase() + r1.u32 + 96);
-      g_rstick_x = GetS16(first + 12);
-      g_rstick_y = GetS16(first + 14);
+
       if (NbaModPickerPad(uint16_t(st[4] << 8 | st[5]), st[6])) {
         Silence(st);
       }
@@ -334,7 +329,7 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
   }
 
   uint16_t inject = 0;
-  int lx = 0, ly = 0;
+  int lx = 0, ly = 0, rx = 0, ry = 0;
   int index = -1;
   for (size_t i = 0; i < g_steps.size(); ++i) {
     const Step& s = g_steps[i];
@@ -342,6 +337,8 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
       inject |= s.bits;
       if (s.lx) lx = s.lx;
       if (s.ly) ly = s.ly;
+      if (s.rx) rx = s.rx;
+      if (s.ry) ry = s.ry;
       index = int(i);
     }
   }
@@ -379,6 +376,8 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
   PutS16(st + 10, ly);
   g_stick_x = lx;
   g_stick_y = ly;
+  g_rstick_x = rx;
+  g_rstick_y = ry;
   if (inject & kFakeLeftTrigger) st[6] = 0xFF;
   if (inject & kFakeRightTrigger) st[7] = 0xFF;
   // A test can ask for the left trigger to be held down for the whole run.
@@ -416,7 +415,36 @@ void NbaPadLeftStick(float* x, float* y) {
   *y = float(g_stick_y.load()) / 32767.0f;
 }
 
+extern std::atomic<int> g_real_rs[4][2];
 void NbaPadRightStick(float* x, float* y) {
-  *x = float(g_rstick_x.load()) / 32767.0f;
-  *y = float(g_rstick_y.load()) / 32767.0f;
+  int bx = g_rstick_x.load(), by = g_rstick_y.load();
+  for (int u = 0; u < 4; ++u) {
+    const int rx = g_real_rs[u][0].load(), ry = g_real_rs[u][1].load();
+    if (rx * rx + ry * ry > bx * bx + by * by) { bx = rx; by = ry; }
+  }
+  *x = float(bx) / 32767.0f;
+  *y = float(by) / 32767.0f;
+}
+
+std::atomic<int> g_real_rs[4][2] = {};
+void NbaPadSetRightStick(uint32_t user, int x, int y) {
+  if (user >= 4) return;
+  g_real_rs[user][0] = x;
+  g_real_rs[user][1] = y;
+}
+
+std::atomic<uint32_t> g_raw_pad[4] = {};   // buttons << 8 | left trigger
+void NbaPadRecordRaw(uint32_t user, uint16_t buttons, uint8_t left_trigger) {
+  if (user < 4) g_raw_pad[user] = uint32_t(buttons) << 8 | left_trigger;
+}
+void NbaPadRaw(uint16_t* buttons, uint8_t* left_trigger) {
+  uint16_t b = 0;
+  uint8_t lt = 0;
+  for (auto& p : g_raw_pad) {
+    const uint32_t v = p.load();
+    b |= uint16_t(v >> 8);
+    lt = std::max(lt, uint8_t(v & 0xFF));
+  }
+  *buttons = b;
+  *left_trigger = lt;
 }
