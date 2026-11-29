@@ -279,3 +279,17 @@ void NbaStatPump(PPCRegister& r3) {
   }
   ctx = saved;
 }
+
+bool NbaStatSetTextIfLoaded(const char* key, int id, const std::string& text) {
+  // Only a value another player in the match already has: its hash is in the entry's table and
+  // whatever it names (a package's animations) is loaded. Others broke rendering for everyone
+  // (packages not loaded in this match), so they're left alone.
+  const uint32_t h = Fnv1(text.c_str());
+  bool known = false;
+  for (int other = 0; other < 8 && !known; ++other) {
+    uint32_t v;
+    if (other != id && NbaStatGetInt(key, other, &v) && v == h) known = true;
+  }
+  if (!known) return false;
+  return NbaStatSetInt(key, id, h);
+}

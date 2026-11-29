@@ -56,6 +56,7 @@
 #include "host.h"
 #include "inflate.h"
 #include "stat_store.h"
+#include "body_scale.h"
 
 namespace {
 
@@ -596,16 +597,45 @@ std::string Apply(Slot& s, int to) {
     if (s.stat_id >= 0 && NbaStatSetRatings(s.stat_id, set)) {
       done += std::string(done.empty() ? "" : ", ") + "ratings";
       if (p.height > 0 && NbaStatSetHeight(s.stat_id, p.height)) done += ", height";
+      // the build, as arm bulk (the body itself isn't swapped - see kModel): thin and ripped
+      // measured against average in bone space (nbajam-ofe-tools RUNTIME_FINDINGS)
+      // Off unless NBAJAM_SWAP_ARMS=1: the arm bulk goes through body_scale's pose writes, and
+      // with them on, players (others too) lost their legs mid-animation in tests - the same
+      // writes the BODY sliders make. Until those are made safe, the build isn't approximated.
+      static const bool arms = NbaEnvOn("NBAJAM_SWAP_ARMS");
+      if (!builds && arms) {
+        auto bulk = [](const std::string& geo, float out[4]) {
+          out[0] = out[1] = out[2] = out[3] = 1;
+          if (geo == "THIN_BODY_GEO") { out[0] = 0.83f; out[1] = 0.91f; out[2] = 0.80f; out[3] = 0.94f; }
+          if (geo == "RIPPED_BODY_GEO") { out[0] = 1.07f; out[1] = 1.05f; out[2] = 1.06f; out[3] = 1.12f; }
+        };
+        float from[4], want[4];
+        bulk(orig.model, from);
+        bulk(p.model, want);
+        NbaBodySetBuild(s.stat_id, want[0] / from[0], want[1] / from[1], want[2] / from[2], want[3] / from[3]);
+        if (orig.model != p.model && !orig.model.empty() && !p.model.empty()) done += ", build (arms)";
+      }
+      // NBAJAM_SWAP_SKIP (tests): any of dunk, shot, loco, extras - left out of a swap
+      static const std::string skip = NbaEnv("NBAJAM_SWAP_SKIP");
       static const char* const kExtraKeys[] = {"PLAYER_SPEECH_ID", "PLAYER_HOTSPOT_ID", "PLAYER_ARCHETYPE",
                                                "PLAYER_HANDEDNESS", "PLAYER_WEIGHT"};
       int extras = 0;
-      for (size_t k = 0; k < p.extras.size() && k < 5; ++k)
+      for (size_t k = 0; k < p.extras.size() && k < 5 && skip.find("extras") == std::string::npos; ++k)
         extras += NbaStatSetInt(kExtraKeys[k], s.stat_id, uint32_t(p.extras[k])) ? 1 : 0;
       if (extras) done += ", announcer and hot spot";
       static const char* const kMoveKeys[] = {"PLAYER_PACKAGE_DUNK", "PLAYER_PACKAGE_SHOT", "PLAYER_PACKAGE_LOCO"};
-      for (size_t k = 0; k < p.moves.size() && k < 3; ++k)
-        if (!p.moves[k].empty()) NbaStatSetText(kMoveKeys[k], s.stat_id, p.moves[k]);
-      if (!p.moves.empty()) done += ", moves";
+      static const char* const kMoveNames[] = {"dunk", "shot", "loco"};
+      // Moves are off unless NBAJAM_SWAP_MOVES=1: changing a player's dunk/shot packages mid-match
+      // (even to ones loaded for another player) left players' legs missing in the frames after,
+      // other players' too - the animation system doesn't take a package changing under it.
+      static const bool moves = NbaEnvOn("NBAJAM_SWAP_MOVES");
+      for (size_t k = 0; moves && k < p.moves.size() && k < 3; ++k)
+        if (!p.moves[k].empty() && skip.find(kMoveNames[k]) == std::string::npos) {
+          // only packages another player on court has (loaded); setting one that isn't loaded
+          // (through the game's setter, NbaStatSetText) broke every player's animation
+          if (NbaStatSetTextIfLoaded(kMoveKeys[k], s.stat_id, p.moves[k]))
+            done += std::string(", ") + kMoveNames[k];
+        }
       float now[10];
       if (NbaStatRatings(s.stat_id, now))
         REXLOG_INFO("player swap: match slot {} ratings now {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f}",
@@ -806,7 +836,7 @@ void NbaPlayerSwapUi() {
       g_wake.notify_one();
     }
     ImGui::TextDisabled("Face, skin, shoes and HUD name, from the same team, where the face fits.");
-    ImGui::TextDisabled("Ratings, height, moves and announcer call change too.");
+    ImGui::TextDisabled("Ratings, height and announcer call change too.");
     ImGui::TextDisabled("(Shoes stay when a teammate on court wears the same ones.)");
     ImGui::TextDisabled("Pad: Share + up = next player for the marked one, + down = mark the next.");
   }

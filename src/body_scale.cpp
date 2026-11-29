@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 #include <mutex>
 #include <chrono>
 #include <string>
@@ -395,6 +396,17 @@ struct HeightTable {
 };
 HeightTable g_heights;          // g_lock
 
+// A player's build as arm bulk, per height-table slot (= the player's slot in the match), set by
+// the live player swap: thickness across the upper arms and forearms (the rig's *_Scale joints,
+// which nothing hangs off), y and z in the bone's own space (x runs along the bone).
+struct Build { float up_y = 1, up_z = 1, fore_y = 1, fore_z = 1; };
+Build g_build[8];               // g_lock
+bool AnyBuild() {
+  for (const Build& b : g_build)
+    if (b.up_y != 1 || b.up_z != 1 || b.fore_y != 1 || b.fore_z != 1) return true;
+  return false;
+}
+
 float RefScale(uint8_t* base, uint32_t a) { return GetF(base + a + PoseOffset(0, 's')); }
 
 // Not under g_lock (it sleeps); returns the table for these poses, or one with at == 0.
@@ -483,6 +495,9 @@ int RoleOfPose(uint8_t* base, uint32_t a) {   // 0 you, 1 teammate, -1 not known
   return NbaCameraRole(GetF(t), GetF(t + 8));
 }
 
+std::set<std::pair<uint32_t, int>> g_written_scale;   // (pose, joint) scales we've set off 1x
+std::set<uint32_t> g_ankles_lifted;                    // poses whose ankles we've lifted
+
 int ApplyLive(uint8_t* base) {   // with g_lock held
   // roles first: the HUD gives you and your teammate; the other two players on court are the
   // opponents, in pose order; a pose standing at the very centre is not a player on court
@@ -502,15 +517,38 @@ int ApplyLive(uint8_t* base) {   // with g_lock held
   for (size_t k = 0; k < g_poses.size(); ++k) {
     const uint32_t a = g_poses[k];
     if (!PoseOk(base, a)) continue;
-    for (const auto& [joint, sc] : Combined(roles[k])) {
+    auto scales = Combined(roles[k]);
+    // the swapped-in player's build, for the slot whose height entry feeds this pose
+    for (int i = 0; i < g_heights.n && i < 8; ++i) {
+      if (g_heights.pose[i] != a) continue;
+      const Build& b = g_build[i];
+      for (const char* side : {"Left", "Right"}) {
+        auto up = scales.emplace(std::string(side) + "Arm_Scale", std::array<float, 3>{1, 1, 1}).first;
+        up->second[1] *= b.up_y;
+        up->second[2] *= b.up_z;
+        auto fore = scales.emplace(std::string(side) + "ForeArm_Scale", std::array<float, 3>{1, 1, 1}).first;
+        fore->second[1] *= b.fore_y;
+        fore->second[2] *= b.fore_z;
+      }
+    }
+    // Only what is changed: a joint left at 1x, and the ankles with no lift, are left as the game
+    // has them (writing them anyway - e.g. when only the live swap's arm build was set - took
+    // players' legs away mid-animation).
+    for (const auto& [joint, sc] : scales) {
       const int j = JointIndex(joint);
       if (j < 0) continue;
+      if (sc[0] == 1.0f && sc[1] == 1.0f && sc[2] == 1.0f && !g_written_scale.count({a, j})) continue;
       uint8_t* q = base + a + PoseOffset(j, 's');
       PutF(q, sc[0]); PutF(q + 4, sc[1]); PutF(q + 8, sc[2]);
+      if (sc[0] == 1.0f && sc[1] == 1.0f && sc[2] == 1.0f) g_written_scale.erase({a, j});   // back to 1x: done
+      else g_written_scale.insert({a, j});
     }
     const float feet = RoleFeet(roles[k]);
-    PutF(base + a, Lifted(g_ankle_rest[0], feet));
-    PutF(base + a + kRightAnkle, Lifted(g_ankle_rest[1], feet));
+    if (feet != 1.0f || g_ankles_lifted.count(a)) {
+      PutF(base + a, Lifted(g_ankle_rest[0], feet));
+      PutF(base + a + kRightAnkle, Lifted(g_ankle_rest[1], feet));
+      if (feet != 1.0f) g_ankles_lifted.insert(a); else g_ankles_lifted.erase(a);
+    }
     ++n;
   }
   // whole player: through the game's height table
@@ -529,6 +567,7 @@ int ApplyLive(uint8_t* base) {   // with g_lock held
 }
 
 bool AnyChanged() {   // with g_lock held
+  if (AnyBuild()) return true;
   for (const Part& part : Parts())
     if (part.value != 1.0f) return true;
   for (int r = 0; r < kRoles; ++r)
@@ -659,6 +698,14 @@ void NbaBodyRecord(uint32_t self, uint32_t index, const char* name) {
 }
 
 bool g_settings_pending = false;   // g_lock: loaded values to apply once the rig is set up
+
+void NbaBodySetBuild(int slot, float up_y, float up_z, float fore_y, float fore_z) {
+  std::lock_guard<std::mutex> g(g_lock);
+  if (slot < 0 || slot >= 8) return;
+  g_build[slot] = {up_y, up_z, fore_y, fore_z};
+  StartLive();
+  REXLOG_INFO("body scale: slot {} arms x{:.2f}/{:.2f}, forearms x{:.2f}/{:.2f}", slot, up_y, up_z, fore_y, fore_z);
+}
 
 void NbaBodyResetAll() {
   std::lock_guard<std::mutex> g(g_lock);

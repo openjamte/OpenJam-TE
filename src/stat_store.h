@@ -27,6 +27,9 @@ bool NbaStatSetInt(const char* key, int id, uint32_t v);
 // NbaStatPump (the pad hook), so the entry's table knows the text.
 void NbaStatSetText(const char* key, int id, const std::string& text);
 void NbaStatPump(PPCRegister& r3);
+// A text value only when another player in the match already has it (so it's loaded); written
+// as its hash, no game call. False (and nothing written) otherwise.
+bool NbaStatSetTextIfLoaded(const char* key, int id, const std::string& text);
 
 // The hook (sub_82712CB0's entry).
 void NbaStatSet(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5);

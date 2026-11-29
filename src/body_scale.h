@@ -14,6 +14,8 @@ void NbaBodyTick();
 void NbaBodyUi();
 // Every body slider back to 1x (and the foot shape to its default), live.
 void NbaBodyResetAll();
+// The live player swap's build for a match slot: arm bulk across the bone (1 = as built).
+void NbaBodySetBuild(int slot, float up_y, float up_z, float fore_y, float fore_z);
 
 // From the overlay's animation: multiply everyone's feet and whole-body size (1 = off).
 void NbaBodyAnimate(float feet, float body);
