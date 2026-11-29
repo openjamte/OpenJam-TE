@@ -48,6 +48,7 @@
 #include "camera.h"
 #include "music.h"
 #include "sound_packs.h"
+#include "stat_store.h"
 #include "live_tweaks.h"
 #include "guest_base.h"
 
@@ -241,7 +242,8 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
   // src/window_title.cpp counts them to put a rate in the window title.
   if (r26.u32 == 0) {
     NbaGuestFrame();
-    NbaMusicPump(r3);   // songs asked for from the overlay / pad, on this game thread
+    NbaMusicPump(r3);
+    NbaStatPump(r3);    // package names for the live player swap (src/stat_store.cpp)   // songs asked for from the overlay / pad, on this game thread
     {   // NBAJAM_MUSIC_TEST="ms:next;ms:prev;..." (tests)
       static const std::string plan = NbaEnv("NBAJAM_MUSIC_TEST");
       static size_t at = 0;

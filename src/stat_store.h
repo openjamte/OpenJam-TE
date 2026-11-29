@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <string>
+
 #include <rex/ppc/context.h>
 
 // The ten ratings (editor order: speed, 3pt, 2pt, dunk, pass, dribble, steal, block, strength,
@@ -14,6 +16,17 @@ bool NbaStatHeight(int id, float* out);
 bool NbaStatSetHeight(int id, float scale);
 // The match slot whose ratings are these (within a little), or -1.
 int NbaStatFindPlayer(const float want[10]);
+
+// Any of the store's per-player keys by name ("PLAYER_SPEECH_ID"): its entry (0 if not found),
+// and a slot's raw 32-bit value (text values are kept as FNV-1 hashes).
+uint32_t NbaStatEntry(const char* key);
+bool NbaStatGetInt(const char* key, int id, uint32_t* out);
+bool NbaStatSetInt(const char* key, int id, uint32_t v);
+
+// A text value (a package name): set through the game's own setter on a game thread, from
+// NbaStatPump (the pad hook), so the entry's table knows the text.
+void NbaStatSetText(const char* key, int id, const std::string& text);
+void NbaStatPump(PPCRegister& r3);
 
 // The hook (sub_82712CB0's entry).
 void NbaStatSet(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5);

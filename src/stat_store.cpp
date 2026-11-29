@@ -18,9 +18,13 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include <rex/logging.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/func.h>
+#include <rex/system/kernel_state.h>
+#include <rex/system/xmemory.h>
 
 #include "guest_base.h"
 #include "host.h"
@@ -46,8 +50,18 @@ const char* const kNames[] = {"PLAYER_RATING_SPEED", "PLAYER_RATING_3PT_SHOOTING
 constexpr int kKeys = 11;   // the ten ratings, then the height scale (the table the game copies into
                             // each player's skeleton every frame; src/body_scale.cpp scales it too)
 
+// More of the store's per-player keys, for the log (research).
+const char* const kOther[] = {"PLAYER_PACKAGE_DUNK", "PLAYER_PACKAGE_SHOT", "PLAYER_PACKAGE_LOCO",
+                              "PLAYER_TENDENCY_ANKLEBREAKER", "PLAYER_TENDENCY_FADEAWAY",
+                              "PLAYER_TENDENCY_PERIMETER", "PLAYER_TENDENCY_STEAL", "PLAYER_SPEECH_ID",
+                              "PLAYER_WEIGHT", "PLAYER_HANDEDNESS", "PLAYER_ARCHETYPE", "PLAYER_HEIGHT",
+                              "PLAYER_DB_ID", "PLAYER_INDEX", "PLAYER_HOTSPOT_ID", "PLAYER_FIRST_NAME",
+                              "PLAYER_LAST_NAME", "PLAYER_HEAD", "PLAYER_BODY", "PLAYER_JERSEY", "PLAYER_SHOES",
+                              "PLAYER_ASSET_ID", "PLAYER_TEAM_INDEX", "PLAYER_POSITION", "PLAYER_COLOUR"};
+
 std::mutex g_lock;
 std::map<uint32_t, int> g_entries;   // entry -> calls logged
+std::map<uint32_t, std::string> g_labels;   // entry -> key name (log)
 int g_logged = 0;
 std::atomic<uint32_t> g_rating[kKeys];   // the entries (0 = not seen)
 
@@ -80,27 +94,33 @@ void NbaStatSet(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5) {
   static const bool log = NbaEnvOn("NBAJAM_STAT_LOG");
   if (!log) return;
   std::lock_guard<std::mutex> g(g_lock);
-  if (g_logged >= 600) return;
-  ++g_logged;
   const uint32_t entry = r3.u32;
   auto it = g_entries.find(entry);
+  if (it != g_entries.end() && it->second >= 12) return;   // enough of any one entry
+  if (g_logged >= 3000) return;
+  ++g_logged;
   if (it == g_entries.end()) {
     std::string label;
-    for (int w = 0; w < 16; ++w) {
-      const uint32_t v = Load32(entry + uint32_t(4 * w));
-      for (const char* n : kNames)
-        if (Fnv1(n) == v) label += std::string(" ") + n + "@+" + std::to_string(4 * w);
-    }
+    const uint32_t h = Load32(entry + 4);
+    for (const char* n : kNames)
+      if (Fnv1(n) == h) label = n;
+    for (const char* n : kOther)
+      if (Fnv1(n) == h) label = n;
+    g_labels[entry] = label;
     std::string words;
     for (int w = 0; w < 12; ++w) {
       char b[12];
       std::snprintf(b, sizeof(b), " %08X", Load32(entry + uint32_t(4 * w)));
       words += b;
     }
-    REXLOG_INFO("stat store: entry 0x{:08X}{}:{}", entry, label, words);
+    REXLOG_INFO("stat store: entry 0x{:08X} {}:{}", entry, label.empty() ? "?" : label, words);
     g_entries[entry] = 0;
   }
-  REXLOG_INFO("stat store: set 0x{:08X} id {} = {} (0x{:08X})", entry, r4.s32, r5.s32, r5.u32);
+  g_entries[entry]++;
+  float f;
+  std::memcpy(&f, &r5.u32, 4);
+  REXLOG_INFO("stat store: set {} id {} = {} (0x{:08X}, as float {:.4g})", g_labels[entry].empty() ? "?" : g_labels[entry],
+              r4.s32, r5.s32, r5.u32, f);
 }
 
 bool NbaStatRatings(int id, float out[10]) {
@@ -152,4 +172,110 @@ bool NbaStatSetHeight(int id, float scale) {
   std::memcpy(&v, &scale, 4);
   Store32(a, v);
   return true;
+}
+
+// ---------------------------------------------------------------- any key, by name
+// The store's entries for one match sit together (0x40 apart, near the rating ones); an entry
+// starts [flags, FNV-1(name), first id (-1), ...], with its values at +32.
+uint32_t NbaStatEntry(const char* key) {
+  static std::mutex lock;
+  static std::map<std::string, uint32_t> found;
+  std::lock_guard<std::mutex> g(lock);
+  const uint32_t near = g_rating[0].load();
+  if (!near) return 0;
+  auto it = found.find(key);
+  if (it != found.end() && Load32(it->second + 4) == Fnv1(key)) return it->second;
+  const uint32_t h = Fnv1(key);
+  for (uint32_t a = near - 0x8000; a < near + 0x8000; a += 4)
+    if (Load32(a + 4) == h && Load32(a + 8) == 0xFFFFFFFFu && Load32(a + 32) >= 0x40000000u) {
+      found[key] = a;
+      REXLOG_INFO("stat store: {} at 0x{:08X} (values 0x{:08X})", key, a, Load32(a + 32));
+      return a;
+    }
+  return 0;
+}
+
+namespace {
+uint32_t SlotOf(uint32_t e, int id) {
+  if (!e) return 0;
+  const uint32_t values = Load32(e + 32);
+  const int32_t first = int32_t(Load32(e + 8));
+  if (values < 0x40000000u || id < first || id - first > 64) return 0;
+  return values + uint32_t(4 * (id - first));
+}
+}  // namespace
+
+bool NbaStatGetInt(const char* key, int id, uint32_t* out) {
+  const uint32_t a = SlotOf(NbaStatEntry(key), id);
+  if (!a) return false;
+  *out = Load32(a);
+  return true;
+}
+
+bool NbaStatSetInt(const char* key, int id, uint32_t v) {
+  const uint32_t a = SlotOf(NbaStatEntry(key), id);
+  if (!a) return false;
+  Store32(a, v);
+  return true;
+}
+
+// ---------------------------------------------------------------- text values
+// A text value is kept as its FNV-1 hash, with the text in the entry's own table so readers
+// (sub_827145A0) can turn the hash back into the text - an unknown hash reads as nothing. So
+// text is set through the game's setter, sub_82714620(entry, id, text, listeners = 0), which
+// adds it to the table first; that's a guest call, made from the pad hook on a game thread.
+namespace {
+struct TextAsk { std::string key; int id; std::string text; };
+std::mutex g_text_lock;
+std::vector<TextAsk> g_text_asks;
+
+uint32_t GuestText(const std::string& s) {
+  static std::map<std::string, uint32_t> made;   // (g_text_lock held)
+  auto it = made.find(s);
+  if (it != made.end()) return it->second;
+  auto* kernel = rex::system::kernel_state();
+  if (!kernel || !kernel->memory()) return 0;
+  const uint32_t at = kernel->memory()->SystemHeapAlloc(uint32_t(s.size() + 1));
+  if (!at) return 0;
+  std::memcpy(reinterpret_cast<uint8_t*>(NbaGuestBase()) + at, s.c_str(), s.size() + 1);
+  made[s] = at;
+  return at;
+}
+}  // namespace
+
+void NbaStatSetText(const char* key, int id, const std::string& text) {
+  std::lock_guard<std::mutex> g(g_text_lock);
+  g_text_asks.push_back({key, id, text});
+}
+
+void NbaStatPump(PPCRegister& r3) {
+  std::vector<TextAsk> asks;
+  {
+    std::lock_guard<std::mutex> g(g_text_lock);
+    if (g_text_asks.empty()) return;
+    asks.swap(g_text_asks);
+  }
+  constexpr uint32_t kSetText = 0x82714620;
+  constexpr uint64_t kImageBase = 0x82000000ull, kImageSize = 0xC50000ull, kCodeBase = 0x82200000ull;
+  uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+  PPCFunc* f = *reinterpret_cast<PPCFunc**>(base + kImageBase + kImageSize + (uint64_t(kSetText) - kCodeBase) * 2);
+  if (!f) return;
+  PPCContext& ctx = *reinterpret_cast<PPCContext*>(&r3);
+  const PPCContext saved = ctx;   // the hook's caller carries on as if nothing happened
+  for (const TextAsk& a : asks) {
+    const uint32_t entry = NbaStatEntry(a.key.c_str());
+    uint32_t text;
+    {
+      std::lock_guard<std::mutex> g(g_text_lock);
+      text = GuestText(a.text);
+    }
+    if (!entry || !text) continue;
+    ctx.r3.u64 = entry;
+    ctx.r4.u64 = uint64_t(int64_t(a.id));
+    ctx.r5.u64 = text;
+    ctx.r6.u64 = 0;
+    f(ctx, base);
+    REXLOG_INFO("stat store: {} for slot {} = {}", a.key, a.id, a.text);
+  }
+  ctx = saved;
 }

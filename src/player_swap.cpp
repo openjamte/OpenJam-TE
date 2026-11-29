@@ -167,6 +167,8 @@ struct Player {
   std::vector<std::array<std::string, 3>> packs;   // head, body, shoes per uniform
   std::vector<int> ratings;                        // the ten, 1-10 (editor order)
   float height = 0;                                // ScaledHeight (0 = not in the index)
+  std::vector<int> extras;      // speech id, hot spot, archetype, handedness (char), weight
+  std::vector<std::string> moves;   // dunk, shot, loco package names
   std::string Label() const { return first.empty() ? last : first + " " + last; }
 };
 
@@ -247,6 +249,16 @@ std::vector<Player> LoadIndex() {
         p.packs.push_back(t);
       }
       if (c.size() >= 9) p.height = std::strtof(c[8].c_str(), nullptr);
+      if (c.size() >= 10) {
+        std::stringstream es(c[9]);
+        std::string v;
+        while (std::getline(es, v, ',')) p.extras.push_back(std::atoi(v.c_str()));
+      }
+      if (c.size() >= 11) {
+        std::stringstream ms(c[10]);
+        std::string v;
+        while (std::getline(ms, v, ';')) p.moves.push_back(v);
+      }
       if (c.size() >= 8) {
         std::stringstream rs(c[7]);
         std::string v;
@@ -478,6 +490,16 @@ std::string Apply(Slot& s, int to) {
     if (s.stat_id >= 0 && NbaStatSetRatings(s.stat_id, set)) {
       done += std::string(done.empty() ? "" : ", ") + "ratings";
       if (p.height > 0 && NbaStatSetHeight(s.stat_id, p.height)) done += ", height";
+      static const char* const kExtraKeys[] = {"PLAYER_SPEECH_ID", "PLAYER_HOTSPOT_ID", "PLAYER_ARCHETYPE",
+                                               "PLAYER_HANDEDNESS", "PLAYER_WEIGHT"};
+      int extras = 0;
+      for (size_t k = 0; k < p.extras.size() && k < 5; ++k)
+        extras += NbaStatSetInt(kExtraKeys[k], s.stat_id, uint32_t(p.extras[k])) ? 1 : 0;
+      if (extras) done += ", announcer and hot spot";
+      static const char* const kMoveKeys[] = {"PLAYER_PACKAGE_DUNK", "PLAYER_PACKAGE_SHOT", "PLAYER_PACKAGE_LOCO"};
+      for (size_t k = 0; k < p.moves.size() && k < 3; ++k)
+        if (!p.moves[k].empty()) NbaStatSetText(kMoveKeys[k], s.stat_id, p.moves[k]);
+      if (!p.moves.empty()) done += ", moves";
       float now[10];
       if (NbaStatRatings(s.stat_id, now))
         REXLOG_INFO("player swap: match slot {} ratings now {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f}",
@@ -568,6 +590,25 @@ std::atomic<bool> g_started{false};
 void Start() {
   if (g_started.exchange(true)) return;
   std::thread(Worker).detach();
+  // NBAJAM_STAT_PROBE=ms (research): log some store keys for the four slots at that time
+  const std::string probe = NbaEnv("NBAJAM_STAT_PROBE");
+  if (!probe.empty())
+    std::thread([probe] {
+      const uint64_t t0 = NbaNowMs();
+      while (NbaNowMs() - t0 < std::strtoull(probe.c_str(), nullptr, 10))
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      for (const char* key : {"PLAYER_PACKAGE_DUNK", "PLAYER_PACKAGE_SHOT", "PLAYER_PACKAGE_LOCO", "PLAYER_SPEECH_ID",
+                              "PLAYER_HOTSPOT_ID", "PLAYER_HANDEDNESS", "PLAYER_ARCHETYPE", "PLAYER_WEIGHT"}) {
+        std::string vals;
+        for (int id = 0; id < 4; ++id) {
+          uint32_t v = 0;
+          char b[16];
+          std::snprintf(b, sizeof(b), " %08X", NbaStatGetInt(key, id, &v) ? v : 0xDEADu);
+          vals += b;
+        }
+        REXLOG_INFO("stat probe: {}:{}", key, vals);
+      }
+    }).detach();
   // NBAJAM_SWAP_TEST="ms:slot:step,..." (tests): ask for swaps at those times
   const std::string plan = NbaEnv("NBAJAM_SWAP_TEST");
   if (!plan.empty())
@@ -657,7 +698,7 @@ void NbaPlayerSwapUi() {
       g_wake.notify_one();
     }
     ImGui::TextDisabled("Face, skin, shoes and HUD name, from the same team, where the face fits.");
-    ImGui::TextDisabled("Ratings and height change too; moves stay the original player's.");
+    ImGui::TextDisabled("Ratings, height, moves and announcer call change too.");
     ImGui::TextDisabled("Pad: Share + up = next player for the marked one, + down = mark the next.");
   }
 }
