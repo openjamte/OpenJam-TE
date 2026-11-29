@@ -47,6 +47,7 @@
 #include "scripted_input.h"
 #include "camera.h"
 #include "music.h"
+#include "live_tweaks.h"
 #include "guest_base.h"
 
 #include "autosave_notice.h"
@@ -252,7 +253,7 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
         if (colon != std::string::npos && NbaNowMs() - start >= std::strtoull(step.c_str(), nullptr, 10)) {
           REXLOG_INFO("music test: {}", step);
           const std::string what = step.substr(colon + 1);
-          if (what == "cam") NbaCameraModeToggle(); else if (what == "next") NbaMusicNext(); else NbaMusicPrevious();
+          if (what == "cam") NbaCameraModeToggle(); else if (what == "reset") NbaOverlayResetAll(); else if (what == "next") NbaMusicNext(); else NbaMusicPrevious();
           at = end + 1;
         }
       }

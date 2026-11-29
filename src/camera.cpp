@@ -15,6 +15,7 @@
 // 7/9 down/up, Shift faster, right mouse drag to look. NBAJAM_CAMERA=log logs the passes.
 
 #include "camera.h"
+#include "settings.h"
 #include "live_tweaks.h"
 #include <rex/input/input.h>
 #include "body_scale.h"
@@ -1183,6 +1184,68 @@ void NbaCameraModeToggle() {
   }
 }
 bool NbaCameraModeOn() { return g_cam_mode.load(); }
+
+void NbaCameraResetAll() {
+  if (g_cam_mode.load()) NbaCameraModeToggle();   // out of camera mode, the game carried on
+  std::lock_guard<std::mutex> g(g_lock);
+  if (g_mode.load() != kGame) { g_have_written = false; g_give_back = true; }
+  g_mode = kGame;
+  g_dk.phase = 0;
+  g_view = 0;
+  g_fp_eyes = false;
+  g_fov = 0.0f;
+  g_free = Cam();
+  g_dunk_cam = false;
+  g_dunk_style = kDunkSide;
+  g_stick_follow = true;
+  g_vibration = true;
+  g_cam_pause = true;
+  for (auto& row : g_adj)
+    for (Adjust& a : row) a = Adjust();
+  g_look_yaw = g_look_pitch = 0.0f;
+  REXLOG_INFO("camera: everything reset");
+}
+
+void NbaCameraSettings(bool save) {
+  std::lock_guard<std::mutex> g(g_lock);
+  int mode = g_mode.load();
+  if (mode == kDunk) mode = g_dk.prev;
+  NbaSettingI(save, "camera.mode", mode);
+  if (!save && mode >= kGame && mode <= kView) g_mode = mode;
+  NbaSettingI(save, "camera.view", g_view);
+  if (g_view < 0 || g_view >= kViewCount) g_view = 0;
+  NbaSettingB(save, "camera.first_person_eyes", g_fp_eyes);
+  NbaSettingF(save, "camera.free_fov", g_fov);
+  // the free camera's place: only while it's the one in use (the other views move it every frame)
+  if (!save || mode == kFree) {
+    NbaSettingF(save, "camera.free_x", g_free.eye[0]);
+    NbaSettingF(save, "camera.free_y", g_free.eye[1]);
+    NbaSettingF(save, "camera.free_z", g_free.eye[2]);
+    NbaSettingF(save, "camera.free_yaw", g_free.yaw);
+    NbaSettingF(save, "camera.free_pitch", g_free.pitch);
+  }
+  NbaSettingB(save, "camera.dunk_cam", g_dunk_cam);
+  NbaSettingI(save, "camera.dunk_style", g_dunk_style);
+  if (g_dunk_style < 0 || g_dunk_style >= kDunkStyles) g_dunk_style = kDunkSide;
+  NbaSettingB(save, "camera.controls_follow", g_stick_follow);
+  bool vib = g_vibration.load(), cp = g_cam_pause.load();
+  NbaSettingB(save, "camera.vibration", vib);
+  NbaSettingB(save, "camera.pause_in_camera_mode", cp);
+  if (!save) { g_vibration = vib; g_cam_pause = cp; }
+  // the camera-mode offsets: only the ones in use are written
+  if (save) NbaSettingsErase("camera.offset.");
+  for (int m = 0; m < 6; ++m)
+    for (int v = 0; v < 16; ++v) {
+      Adjust& a = g_adj[m][v];
+      if (save && !a.Any()) continue;
+      const std::string k = "camera.offset." + std::to_string(m) + "." + std::to_string(v) + ".";
+      NbaSettingF(save, k + "right", a.right);
+      NbaSettingF(save, k + "up", a.up);
+      NbaSettingF(save, k + "forward", a.fwd);
+      NbaSettingF(save, k + "yaw", a.yaw);
+      NbaSettingF(save, k + "pitch", a.pitch);
+    }
+}
 
 void NbaCameraResetOffset() {
   std::lock_guard<std::mutex> g(g_lock);

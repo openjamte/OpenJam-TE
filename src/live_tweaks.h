@@ -21,3 +21,5 @@ void NbaLiveTweaksCreate(rex::ui::ImGuiDrawer* drawer);
 
 // While the F10 panel is open it has the controller: the game is handed an untouched pad.
 bool NbaOverlayWantsPad();
+// Reset everything in the panel (as its button does), on its next frame.
+void NbaOverlayResetAll();

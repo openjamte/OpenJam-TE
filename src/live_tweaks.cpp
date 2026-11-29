@@ -22,6 +22,7 @@
 
 #include "live_tweaks.h"
 #include "camera.h"
+#include "settings.h"
 #include "music.h"
 #include "host.h"
 #include "scripted_input.h"
@@ -145,10 +146,15 @@ struct Player {
   float stock = 1.0f;     // head size as built
   std::string name;
   bool selected = false;
+  uint64_t seen = 0;      // when the panel first saw it
+  bool sized = false;     // the kept head size has been put on it
 };
 
 std::mutex g_lock;
 std::vector<uint32_t> g_built;  // filled by the hook (guest thread)
+class LiveTweaks;
+LiveTweaks* g_panel = nullptr;  // the one panel, for the settings file
+std::atomic<bool> g_reset_asked{false};
 
 std::string NameOf(uint32_t obj) {
   uint32_t rec = 0, str = 0, id = 0;
@@ -203,7 +209,27 @@ constexpr uint16_t kUp = 0x1, kDown = 0x2, kLeft = 0x4, kRight = 0x8, kBack = 0x
 
 class LiveTweaks : public rex::ui::ImGuiDialog {
  public:
-  explicit LiveTweaks(rex::ui::ImGuiDrawer* drawer) : ImGuiDialog(drawer) {}
+  explicit LiveTweaks(rex::ui::ImGuiDrawer* drawer) : ImGuiDialog(drawer) { g_panel = this; }
+
+  // Kept between runs (src/settings.cpp): the head size when it was set for everyone, the
+  // animation, and the Big Head cheat's multiplier.
+  void Settings(bool save) {
+    NbaSettingB(save, "heads.size_everyone", heads_all_);
+    NbaSettingF(save, "heads.size", head_);
+    NbaSettingI(save, "animate.style", style_);
+    NbaSettingI(save, "animate.target", target_);
+    NbaSettingF(save, "animate.low", lo_);
+    NbaSettingF(save, "animate.high", hi_);
+    NbaSettingF(save, "animate.speed", speed_);
+    NbaSettingB(save, "animate.on", animating_);
+    if (style_ < 0 || style_ >= kStyles) style_ = kPulse;
+    if (target_ < 0 || target_ >= kTargets) target_ = kHeads;
+    float m = kStockMultiplier;
+    LoadF32(kBigHeadMultiplier, &m);
+    const float was = m;
+    NbaSettingF(save, "heads.big_head_cheat", m);
+    if (!save && m != was && m > 0.05f && m < 10.0f) StoreF32(kBigHeadMultiplier, m);
+  }
 
  protected:
   void OnDraw(ImGuiIO& io) override {
@@ -224,6 +250,16 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
       cursor_ = open_;
     }
     Collect();
+    if (g_reset_asked.exchange(false)) DoResetAll();   // tests (NBAJAM_MUSIC_TEST ms:reset)
+    NbaSettingsTick();
+    if (heads_all_ && head_ != 1.0f && !animating_) {
+      const uint64_t now = NbaNowMs();
+      for (Player& p : players_)
+        if (!p.sized && now - p.seen > 1500) {
+          StoreF32(p.obj + kHead, head_);
+          p.sized = true;
+        }
+    }
     if (animating_) Animate(io.DeltaTime);
     NbaCameraInput(io);   // the free camera flies with the panel open or closed
     NbaBodyTick();
@@ -264,6 +300,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
           ImGui::SeparatorText("BIG HEAD CHEAT");
           BigHead();
 #endif
+          ResetAll();
       }
       Footer(s);
     }
@@ -440,6 +477,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
       p.reflection = refl;
       LoadF32(obj + kHead, &p.stock);
       p.name = NameOf(obj);
+      p.seen = NbaNowMs();
       players_.push_back(p);
     }
     players_.erase(std::remove_if(players_.begin(), players_.end(),
@@ -485,12 +523,18 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
   void Heads() {
     ImGui::SetNextItemWidth(-70);
     if (ImGui::SliderFloat("##head", &head_, 0.05f, 6.0f, "%.2f") && !animating_) {
+      bool picked = false;
+      for (const Player& q : players_) picked = picked || (q.selected && !q.reflection);
+      heads_all_ = !picked;   // only a size for everyone is kept for the next match
       for (Player& p : players_)
-        if (Chosen(p)) StoreF32(p.obj + kHead, head_);
+        if (Chosen(p)) { StoreF32(p.obj + kHead, head_); p.sized = true; }
     }
     ImGui::SameLine();
     if (ImGui::Button("Reset")) {
       animating_ = false;
+      bool picked = false;
+      for (const Player& q : players_) picked = picked || (q.selected && !q.reflection);
+      if (!picked) { heads_all_ = false; head_ = 1.0f; }
       for (Player& p : players_)
         if (Chosen(p)) StoreF32(p.obj + kHead, p.stock);
     }
@@ -559,6 +603,41 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     }
   }
 
+  // Everything in the panel back to how it starts: press twice (the first press asks).
+  void ResetAll() {
+    ImGui::SeparatorText("RESET");
+    const uint64_t now = NbaNowMs();
+    const bool asking = reset_asked_ && now - reset_asked_ < 4000;
+    if (ImGui::Button(asking ? "Press again to reset everything" : "Reset everything")) {
+      if (!asking) {
+        reset_asked_ = now;
+      } else {
+        reset_asked_ = 0;
+        DoResetAll();
+      }
+    }
+    ImGui::TextDisabled("Camera, body, heads, animation and cheat values.");
+  }
+
+  void DoResetAll() {
+    {
+      {
+        animating_ = false;
+        NbaBodyAnimate(1.0f, 1.0f);
+        for (Player& p : players_) StoreF32(p.obj + kHead, p.stock);
+        head_ = 1.0f;
+        heads_all_ = false;
+        style_ = kPulse;
+        target_ = kHeads;
+        lo_ = 0.4f; hi_ = 3.0f; speed_ = 1.0f; t_ = 0;
+        StoreF32(kBigHeadMultiplier, kStockMultiplier);
+        NbaBodyResetAll();
+        NbaCameraResetAll();
+        REXLOG_INFO("live tweaks: everything reset");
+      }
+    }
+  }
+
   void BigHead() {
     float m = kStockMultiplier;
     LoadF32(kBigHeadMultiplier, &m);
@@ -582,6 +661,8 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
   bool cursor_ = false;
   std::vector<Player> players_;
   float head_ = 1.0f;
+  bool heads_all_ = false;
+  uint64_t reset_asked_ = 0;   // head_ was set for everyone (kept for later matches)
   int style_ = kPulse;
   int target_ = kHeads;
   float lo_ = 0.4f, hi_ = 3.0f, speed_ = 1.0f, t_ = 0;
@@ -602,3 +683,9 @@ void NbaLiveTweaksCreate(rex::ui::ImGuiDrawer* drawer) {
 }
 
 bool NbaOverlayWantsPad() { return g_overlay_open.load(); }
+
+void NbaOverlayResetAll() { g_reset_asked = true; }
+
+void NbaOverlaySettings(bool save) {
+  if (g_panel) g_panel->Settings(save);
+}

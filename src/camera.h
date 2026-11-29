@@ -31,6 +31,8 @@ void NbaCameraModeToggle();
 bool NbaCameraModeOn();
 // Put the current view's camera-mode offset back to none.
 void NbaCameraResetOffset();
+// Everything on the CAMERA page back to how it starts (leaving camera mode first).
+void NbaCameraResetAll();
 void NbaCameraUi();
 
 // Mid-asm hook at 0x823F1A2C, the end of sub_823F1888 (the game sets its view: View,

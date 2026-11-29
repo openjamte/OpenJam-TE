@@ -14,6 +14,7 @@
 // y and z the panel never changes; the other joints' offsets from the ankle were mapped in a match.
 
 #include "body_scale.h"
+#include "settings.h"
 #include "camera.h"
 #include "guest_base.h"
 #include "host.h"
@@ -657,12 +658,56 @@ void NbaBodyRecord(uint32_t self, uint32_t index, const char* name) {
   g_last_record = NbaNowMs();
 }
 
+bool g_settings_pending = false;   // g_lock: loaded values to apply once the rig is set up
+
+void NbaBodyResetAll() {
+  std::lock_guard<std::mutex> g(g_lock);
+  for (Part& part : Parts()) part.value = 1.0f;
+  for (int r = 0; r < kRoles; ++r) g_role_feet[r] = g_role_body[r] = 1.0f;
+  g_anim_feet = g_anim_body = 1.0f;
+  g_foot_shape[0] = 0.5f; g_foot_shape[1] = 1.0f; g_foot_shape[2] = 1.0f;
+  g_settings_pending = false;
+  ApplyDefaults();
+  FeetChanged(1.0f);
+  ApplyLive(reinterpret_cast<uint8_t*>(NbaGuestBase()));
+  REXLOG_INFO("body scale: everything reset");
+}
+
+
+void NbaBodySettings(bool save) {
+  std::lock_guard<std::mutex> g(g_lock);
+  bool any = false;
+  for (Part& part : Parts()) {
+    std::string key = "body.";
+    for (const char* c = part.label; *c; ++c) key += *c == ' ' ? '_' : char(std::tolower(static_cast<unsigned char>(*c)));
+    const float before = part.value;
+    NbaSettingF(save, key, part.value);
+    any |= part.value != before;
+  }
+  for (int i = 0; i < 3; ++i) NbaSettingF(save, "body.foot_shape." + std::to_string(i), g_foot_shape[i]);
+  for (int r = 0; r < kRoles; ++r) {
+    const float f = g_role_feet[r], b = g_role_body[r];
+    NbaSettingF(save, "body.player" + std::to_string(r + 1) + ".feet", g_role_feet[r]);
+    NbaSettingF(save, "body.player" + std::to_string(r + 1) + ".size", g_role_body[r]);
+    any |= g_role_feet[r] != f || g_role_body[r] != b;
+  }
+  if (!save && any) g_settings_pending = true;
+}
+
 void NbaBodyTick() {
   // NBAJAM_BODY="Feet=2,Hands=1.5" (labels up to the first space or bracket, any case):
   // applied once, a little after the rig set-up has stored its defaults.
   {
     std::lock_guard<std::mutex> g(g_lock);
-    if (!g_slots.empty() && NbaNowMs() - g_last_record > 2000) StartLive();
+    if (!g_slots.empty() && NbaNowMs() - g_last_record > 2000) {
+      StartLive();
+      if (g_settings_pending) {   // the saved sizes, now the rig is ready for them
+        g_settings_pending = false;
+        const int n = ApplyDefaults();
+        FeetChanged(Parts()[kFeetPart].value);
+        REXLOG_INFO("body scale: saved sizes applied ({} slots)", n);
+      }
+    }
   }
   static const bool shape = [] {
     const std::string t = NbaEnv("NBAJAM_FOOT_SHAPE");
