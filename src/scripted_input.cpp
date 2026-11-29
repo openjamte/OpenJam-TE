@@ -168,7 +168,7 @@ void Parse() {
   uint64_t clock = 0;
   size_t pos = 0;
   while (pos <= script.size()) {
-    const size_t end = script.find(';', pos);
+    const size_t end = script.find_first_of(";,", pos);
     std::string piece = script.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
     pos = (end == std::string::npos) ? script.size() + 1 : end + 1;
     if (piece.empty()) continue;
@@ -251,7 +251,8 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
         const size_t colon = step.find(':');
         if (colon != std::string::npos && NbaNowMs() - start >= std::strtoull(step.c_str(), nullptr, 10)) {
           REXLOG_INFO("music test: {}", step);
-          if (step.substr(colon + 1) == "next") NbaMusicNext(); else NbaMusicPrevious();
+          const std::string what = step.substr(colon + 1);
+          if (what == "cam") NbaCameraModeToggle(); else if (what == "next") NbaMusicNext(); else NbaMusicPrevious();
           at = end + 1;
         }
       }

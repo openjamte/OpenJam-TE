@@ -11,7 +11,11 @@
 #include <system_error>
 #include <utility>
 
+#include <rex/cvar.h>
+
 #include "config_repair.h"
+
+REXCVAR_DECLARE(bool, guide_button);   // the SDK's (src/input/input_system.cpp)
 #include "guest_base.h"
 #include "graphics_backend.h"
 #include "host.h"
@@ -90,6 +94,10 @@ class NbajamOfeApp : public rex::ReXApp {
     if (REXCVAR_GET(license_mask) == 0u) {
       REXCVAR_SET(license_mask, 1u);
     }
+    // A PlayStation pad's touchpad click (and the PS / Xbox guide button) reach us as the
+    // guide button only with this on; it opens the F10 panel (src/live_tweaks.cpp) and is kept
+    // from the game (src/camera.cpp's input filter).
+    REXCVAR_SET(guide_button, true);
     // The runtime looks for its controller mappings in whatever folder the
     // game was started from, which for a shortcut or a Steam entry is often
     // not the game's. The copy that ships is beside the executable. Made the

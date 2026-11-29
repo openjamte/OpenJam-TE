@@ -198,7 +198,7 @@ const ImVec4 kQuietV(0.59f, 0.65f, 0.725f, 1.0f);
 enum Page { kCameraPage, kBodyPage, kHeadsPage, kFunPage, kPages };
 const char* kPageNames[kPages] = {"CAMERA", "BODY", "HEADS", "FUN"};
 // XINPUT button bits
-constexpr uint16_t kUp = 0x1, kDown = 0x2, kLeft = 0x4, kRight = 0x8, kBack = 0x20,
+constexpr uint16_t kUp = 0x1, kDown = 0x2, kLeft = 0x4, kRight = 0x8, kBack = 0x20, kGuide = 0x400,
                    kLB = 0x100, kRB = 0x200, kA = 0x1000, kB = 0x2000;
 
 class LiveTweaks : public rex::ui::ImGuiDialog {
@@ -227,6 +227,15 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     if (animating_) Animate(io.DeltaTime);
     NbaCameraInput(io);   // the free camera flies with the panel open or closed
     NbaBodyTick();
+    if (NbaCameraModeOn() && !open_) {   // a small reminder while the sticks are the camera's
+      const ImVec2 ds = io.DisplaySize;
+      ImGui::SetNextWindowPos(ImVec2(ds.x * 0.5f, ds.y - 12.0f), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+      ImGui::SetNextWindowBgAlpha(0.55f);
+      ImGui::Begin("##cammode", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                   ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
+      ImGui::TextUnformatted("CAMERA MODE   left stick move   right stick turn   LT/RT down/up   R3 reset   Share or B: back to the game");
+      ImGui::End();
+    }
     if (!open_) return;
 
     // Sized to the window: the front end is laid out for 720 lines.
@@ -317,7 +326,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
   void Footer(float s) {
     ImGui::Separator();
     ImGui::PushFont(NbaTextFont(), 15.0f * s);
-    ImGui::TextColored(kQuietV, "LB/RB page  A choose  B back  hold BACK close");
+    ImGui::TextColored(kQuietV, "LB/RB page  A choose  B back  touchpad / hold BACK close");
     ImGui::PopFont();
   }
 
@@ -337,7 +346,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
   }
 
   // ---------------------------------------------------------- the controller
-  // Hold BACK (or LT + BACK) to open and close it from the pad (F10 from the keyboard). While it's open the
+  // The touchpad click (PS pads; guide on Xbox), or BACK held, or LT + BACK, opens and closes it (F10 from the keyboard). While it's open the
   // pad drives the panel - ImGui's own gamepad navigation, fed from the pad filter - and the
   // game is handed an untouched pad.
   void PadControl(ImGuiIO& io) {
@@ -348,7 +357,21 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     last_buttons_ = buttons;
     // BACK held on its own for half a second (or LT + BACK) opens / closes the panel. Any other
     // button during the hold (d-pad for songs, say) cancels it.
-    bool toggle = lt >= 128 && (pressed & kBack);
+    bool toggle = (lt >= 128 && (pressed & kBack)) || (pressed & kGuide);   // guide = PS touchpad click
+    const uint16_t released = uint16_t(last_back_ & ~buttons);
+    last_back_ = buttons;
+    if ((released & kBack) && !back_spoilt_ && !open_ && NbaNowMs() - back_since_ < 400) {
+      NbaCameraModeToggle();   // a tap of BACK / Share: camera mode on or off
+      return;
+    }
+    if (NbaCameraModeOn() && (pressed & kB) && !open_) {
+      NbaCameraModeToggle();
+      return;
+    }
+    if (NbaCameraModeOn() && (pressed & 0x0080) && !open_) {   // R3: the offset back to none
+      NbaCameraResetOffset();
+      return;
+    }
     if (pressed & kBack) {
       back_since_ = NbaNowMs();
       back_spoilt_ = toggle;
@@ -554,6 +577,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
   int pushed_colours_ = 0;
   uint16_t last_buttons_ = 0;
   uint64_t back_since_ = 0;
+  uint16_t last_back_ = 0;
   bool back_spoilt_ = true;
   bool cursor_ = false;
   std::vector<Player> players_;

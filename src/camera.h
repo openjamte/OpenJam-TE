@@ -24,6 +24,13 @@ void NbaCameraPlayers(const std::vector<std::pair<std::string, uint32_t>>& playe
 
 // From the live tweaks overlay: keyboard / mouse every frame, and the panel's controls.
 void NbaCameraInput(ImGuiIO& io);
+
+// Camera mode: both sticks fly a free camera (left moves, right looks, triggers down / up)
+// and the game is handed a still pad; toggling it off goes back to the view there was.
+void NbaCameraModeToggle();
+bool NbaCameraModeOn();
+// Put the current view's camera-mode offset back to none.
+void NbaCameraResetOffset();
 void NbaCameraUi();
 
 // Mid-asm hook at 0x823F1A2C, the end of sub_823F1888 (the game sets its view: View,

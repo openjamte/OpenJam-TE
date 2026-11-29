@@ -164,6 +164,9 @@ float g_hidden_scale = 1.0f;
 
 std::mutex g_lock;
 std::atomic<int> g_mode{kGame};
+std::atomic<bool> g_cam_mode{false};     // camera mode: both sticks fly the camera
+std::atomic<bool> g_cam_pause{true};     // ...with the game paused (its own pause, START)
+std::atomic<int> g_press_start{0};       // frames left to hold START for the game
 Cam g_free;               // the free camera (guarded by g_lock)
 View g_game;              // the game's gameplay camera, as last seen (guarded)
 View g_written;           // what we last wrote, so it isn't mistaken for the game's camera
@@ -498,6 +501,7 @@ void UpdateLook() {   // with g_lock held, every pass
   last = now;
   float rx, ry;
   NbaPadRightStick(&rx, &ry);
+  if (g_cam_mode.load()) rx = ry = 0;   // camera mode: the sticks move the camera instead
   const bool active = std::abs(rx) > 0.2f || std::abs(ry) > 0.2f;
   static uint64_t logged = 0;
   if (active && now - logged > 1000) {
@@ -512,6 +516,36 @@ void UpdateLook() {   // with g_lock held, every pass
     g_look_yaw *= k;
     g_look_pitch *= k;
   }
+}
+
+// Camera mode on an attached view (game camera, behind, first person, the fixed views): the
+// sticks move the camera relative to what it follows - right / up / forward in the view's own
+// frame, and turned. Each view keeps its own, and it stays after camera mode is left.
+struct Adjust {
+  float right = 0, up = 0, fwd = 0, yaw = 0, pitch = 0;
+  bool Any() const { return right != 0 || up != 0 || fwd != 0 || yaw != 0 || pitch != 0; }
+};
+Adjust g_adj[6][16];   // g_lock: [mode][fixed view, for kView]
+Adjust& CurrentAdjust() {
+  const int mode = g_mode.load();
+  return g_adj[mode >= 0 && mode < 6 ? mode : 0][mode == kView ? (g_view & 15) : 0];
+}
+bool Adjustable(int mode) { return mode == kGame || mode == kFirst || mode == kBehind || mode == kView; }
+// What is shown: the view's own camera with its offset.
+Cam Shown() {
+  Cam c = g_free;
+  const int mode = g_mode.load();
+  if (!Adjustable(mode)) return c;
+  const Adjust& a = CurrentAdjust();
+  if (!a.Any()) return c;
+  const float fx = std::sin(c.yaw), fz = std::cos(c.yaw);   // forward, level
+  const float rx = -fz, rz = fx;                              // right, as in the free camera
+  c.eye[0] += rx * a.right + fx * a.fwd;
+  c.eye[1] += a.up;
+  c.eye[2] += rz * a.right + fz * a.fwd;
+  c.yaw += a.yaw;
+  c.pitch = std::fmax(-1.55f, std::fmin(1.4f, c.pitch + a.pitch));
+  return c;
 }
 
 void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
@@ -757,7 +791,7 @@ void CheckPaused(uint8_t* base) {   // with g_lock held, every pass
   if (paused != g_paused) {
     g_paused = paused;
     REXLOG_INFO("camera: {}", paused ? "paused - the game's camera for the menu" : "playing - our camera again");
-    if (paused && g_mode.load() != kGame) { g_have_written = false; g_give_back = true; }
+    if (paused && g_mode.load() != kGame && !g_cam_mode) { g_have_written = false; g_give_back = true; }
   }
 }
 struct Dunk {
@@ -888,8 +922,9 @@ void DunkReturn() {   // with g_lock held, after the mode's own camera has set g
 // of sight meets the players' height), and lets go back to the game once the stick is released.
 bool g_orbiting = false;   // g_lock
 void GameOrbit() {   // with g_lock held, every pass
-  const bool want = g_mode.load() == kGame && g_have_game && !g_paused &&
-                    (std::abs(g_look_yaw) > 0.01f || std::abs(g_look_pitch) > 0.01f);
+  const bool want = g_mode.load() == kGame && g_have_game && (!g_paused || g_cam_mode) &&
+                    (std::abs(g_look_yaw) > 0.01f || std::abs(g_look_pitch) > 0.01f ||
+                     g_cam_mode || g_adj[kGame][0].Any());
   if (!want) {
     if (g_orbiting) { g_orbiting = false; g_have_written = false; g_give_back = true; }
     return;
@@ -1087,10 +1122,10 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
                   ours_back, gameplay, g_replaced.load(), g_entered);
     }
   }
-  if ((g_mode.load() == kGame && !g_orbiting) || !g_have_game || g_paused) return;
+  if ((g_mode.load() == kGame && !g_orbiting) || !g_have_game || (g_paused && !g_cam_mode)) return;
   float ge[3];
   g_game.Eye(ge);
-  const View ours = g_free.ToView();
+  const View ours = Shown().ToView();
   if (Near(e, ge, 0.05f) || ours_back) {
     ours.Store(p);
     g_written = ours;
@@ -1130,8 +1165,33 @@ void NbaCameraPlayers(const std::vector<std::pair<std::string, uint32_t>>& playe
 // (the panel only uses the d-pad and face buttons). The most-pushed pad wins.
 std::atomic<int> g_fly_x[4], g_fly_y[4], g_fly_lt[4], g_fly_rt[4];
 
+
+void NbaCameraModeToggle() {
+  std::lock_guard<std::mutex> g(g_lock);
+  if (!g_cam_mode) {
+    const int mode = g_mode.load();
+    if (mode == kDunk) { g_mode = g_dk.prev; }   // the dunk cam gives way
+    g_dk.phase = 0;
+    g_cam_mode = true;
+    if (g_cam_pause && !g_paused) g_press_start = 6;
+    REXLOG_INFO("camera: camera mode on{}", g_cam_pause ? " (pausing the game)" : "");
+  } else {
+    g_cam_mode = false;
+    if (g_cam_pause && g_paused) g_press_start = 6;   // carry on
+    if (g_mode.load() == kGame && !g_adj[kGame][0].Any()) { g_have_written = false; g_give_back = true; }
+    REXLOG_INFO("camera: camera mode off");
+  }
+}
+bool NbaCameraModeOn() { return g_cam_mode.load(); }
+
+void NbaCameraResetOffset() {
+  std::lock_guard<std::mutex> g(g_lock);
+  CurrentAdjust() = Adjust();
+  REXLOG_INFO("camera: offset reset");
+}
+
 void NbaCameraInput(ImGuiIO& io) {
-  if (g_mode.load() != kFree) return;
+  if (g_mode.load() != kFree && !g_cam_mode.load()) return;
   std::lock_guard<std::mutex> g(g_lock);
   Cam& c = g_free;
   const float dt = std::fmin(io.DeltaTime, 0.1f);
@@ -1152,9 +1212,26 @@ void NbaCameraInput(ImGuiIO& io) {
   // triggers go down / up (closed, those still play the game)
   float rx, ry;
   NbaPadRightStick(&rx, &ry);
+  if (g_cam_mode.load() && Adjustable(g_mode.load())) {
+    Adjust& a = CurrentAdjust();
+    int bx = 0, by = 0, lt = 0, rt = 0;
+    for (int u = 0; u < 4; ++u) {
+      const int x = g_fly_x[u].load(), y = g_fly_y[u].load();
+      if (x * x + y * y > bx * bx + by * by) { bx = x; by = y; }
+      lt = std::max(lt, g_fly_lt[u].load());
+      rt = std::max(rt, g_fly_rt[u].load());
+    }
+    const float lx = bx / 32767.0f, ly = by / 32767.0f;
+    if (std::abs(lx) > 0.2f) a.right += lx * speed;
+    if (std::abs(ly) > 0.2f) a.fwd += ly * speed;
+    a.up += (rt - lt) / 255.0f * speed;
+    if (std::abs(rx) > 0.2f) a.yaw -= rx * 2.2f * dt;
+    if (std::abs(ry) > 0.2f) a.pitch = std::fmax(-1.2f, std::fmin(1.2f, a.pitch + ry * 1.6f * dt));
+    return;
+  }
   if (std::abs(rx) > 0.2f) c.yaw -= rx * 2.2f * dt;
   if (std::abs(ry) > 0.2f) c.pitch = std::fmax(-1.5f, std::fmin(1.5f, c.pitch + ry * 1.6f * dt));
-  if (NbaOverlayWantsPad()) {
+  if (NbaOverlayWantsPad() || g_cam_mode.load()) {
     int bx = 0, by = 0, lt = 0, rt = 0;
     for (int u = 0; u < 4; ++u) {
       const int x = g_fly_x[u].load(), y = g_fly_y[u].load();
@@ -1199,6 +1276,17 @@ void NbaCameraUi() {
     ImGui::Combo("##dunkstyle", &g_dunk_style, kDunkStyleNames, kDunkStyles);
   }
   ImGui::Checkbox("Controls follow the camera", &g_stick_follow);
+  {
+    bool any;
+    {
+      std::lock_guard<std::mutex> g(g_lock);
+      any = CurrentAdjust().Any();
+    }
+    if (any && ImGui::Button("Reset this view's camera offset")) NbaCameraResetOffset();
+  }
+  bool cp = g_cam_pause.load();
+  if (ImGui::Checkbox("Pause the game in camera mode", &cp)) g_cam_pause = cp;
+  ImGui::TextDisabled("camera mode: tap Share / BACK");
   bool vib = g_vibration.load();
   if (ImGui::Checkbox("Controller vibration", &vib)) g_vibration = vib;
   if (mode == kDunk) ImGui::TextDisabled("dunk cam: circling the dunk");
@@ -1260,7 +1348,7 @@ void NbaCameraSetView(PPCRegister& r27) {
   if (late_only) return;
   uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
   std::lock_guard<std::mutex> g(g_lock);
-  if ((g_mode.load() == kGame && !g_orbiting) || !g_have_game || g_paused) return;
+  if ((g_mode.load() == kGame && !g_orbiting) || !g_have_game || (g_paused && !g_cam_mode)) return;
   if (!Readable(base + kParamTable, 4) || r27.u32 != GetU(base + kParamTable)) return;
   uint8_t* view = Param(base, r27.u32, 0xE0);
   if (!view) return;
@@ -1270,7 +1358,7 @@ void NbaCameraSetView(PPCRegister& r27) {
   float ce[3];
   cur.Eye(ce);
   if (!(ce[1] > 8.0f && std::abs(cur.R(1, 0)) < 1e-3f)) return;   // the gameplay camera only
-  WriteParams(base, g_free.ToView());
+  WriteParams(base, Shown().ToView());
 }
 
 bool NbaCameraStick(float* x, float* y) {
@@ -1318,7 +1406,8 @@ void NbaInputFilter(uint32_t user, rex::input::X_INPUT_STATE* state) {
     g_fly_rt[user] = pad.right_trigger;
   }
   NbaPadRecordRaw(user, static_cast<uint16_t>(pad.buttons), pad.left_trigger);
-  if (NbaOverlayWantsPad()) {   // the F10 panel is open: an untouched pad for the game
+  pad.buttons = static_cast<uint16_t>(pad.buttons) & ~uint16_t(0x0400);   // guide / touchpad: the panel's, not the game's
+  if (NbaOverlayWantsPad() || g_cam_mode.load()) {   // the F10 panel / camera mode: a still pad for the game
     // ...but the right stick still turns our camera (the panel doesn't use it), so a view can
     // be tried out with the panel up
     NbaPadSetRightStick(user, static_cast<int16_t>(pad.thumb_rx), static_cast<int16_t>(pad.thumb_ry));
@@ -1327,9 +1416,17 @@ void NbaInputFilter(uint32_t user, rex::input::X_INPUT_STATE* state) {
     pad.right_trigger = 0;
     pad.thumb_lx = int16_t(0); pad.thumb_ly = int16_t(0);
     pad.thumb_rx = int16_t(0); pad.thumb_ry = int16_t(0);
+    if (g_press_start.load() > 0 && user == 0) {
+      pad.buttons = uint16_t(0x0010);   // START
+      g_press_start.fetch_sub(1);
+    }
     return;
   }
   NbaPadSetRightStick(user, static_cast<int16_t>(pad.thumb_rx), static_cast<int16_t>(pad.thumb_ry));
+  if (g_press_start.load() > 0 && user == 0) {   // leaving camera mode: START again to carry on
+    pad.buttons = uint16_t(pad.buttons | 0x0010);
+    g_press_start.fetch_sub(1);
+  }
   float x = static_cast<int16_t>(pad.thumb_lx) / 32767.0f, y = static_cast<int16_t>(pad.thumb_ly) / 32767.0f;
   if ((x != 0 || y != 0) && NbaCameraStick(&x, &y)) {
     pad.thumb_lx = static_cast<int16_t>(std::fmax(-1.0f, std::fmin(1.0f, x)) * 32767.0f);
