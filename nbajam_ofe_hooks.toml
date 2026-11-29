@@ -276,3 +276,11 @@ registers = ["r1"]
 address = 0x82307BF0
 name = "NbaRigDefault"
 registers = ["r3", "r4", "r5"]
+
+# Per-player values in the match's keyed store (src/stat_store.cpp). sub_82712CB0(entry, id,
+# value, listeners) stores value at entry[+32][id - entry[+8]]; the loader sub_822C8570 puts
+# each player's ratings there by name (PLAYER_RATING_SPEED, ... hashed with FNV-1).
+[[midasm_hook]]
+address = 0x82712CB0
+name = "NbaStatSet"
+registers = ["r3", "r4", "r5"]

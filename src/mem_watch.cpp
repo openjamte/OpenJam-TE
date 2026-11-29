@@ -38,6 +38,7 @@ std::mutex g_lock;
 std::map<uintptr_t, uint64_t> g_hits;   // code address -> touches inside the stretch
 // the callers too: (stack of code addresses, offset read within the stretch) -> touches
 std::map<std::pair<std::vector<uintptr_t>, uint32_t>, uint64_t> g_stacks;
+std::map<std::pair<std::vector<uintptr_t>, uint32_t>, std::pair<uint64_t, uint64_t>> g_when;   // first, last ms
 bool g_want_stacks = false;
 bool g_writes_only = false;   // NBAJAM_MEM_WATCH_WRITES=1
 std::atomic<uint64_t> g_page_touches{0};
@@ -67,13 +68,17 @@ LONG CALLBACK Handler(EXCEPTION_POINTERS* e) {
         f.AddrFrame.Offset = c.Rbp; f.AddrFrame.Mode = AddrModeFlat;
         f.AddrStack.Offset = c.Rsp; f.AddrStack.Mode = AddrModeFlat;
         std::vector<uintptr_t> frames;
-        for (int i = 0; i < 20; ++i) {
+        for (int i = 0; i < 28; ++i) {
           if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, GetCurrentProcess(), GetCurrentThread(), &f, &c, nullptr,
                            SymFunctionTableAccess64, SymGetModuleBase64, nullptr) || !f.AddrPC.Offset)
             break;
           frames.push_back(uintptr_t(f.AddrPC.Offset));
         }
-        g_stacks[{frames, uint32_t(at - g_want_lo)}]++;
+        const auto key = std::make_pair(frames, uint32_t(at - g_want_lo));
+        g_stacks[key]++;
+        const uint64_t now = NbaNowMs();
+        auto w = g_when.find(key);
+        if (w == g_when.end()) g_when[key] = {now, now}; else w->second.second = now;
       }
     }
     t_rearm = true;
@@ -123,7 +128,8 @@ void Begin(uint32_t guest, unsigned long long len, unsigned long long secs) {
   (void)veh;
   g_on = true;
   const bool armed = Arm();
-  REXLOG_INFO("mem watch: watching 0x{:08X} + {} for {} s (guard {}{})", guest, len, secs, armed ? "set" : "FAILED",
+  REXLOG_INFO("mem watch: watching 0x{:08X} + {} for {} s from clock {:.1f} s (guard {}{})", guest, len, secs,
+              NbaNowMs() / 1000.0, armed ? "set" : "FAILED",
               g_writes_only ? ", writes only" : "");
   std::thread([secs] {
     std::this_thread::sleep_for(std::chrono::seconds(secs));
@@ -143,7 +149,8 @@ void Begin(uint32_t guest, unsigned long long len, unsigned long long secs) {
         const size_t plus = sym.find('+');
         chain += " < " + (plus == std::string::npos ? sym : sym.substr(0, plus));
       }
-      REXLOG_INFO("mem watch: offset {:#x} x{}:{}", key.second, n, chain);
+      const auto w = g_when[key];
+      REXLOG_INFO("mem watch: offset {:#x} x{} at {:.1f}-{:.1f} s:{}", key.second, n, w.first / 1000.0, w.second / 1000.0, chain);
     }
   }).detach();
 }
@@ -224,7 +231,8 @@ void NbaMemWatchStart() {
     void* veh = AddVectoredExceptionHandler(1, Handler);
     g_on = true;
     const bool armed = Arm();
-    REXLOG_INFO("mem watch: watching 0x{:08X} + {} for {} s (guard {})", guest, len, secs,
+    REXLOG_INFO("mem watch: watching 0x{:08X} + {} for {} s from clock {:.1f} s (guard {})", guest, len, secs,
+                NbaNowMs() / 1000.0,
                 armed ? "set" : "FAILED " + std::to_string(GetLastError()));
     std::this_thread::sleep_for(std::chrono::seconds(secs));
     g_on = false;
@@ -244,7 +252,8 @@ void NbaMemWatchStart() {
         const size_t plus = sym.find('+');
         chain += " < " + (plus == std::string::npos ? sym : sym.substr(0, plus));
       }
-      REXLOG_INFO("mem watch: offset {:3} x{}:{}", key.second, n, chain);
+      const auto w = g_when[key];
+      REXLOG_INFO("mem watch: offset {:#x} x{} at {:.1f}-{:.1f} s:{}", key.second, n, w.first / 1000.0, w.second / 1000.0, chain);
     }
   }).detach();
 }

@@ -55,6 +55,7 @@
 #include "guest_base.h"
 #include "host.h"
 #include "inflate.h"
+#include "stat_store.h"
 
 namespace {
 
@@ -164,6 +165,7 @@ struct Player {
   int id = 0, team = 0;
   std::string first, last, key, name_tex;
   std::vector<std::array<std::string, 3>> packs;   // head, body, shoes per uniform
+  std::vector<int> ratings;                        // the ten, 1-10 (editor order)
   std::string Label() const { return first.empty() ? last : first + " " + last; }
 };
 
@@ -243,6 +245,11 @@ std::vector<Player> LoadIndex() {
         for (auto& s : t) std::getline(ts, s, ',');
         p.packs.push_back(t);
       }
+      if (c.size() >= 8) {
+        std::stringstream rs(c[7]);
+        std::string v;
+        while (std::getline(rs, v, ',')) p.ratings.push_back(std::atoi(v.c_str()));
+      }
       out.push_back(std::move(p));
     }
     REXLOG_INFO("player swap: {} players in {}", out.size(), (root / "player_swap_index.txt").string());
@@ -264,6 +271,7 @@ struct Slot {
   int original = -1, shown = -1;   // index players
   int pack = 0;                    // which uniform
   int tex[kKinds] = {-1, -1, -1, -1};   // into g_loaded
+  int stat_id = -1;                // the player's slot in the match's ratings (-1 = not found yet)
 };
 
 std::mutex g_lock;
@@ -397,7 +405,7 @@ void Survey() {
     s.original = who;
     s.pack = pack;
     for (const Slot& old : g_slots)
-      if (old.original == who) s.shown = old.shown;
+      if (old.original == who) { s.shown = old.shown; s.stat_id = old.stat_id; }
     if (s.shown < 0) s.shown = who;
     for (int k = 0; k < kKinds; ++k) s.tex[k] = find(TexOf(g_index[size_t(who)], pack, Kind(k)));
     slots.push_back(s);
@@ -453,6 +461,28 @@ std::string Apply(Slot& s, int to) {
     if (kernel && kernel->memory()) kernel->memory()->InvalidateHostWrite(l.at + l.layout.data, x.length);
     l.shows = want;
     done += std::string(done.empty() ? "" : ", ") + kKindNames[k];
+  }
+  // the ratings: the match keeps them as rating / 10 per match slot; find this player's slot
+  // by his original ratings, then put the new player's there
+  const Player& orig = g_index[size_t(s.original)];
+  if (orig.ratings.size() == 10 && p.ratings.size() == 10) {
+    if (s.stat_id < 0) {
+      float want[10];
+      for (int k = 0; k < 10; ++k) want[k] = float(orig.ratings[size_t(k)]) / 10.0f;
+      s.stat_id = NbaStatFindPlayer(want);
+    }
+    float set[10];
+    for (int k = 0; k < 10; ++k) set[k] = float(p.ratings[size_t(k)]) / 10.0f;
+    if (s.stat_id >= 0 && NbaStatSetRatings(s.stat_id, set)) {
+      done += std::string(done.empty() ? "" : ", ") + "ratings";
+      float now[10];
+      if (NbaStatRatings(s.stat_id, now))
+        REXLOG_INFO("player swap: match slot {} ratings now {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f}",
+                    s.stat_id, now[0] * 10, now[1] * 10, now[2] * 10, now[3] * 10, now[4] * 10, now[5] * 10, now[6] * 10,
+                    now[7] * 10, now[8] * 10, now[9] * 10);
+    }
+    else
+      REXLOG_INFO("player swap: {}'s ratings not found in the match", orig.Label());
   }
   s.shown = to;
   return done;
@@ -624,7 +654,7 @@ void NbaPlayerSwapUi() {
       g_wake.notify_one();
     }
     ImGui::TextDisabled("Face, skin, shoes and HUD name, from the same team, where the face fits.");
-    ImGui::TextDisabled("Moves and ratings stay the original player's for now.");
+    ImGui::TextDisabled("Ratings change too; moves and size stay the original player's.");
     ImGui::TextDisabled("Pad: Share + up = next player for the marked one, + down = mark the next.");
   }
 }
