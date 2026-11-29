@@ -166,6 +166,7 @@ struct Player {
   std::string first, last, key, name_tex;
   std::vector<std::array<std::string, 3>> packs;   // head, body, shoes per uniform
   std::vector<int> ratings;                        // the ten, 1-10 (editor order)
+  float height = 0;                                // ScaledHeight (0 = not in the index)
   std::string Label() const { return first.empty() ? last : first + " " + last; }
 };
 
@@ -245,6 +246,7 @@ std::vector<Player> LoadIndex() {
         for (auto& s : t) std::getline(ts, s, ',');
         p.packs.push_back(t);
       }
+      if (c.size() >= 9) p.height = std::strtof(c[8].c_str(), nullptr);
       if (c.size() >= 8) {
         std::stringstream rs(c[7]);
         std::string v;
@@ -475,6 +477,7 @@ std::string Apply(Slot& s, int to) {
     for (int k = 0; k < 10; ++k) set[k] = float(p.ratings[size_t(k)]) / 10.0f;
     if (s.stat_id >= 0 && NbaStatSetRatings(s.stat_id, set)) {
       done += std::string(done.empty() ? "" : ", ") + "ratings";
+      if (p.height > 0 && NbaStatSetHeight(s.stat_id, p.height)) done += ", height";
       float now[10];
       if (NbaStatRatings(s.stat_id, now))
         REXLOG_INFO("player swap: match slot {} ratings now {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f} {:.1f}",
@@ -654,7 +657,7 @@ void NbaPlayerSwapUi() {
       g_wake.notify_one();
     }
     ImGui::TextDisabled("Face, skin, shoes and HUD name, from the same team, where the face fits.");
-    ImGui::TextDisabled("Ratings change too; moves and size stay the original player's.");
+    ImGui::TextDisabled("Ratings and height change too; moves stay the original player's.");
     ImGui::TextDisabled("Pad: Share + up = next player for the marked one, + down = mark the next.");
   }
 }

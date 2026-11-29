@@ -9,6 +9,9 @@
 // filled them.
 bool NbaStatRatings(int id, float out[10]);
 bool NbaStatSetRatings(int id, const float in[10]);
+// The height scale (ScaledHeight) the match keeps for slot id.
+bool NbaStatHeight(int id, float* out);
+bool NbaStatSetHeight(int id, float scale);
 // The match slot whose ratings are these (within a little), or -1.
 int NbaStatFindPlayer(const float want[10]);
 

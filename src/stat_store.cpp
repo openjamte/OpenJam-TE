@@ -42,12 +42,14 @@ uint32_t Fnv1(const char* s) {
 const char* const kNames[] = {"PLAYER_RATING_SPEED", "PLAYER_RATING_3PT_SHOOTING", "PLAYER_RATING_2PT_SHOOTING",
                               "PLAYER_RATING_DUNK", "PLAYER_RATING_PASS", "PLAYER_RATING_DRIBBLE",
                               "PLAYER_RATING_STEAL", "PLAYER_RATING_BLOCK", "PLAYER_RATING_STRENGTH",
-                              "PLAYER_RATING_CLUTCH"};
+                              "PLAYER_RATING_CLUTCH", "PLAYER_SCALED_HEIGHT"};
+constexpr int kKeys = 11;   // the ten ratings, then the height scale (the table the game copies into
+                            // each player's skeleton every frame; src/body_scale.cpp scales it too)
 
 std::mutex g_lock;
 std::map<uint32_t, int> g_entries;   // entry -> calls logged
 int g_logged = 0;
-std::atomic<uint32_t> g_rating[10];   // the entries of the ten ratings (0 = not seen)
+std::atomic<uint32_t> g_rating[kKeys];   // the entries (0 = not seen)
 
 void Store32(uint32_t a, uint32_t v) {
   v = __builtin_bswap32(v);
@@ -68,11 +70,11 @@ uint32_t Slot(int k, int id) {
 
 void NbaStatSet(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5) {
   {
-    static uint32_t hashes[10] = {};
+    static uint32_t hashes[kKeys] = {};
     static bool made = false;
-    if (!made) { for (int k = 0; k < 10; ++k) hashes[k] = Fnv1(kNames[k]); made = true; }
+    if (!made) { for (int k = 0; k < kKeys; ++k) hashes[k] = Fnv1(kNames[k]); made = true; }
     const uint32_t h = Load32(r3.u32 + 4);
-    for (int k = 0; k < 10; ++k)
+    for (int k = 0; k < kKeys; ++k)
       if (h == hashes[k]) g_rating[k] = r3.u32;
   }
   static const bool log = NbaEnvOn("NBAJAM_STAT_LOG");
@@ -133,4 +135,21 @@ int NbaStatFindPlayer(const float want[10]) {
     if (err < best_err) { best_err = err; best = id; }
   }
   return best;
+}
+
+bool NbaStatHeight(int id, float* out) {
+  const uint32_t a = Slot(10, id);
+  if (!a) return false;
+  const uint32_t v = Load32(a);
+  std::memcpy(out, &v, 4);
+  return true;
+}
+
+bool NbaStatSetHeight(int id, float scale) {
+  const uint32_t a = Slot(10, id);
+  if (!a || !(scale > 0.3f && scale < 3.0f)) return false;
+  uint32_t v;
+  std::memcpy(&v, &scale, 4);
+  Store32(a, v);
+  return true;
 }
