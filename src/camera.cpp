@@ -1276,14 +1276,8 @@ void NbaCameraUi() {
     ImGui::Combo("##dunkstyle", &g_dunk_style, kDunkStyleNames, kDunkStyles);
   }
   ImGui::Checkbox("Controls follow the camera", &g_stick_follow);
-  {
-    bool any;
-    {
-      std::lock_guard<std::mutex> g(g_lock);
-      any = CurrentAdjust().Any();
-    }
-    if (any && ImGui::Button("Reset this view's camera offset")) NbaCameraResetOffset();
-  }
+  // (g_lock is already held here)
+  if (CurrentAdjust().Any() && ImGui::Button("Reset this view's camera offset")) CurrentAdjust() = Adjust();
   bool cp = g_cam_pause.load();
   if (ImGui::Checkbox("Pause the game in camera mode", &cp)) g_cam_pause = cp;
   ImGui::TextDisabled("camera mode: tap Share / BACK");
