@@ -20,6 +20,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <set>
 
 #include <rex/logging.h>
 
@@ -160,13 +161,26 @@ void NbaMemWatchBuilt(uint32_t obj, const std::string& name) {
   // NBAJAM_DUMP_PLAYER="record_name|ms|bytes|path": that player's object, so long after it's
   // set up, to a file (comparing runs with different ratings)
   {
+    // ("all" for every player, with NAME in the path replaced by each one's name)
     static std::atomic<bool> dumped{false};
+    static std::mutex names_lock;
+    static std::set<std::string> done_names;
     static const std::string dump = NbaEnv("NBAJAM_DUMP_PLAYER");
     char who[96] = {}, path[400] = {};
     unsigned long long ms = 0, bytes = 0;
-    if (!dumped.load() && std::sscanf(dump.c_str(), "%95[a-z_]|%llu|%llu|%399[^|]", who, &ms, &bytes, path) == 4 &&
-        name == who && !dumped.exchange(true)) {
-      const std::string out = path;
+    bool go = false;
+    if (std::sscanf(dump.c_str(), "%95[a-z_]|%llu|%llu|%399[^|]", who, &ms, &bytes, path) == 4) {
+      if (std::string(who) == "all") {
+        std::lock_guard<std::mutex> g(names_lock);
+        go = done_names.insert(name).second;
+      } else {
+        go = name == who && !dumped.exchange(true);
+      }
+    }
+    if (go) {
+      std::string out = path;
+      const size_t at = out.find("NAME");
+      if (at != std::string::npos) out.replace(at, 4, name);
       std::thread([obj, ms, bytes, out] {
         std::this_thread::sleep_for(std::chrono::milliseconds(ms));
         FILE* f = std::fopen(out.c_str(), "wb");

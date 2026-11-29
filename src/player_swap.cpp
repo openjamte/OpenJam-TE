@@ -145,6 +145,23 @@ struct Xpr {
   uint32_t data = 0, length = 0, shape = 0;
   bool ok = false;
 };
+// A body geometry (RSF _GEO): its vertex block, STRM count at +9, stride at +13, data at +21;
+// shape = count << 8 | stride (as player_swap_textures.txt has it).
+Xpr ParseGeo(const std::vector<uint8_t>& b) {
+  Xpr x;
+  for (size_t i = 0; i + 21 <= b.size(); ++i)
+    if (std::memcmp(b.data() + i, "STRM", 4) == 0) {
+      const uint32_t count = BE32(b.data() + i + 9), stride = BE32(b.data() + i + 13);
+      if (uint64_t(i) + 21 + uint64_t(count) * stride > b.size()) return x;
+      x.data = uint32_t(i + 21);
+      x.length = count * stride;
+      x.shape = count << 8 | stride;
+      x.ok = true;
+      return x;
+    }
+  return x;
+}
+
 Xpr Parse(const std::vector<uint8_t>& b) {
   Xpr x;
   if (b.size() < 0x40 || std::memcmp(b.data(), "XPR2", 4) != 0) return x;
@@ -158,8 +175,8 @@ Xpr Parse(const std::vector<uint8_t>& b) {
 }
 
 // ------------------------------------------------------------------ who's who
-enum Kind { kHead, kBody, kShoes, kName, kKinds };
-const char* const kKindNames[kKinds] = {"face", "body", "shoes", "name"};
+enum Kind { kHead, kBody, kShoes, kName, kModel, kKinds };
+const char* const kKindNames[kKinds] = {"face", "body", "shoes", "name", "build"};
 
 struct Player {
   int id = 0, team = 0;
@@ -169,6 +186,7 @@ struct Player {
   float height = 0;                                // ScaledHeight (0 = not in the index)
   std::vector<int> extras;      // speech id, hot spot, archetype, handedness (char), weight
   std::vector<std::string> moves;   // dunk, shot, loco package names
+  std::string model;                 // body geometry (AVERAGE_BODY_GEO): its vertices are the build
   std::string Label() const { return first.empty() ? last : first + " " + last; }
 };
 
@@ -254,6 +272,7 @@ std::vector<Player> LoadIndex() {
         std::string v;
         while (std::getline(es, v, ',')) p.extras.push_back(std::atoi(v.c_str()));
       }
+      if (c.size() >= 12) p.model = c[11];
       if (c.size() >= 11) {
         std::stringstream ms(c[10]);
         std::string v;
@@ -290,7 +309,7 @@ struct Loaded {
 struct Slot {
   int original = -1, shown = -1;   // index players
   int pack = 0;                    // which uniform
-  int tex[kKinds] = {-1, -1, -1, -1};   // into g_loaded
+  int tex[kKinds] = {-1, -1, -1, -1, -1};   // into g_loaded
   int stat_id = -1;                // the player's slot in the match's ratings (-1 = not found yet)
 };
 
@@ -400,6 +419,7 @@ uint32_t FindLoose(const std::vector<uint8_t>& px) {
 
 std::string TexOf(const Player& p, int pack, Kind k) {
   if (k == kName) return p.name_tex;
+  if (k == kModel) return p.model;
   if (p.packs.empty()) return "";
   return p.packs[size_t(std::min<int>(pack, int(p.packs.size()) - 1))][size_t(k)];
 }
@@ -530,21 +550,28 @@ std::string Apply(Slot& s, int to) {
   const Player& p = g_index[size_t(to)];
   std::string done;
   auto* kernel = rex::system::kernel_state();
+  // The build (body vertices) is off unless NBAJAM_SWAP_BUILD=1: the write lands exactly (the
+  // other build's vertex block, byte for byte), but rendering then breaks in some matches -
+  // other players' bodies too (legs gone, white blobs) - so something keeps its own copy of
+  // the vertices (skinning or a converted buffer) that goes out of step. Not solved yet.
+  static const bool builds = NbaEnvOn("NBAJAM_SWAP_BUILD");
   for (int k = 0; k < kKinds; ++k) {
     if (s.tex[k] < 0) continue;
+    if (k == kModel && !builds) continue;
     Loaded& l = g_loaded[size_t(s.tex[k])];
     if (!l.layout.ok) continue;
-    // shoes worn by another player on court too are left alone (they'd change on both)
-    if (k == kShoes) {
+    // shoes and builds another player on court has too are left alone (one copy is loaded per
+    // match and drawn for everyone using it, so they'd change on both)
+    if (k == kShoes || k == kModel) {
       bool shared = false;
       for (const Slot& o : g_slots)
-        if (&o != &s && o.tex[kShoes] == s.tex[kShoes]) shared = true;
+        if (&o != &s && o.tex[k] == s.tex[k]) shared = true;
       if (shared) continue;
     }
     const std::string want = TexOf(p, s.pack, Kind(k));
     if (want.empty() || want == l.shows) continue;
     const std::vector<uint8_t> file = ArchiveFor(Kind(k)).Read(want);
-    const Xpr x = Parse(file);
+    const Xpr x = k == kModel ? ParseGeo(file) : Parse(file);
     if (!x.ok || x.length != l.layout.length || x.shape != l.layout.shape) {
       REXLOG_INFO("player swap: {} {} doesn't fit {} - left as it was", kKindNames[k], want, l.own);
       continue;
@@ -677,7 +704,9 @@ void Start() {
       while (NbaNowMs() - t0 < std::strtoull(probe.c_str(), nullptr, 10))
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
       for (const char* key : {"PLAYER_PACKAGE_DUNK", "PLAYER_PACKAGE_SHOT", "PLAYER_PACKAGE_LOCO", "PLAYER_SPEECH_ID",
-                              "PLAYER_HOTSPOT_ID", "PLAYER_HANDEDNESS", "PLAYER_ARCHETYPE", "PLAYER_WEIGHT"}) {
+                              "PLAYER_HOTSPOT_ID", "PLAYER_HANDEDNESS", "PLAYER_ARCHETYPE", "PLAYER_WEIGHT",
+                              "PLAYER_JERSEY", "PLAYER_ASSET_ID", "PLAYER_POSITION", "PLAYER_COLOUR", "PLAYER_BODY",
+                              "PLAYER_HEAD", "PLAYER_SHOES", "PLAYER_HEIGHT", "PLAYER_INDEX", "PLAYER_TEAM_INDEX"}) {
         std::string vals;
         for (int id = 0; id < 4; ++id) {
           uint32_t v = 0;
@@ -778,6 +807,7 @@ void NbaPlayerSwapUi() {
     }
     ImGui::TextDisabled("Face, skin, shoes and HUD name, from the same team, where the face fits.");
     ImGui::TextDisabled("Ratings, height, moves and announcer call change too.");
+    ImGui::TextDisabled("(Shoes stay when a teammate on court wears the same ones.)");
     ImGui::TextDisabled("Pad: Share + up = next player for the marked one, + down = mark the next.");
   }
 }
