@@ -25,6 +25,7 @@
 #include "settings.h"
 #include "sound_packs.h"
 #include "player_swap.h"
+#include "mem_watch.h"
 #include "music.h"
 #include "host.h"
 #include "scripted_input.h"
@@ -255,6 +256,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     if (g_reset_asked.exchange(false)) DoResetAll();   // tests (NBAJAM_MUSIC_TEST ms:reset)
     NbaSettingsTick();
     NbaPlayerSwapStart();
+    NbaMemWatchStart();
     if (heads_all_ && head_ != 1.0f && !animating_) {
       const uint64_t now = NbaNowMs();
       for (Player& p : players_)

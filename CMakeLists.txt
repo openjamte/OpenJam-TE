@@ -63,6 +63,7 @@ set(NBAJAMOFE_SOURCES
     src/sound_packs.cpp
     src/player_swap.cpp
     src/inflate.cpp
+    src/mem_watch.cpp
     src/render_capture.cpp
     src/graphics_backend.cpp
 )
