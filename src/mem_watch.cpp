@@ -25,6 +25,7 @@
 
 #include "guest_base.h"
 #include "host.h"
+#include "live_tweaks.h"
 
 #pragma comment(lib, "dbghelp.lib")
 
@@ -38,6 +39,7 @@ std::map<uintptr_t, uint64_t> g_hits;   // code address -> touches inside the st
 // the callers too: (stack of code addresses, offset read within the stretch) -> touches
 std::map<std::pair<std::vector<uintptr_t>, uint32_t>, uint64_t> g_stacks;
 bool g_want_stacks = false;
+bool g_writes_only = false;   // NBAJAM_MEM_WATCH_WRITES=1
 std::atomic<uint64_t> g_page_touches{0};
 thread_local bool t_rearm = false;
 
@@ -48,11 +50,14 @@ bool Arm() {
 
 LONG CALLBACK Handler(EXCEPTION_POINTERS* e) {
   const DWORD code = e->ExceptionRecord->ExceptionCode;
-  if (code == STATUS_GUARD_PAGE_VIOLATION && g_on.load()) {
+  if (code == STATUS_GUARD_PAGE_VIOLATION) {
+    // ours whenever it's in the watched pages - also just after the watch ends, when a touch
+    // can still meet a guard set a moment before (then it just isn't put back)
     const uintptr_t at = uintptr_t(e->ExceptionRecord->ExceptionInformation[1]);
     if (at < g_lo || at >= g_hi) return EXCEPTION_CONTINUE_SEARCH;
     g_page_touches++;
-    if (at >= g_want_lo && at < g_want_hi) {
+    const bool write = e->ExceptionRecord->ExceptionInformation[0] == 1;
+    if (at >= g_want_lo && at < g_want_hi && (write || !g_writes_only)) {
       std::lock_guard<std::mutex> g(g_lock);
       g_hits[uintptr_t(e->ContextRecord->Rip)]++;
       if (g_want_stacks && g_stacks.size() < 400) {
@@ -101,21 +106,93 @@ std::string Symbol(uintptr_t pc) {
 
 }  // namespace
 
+namespace {
+// Watch `guest` + len for secs, from now (any thread).
+void Begin(uint32_t guest, unsigned long long len, unsigned long long secs) {
+  SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+  static bool sym = false;
+  if (!sym) { SymInitialize(GetCurrentProcess(), nullptr, TRUE); sym = true; }
+  g_want_stacks = NbaEnvOn("NBAJAM_MEM_WATCH_STACKS");
+  g_writes_only = NbaEnvOn("NBAJAM_MEM_WATCH_WRITES");
+  const uintptr_t base = reinterpret_cast<uintptr_t>(NbaGuestBase());
+  g_want_lo = base + guest;
+  g_want_hi = g_want_lo + len;
+  g_lo = g_want_lo & ~uintptr_t(0xFFF);
+  g_hi = (g_want_hi + 0xFFF) & ~uintptr_t(0xFFF);
+  static void* veh = AddVectoredExceptionHandler(1, Handler);
+  (void)veh;
+  g_on = true;
+  const bool armed = Arm();
+  REXLOG_INFO("mem watch: watching 0x{:08X} + {} for {} s (guard {}{})", guest, len, secs, armed ? "set" : "FAILED",
+              g_writes_only ? ", writes only" : "");
+  std::thread([secs] {
+    std::this_thread::sleep_for(std::chrono::seconds(secs));
+    g_on = false;
+    DWORD old;
+    VirtualProtect(reinterpret_cast<void*>(g_lo), g_hi - g_lo, PAGE_READWRITE, &old);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::lock_guard<std::mutex> g(g_lock);
+    REXLOG_INFO("mem watch: {} touches of the pages; {} place(s) inside the stretch:", g_page_touches.load(),
+                g_hits.size());
+    for (const auto& [pc, n] : g_hits)
+      REXLOG_INFO("mem watch:   {} x{} ({:.1f}/s)", Symbol(pc), n, double(n) / double(secs));
+    for (const auto& [key, n] : g_stacks) {
+      std::string chain;
+      for (uintptr_t pc : key.first) {
+        std::string sym = Symbol(pc);
+        const size_t plus = sym.find('+');
+        chain += " < " + (plus == std::string::npos ? sym : sym.substr(0, plus));
+      }
+      REXLOG_INFO("mem watch: offset {:#x} x{}:{}", key.second, n, chain);
+    }
+  }).detach();
+}
+}  // namespace
+
+void NbaMemWatchBuilt(uint32_t obj, const std::string& name) {
+  // NBAJAM_MEM_WATCH="built:record_name|hexoffset|bytes|seconds": from the moment that player's
+  // object is set up at match start
+  static std::atomic<bool> done{false};
+  static const std::string spec = NbaEnv("NBAJAM_MEM_WATCH");
+  if (done.load() || spec.rfind("built:", 0) != 0) return;
+  char who[96] = {};
+  unsigned int off = 0;
+  unsigned long long len = 0, secs = 0;
+  if (std::sscanf(spec.c_str(), "built:%95[a-z_]|%x|%llu|%llu", who, &off, &len, &secs) != 4) return;
+  if (name != who || done.exchange(true)) return;
+  REXLOG_INFO("mem watch: {} built at 0x{:08X}", name, obj);
+  Begin(obj + off, len, secs);
+}
+
 void NbaMemWatchStart() {
   static bool once = false;
   if (once) return;
   once = true;
   const std::string spec = NbaEnv("NBAJAM_MEM_WATCH");
-  if (spec.empty()) return;
+  if (spec.empty() || spec.rfind("built:", 0) == 0) return;
+  // ms|guest-hex|bytes|seconds, or ms|player:record_name+hexoffset|bytes|seconds
   unsigned long long ms = 0, len = 0, secs = 0;
   unsigned int guest = 0;
-  if (std::sscanf(spec.c_str(), "%llu|%x|%llu|%llu", &ms, &guest, &len, &secs) != 4) {
+  std::string player;
+  unsigned int player_off = 0;
+  char who[96] = {};
+  if (std::sscanf(spec.c_str(), "%llu|player:%95[a-z_]+%x|%llu|%llu", &ms, who, &player_off, &len, &secs) == 5) {
+    player = who;
+  } else if (std::sscanf(spec.c_str(), "%llu|%x|%llu|%llu", &ms, &guest, &len, &secs) != 4) {
     REXLOG_WARN("mem watch: bad NBAJAM_MEM_WATCH '{}'", spec);
     return;
   }
-  std::thread([=] {
+  std::thread([=]() mutable {
     const uint64_t t0 = NbaNowMs();
     while (NbaNowMs() - t0 < ms) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (!player.empty()) {   // wait for that player's object
+      uint32_t obj = 0;
+      for (int i = 0; i < 600 && !(obj = NbaLivePlayerObject(player)); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (!obj) { REXLOG_WARN("mem watch: no player {}", player); return; }
+      guest = obj + player_off;
+      REXLOG_INFO("mem watch: {} is at 0x{:08X}", player, obj);
+    }
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
     SymInitialize(GetCurrentProcess(), nullptr, TRUE);
     g_want_stacks = NbaEnvOn("NBAJAM_MEM_WATCH_STACKS");

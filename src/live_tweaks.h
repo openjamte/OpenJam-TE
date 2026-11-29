@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <cstdint>
+#include <string>
+
 #include <rex/ppc/context.h>
 
 namespace rex {
@@ -23,3 +26,5 @@ void NbaLiveTweaksCreate(rex::ui::ImGuiDrawer* drawer);
 bool NbaOverlayWantsPad();
 // Reset everything in the panel (as its button does), on its next frame.
 void NbaOverlayResetAll();
+// A player object on court by record name ("jason_kidd"), from the panel's list; 0 if none.
+uint32_t NbaLivePlayerObject(const std::string& name);

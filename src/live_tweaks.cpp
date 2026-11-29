@@ -214,6 +214,14 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
  public:
   explicit LiveTweaks(rex::ui::ImGuiDrawer* drawer) : ImGuiDialog(drawer) { g_panel = this; }
 
+  // A player object on court by record name ("jason_kidd"), not a reflection; 0 if none.
+  uint32_t ObjectOf(const std::string& name) {
+    std::lock_guard<std::mutex> guard(objects_lock_);
+    for (const Player& p : players_)
+      if (!p.reflection && p.name == name) return p.obj;
+    return 0;
+  }
+
   // Kept between runs (src/settings.cpp): the head size when it was set for everyone, the
   // animation, and the Big Head cheat's multiplier.
   void Settings(bool save) {
@@ -500,6 +508,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
                                   [](const Player& p) { return !IsPlayer(p.obj, nullptr); }),
                    players_.end());
     if (players_.empty()) animating_ = false;
+    std::lock_guard<std::mutex> objects(objects_lock_);   // (a copy for other threads)
     std::vector<std::pair<std::string, uint32_t>> court;
     for (const Player& q : players_)
       if (!q.reflection) court.emplace_back(q.name, q.obj);
@@ -676,6 +685,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
   bool back_spoilt_ = true;
   bool cursor_ = false;
   std::vector<Player> players_;
+  std::mutex objects_lock_;
   float head_ = 1.0f;
   bool heads_all_ = false;
   uint64_t reset_asked_ = 0;   // head_ was set for everyone (kept for later matches)
@@ -688,8 +698,15 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
 }  // namespace
 
 void NbaLivePlayerBuilt(PPCRegister& r31) {
-  std::lock_guard<std::mutex> guard(g_lock);
-  if (g_built.size() < 256) g_built.push_back(r31.u32);
+  {
+    std::lock_guard<std::mutex> guard(g_lock);
+    if (g_built.size() < 256) g_built.push_back(r31.u32);
+  }
+  static const bool watching = !NbaEnv("NBAJAM_MEM_WATCH").empty();
+  if (watching) {
+    bool refl = false;
+    if (IsPlayer(r31.u32, &refl) && !refl) NbaMemWatchBuilt(r31.u32, NameOf(r31.u32));
+  }
 }
 
 void NbaLiveTweaksCreate(rex::ui::ImGuiDrawer* drawer) {
@@ -701,6 +718,10 @@ void NbaLiveTweaksCreate(rex::ui::ImGuiDrawer* drawer) {
 bool NbaOverlayWantsPad() { return g_overlay_open.load(); }
 
 void NbaOverlayResetAll() { g_reset_asked = true; }
+
+uint32_t NbaLivePlayerObject(const std::string& name) {
+  return g_panel ? g_panel->ObjectOf(name) : 0;
+}
 
 void NbaOverlaySettings(bool save) {
   if (g_panel) g_panel->Settings(save);
