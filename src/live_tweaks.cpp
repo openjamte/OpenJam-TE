@@ -313,6 +313,8 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
           ImGui::SeparatorText("SWAP PLAYERS");
           NbaPlayerSwapUi();
           NbaPlayerSwapFacesUi();
+          ImGui::SeparatorText("STATS");
+          NbaPlayerStatsUi();
           break;
         default:
           Music();

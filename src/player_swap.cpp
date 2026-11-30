@@ -1350,7 +1350,7 @@ void NbaPlayerSwapFaces() {
 }
 
 void NbaPlayerSwapFacesUi() {
-  ImGui::TextDisabled("Pad, holding RB: d-pad up / down next / previous player, right / left pick who");
+  ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)); ImGui::TextWrapped("%s", "Pad, holding RB: d-pad up / down next / previous player, right / left pick who"); ImGui::PopStyleColor();
   {   // where the players swapped in come from
     std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
     static std::vector<std::pair<int, std::string>> teams;   // id, label (rebuilt with the index)
@@ -1442,9 +1442,76 @@ void NbaPlayerSwapUi() {
       for (size_t i = 0; i < g_slots.size(); ++i) g_asks.emplace_back(int(i), 0);
       g_wake.notify_one();
     }
-    ImGui::TextDisabled("Face, skin, shoes and HUD name, from the same team, where the face fits.");
-    ImGui::TextDisabled("Ratings, height and announcer call change too.");
-    ImGui::TextDisabled("(Shoes stay when a teammate on court wears the same ones.)");
-    ImGui::TextDisabled("Pad: Share + up = next player for the marked one, + down = mark the next.");
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)); ImGui::TextWrapped("%s", "Face, body, shoes, HUD name, number, ratings, height, moves and announcer call."); ImGui::PopStyleColor();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)); ImGui::TextWrapped("%s", "(Shoes and builds stay when a teammate on court has the same ones.)"); ImGui::PopStyleColor();
   }
+}
+
+// ---- the PLAYER page's STATS: each player on court's ratings and height, live
+namespace {
+constexpr const char* kRatingNames[10] = {"Speed", "3-pointers", "2-pointers", "Dunks", "Passing",
+                                          "Dribbling", "Steals", "Blocks", "Strength", "Clutch"};
+}
+
+void NbaPlayerStatsUi() {
+  Start();
+  struct Row {
+    int id;
+    std::string label;
+    std::vector<int> own;   // the player's own ratings (index), for "his own"
+    float own_height;
+  };
+  std::vector<Row> rows;
+  {
+    std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
+    static std::vector<Row> kept;
+    if (g.owns_lock()) {
+      kept.clear();
+      for (const Slot& sl : g_slots) {
+        if (sl.stat_id < 0) continue;
+        const Player& p = g_index[size_t(sl.shown)];
+        kept.push_back({sl.stat_id, p.Label(), p.ratings, p.height});
+      }
+      std::sort(kept.begin(), kept.end(), [](const Row& a, const Row& b) { return a.id < b.id; });
+    }
+    rows = kept;
+  }
+  if (rows.empty()) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)); ImGui::TextWrapped("%s", "Start a match: each player's ratings show here, to change while playing."); ImGui::PopStyleColor();
+    return;
+  }
+  for (const Row& r : rows) {
+    ImGui::PushID(r.id);
+    float now[10];
+    if (!NbaStatRatings(r.id, now)) {
+      ImGui::PopID();
+      continue;
+    }
+    const std::string head = r.label + "##stats";
+    if (ImGui::CollapsingHeader(head.c_str())) {
+      bool changed = false;
+      for (int k = 0; k < 10; ++k) {
+        int v = int(std::lround(now[k] * 10.0f));
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12);
+        if (ImGui::SliderInt(kRatingNames[k], &v, 1, 10)) {
+          now[k] = float(v) / 10.0f;
+          changed = true;
+        }
+      }
+      if (changed) NbaStatSetRatings(r.id, now);
+      float h = 0;
+      if (NbaStatHeight(r.id, &h)) {
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12);
+        if (ImGui::SliderFloat("Height (scale)", &h, 0.6f, 1.4f, "%.2f")) NbaStatSetHeight(r.id, h);
+      }
+      if (r.own.size() == 10 && ImGui::Button("His own values")) {
+        float own[10];
+        for (int k = 0; k < 10; ++k) own[k] = float(r.own[size_t(k)]) / 10.0f;
+        NbaStatSetRatings(r.id, own);
+        if (r.own_height > 0) NbaStatSetHeight(r.id, r.own_height);
+      }
+    }
+    ImGui::PopID();
+  }
+  ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)); ImGui::TextWrapped("%s", "Ratings 1-10 as in the editor; they last until the match ends (or a swap)."); ImGui::PopStyleColor();
 }

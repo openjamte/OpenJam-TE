@@ -16,3 +16,4 @@ void NbaPlayerSwapFaces();                // the faces under the HUD's name bars
 void NbaPlayerSwapFacesUi();              // the panel's setting for them
 void NbaPlayerSwapPeek();                 // Share is held: show the faces for a moment
 void NbaPlayerSwapSettings(bool save);    // load / save the setting
+void NbaPlayerStatsUi();                 // the PLAYER page's STATS: live ratings and height
