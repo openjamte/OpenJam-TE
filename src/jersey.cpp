@@ -19,7 +19,11 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <chrono>
+#include <cstdlib>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <rex/logging.h>
@@ -27,6 +31,7 @@
 #include <rex/ppc/func.h>
 
 #include "guest_base.h"
+#include "host.h"
 
 namespace {
 
@@ -59,6 +64,29 @@ void Store32(uint32_t a, uint32_t v) {
 }  // namespace
 
 void NbaJerseySeen(PPCRegister& r3, PPCRegister& r29, PPCRegister& r30, PPCRegister& r31) {
+  // NBAJAM_JERSEY_TEST="ms:slot:number:name,..." (tests): those changes at those times
+  static bool test_started = [] {
+    const std::string plan = NbaEnv("NBAJAM_JERSEY_TEST");
+    if (!plan.empty())
+      std::thread([plan] {
+        const uint64_t t0 = NbaNowMs();
+        std::stringstream ss(plan);
+        std::string step;
+        while (std::getline(ss, step, ',')) {
+          std::stringstream fs(step);
+          std::string ms, slot, number, name;
+          std::getline(fs, ms, ':');
+          std::getline(fs, slot, ':');
+          std::getline(fs, number, ':');
+          std::getline(fs, name, ':');
+          while (NbaNowMs() - t0 < std::strtoull(ms.c_str(), nullptr, 10))
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          NbaJerseySet(std::atoi(slot.c_str()), std::atoi(number.c_str()), name);
+        }
+      }).detach();
+    return true;
+  }();
+  (void)test_started;
   const int slot = int(r30.u32);
   if (slot < 0 || slot >= kSlots || !r3.u32) return;
   std::lock_guard<std::mutex> g(g_lock);
