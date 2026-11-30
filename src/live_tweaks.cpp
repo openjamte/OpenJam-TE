@@ -276,6 +276,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     if (animating_) Animate(io.DeltaTime);
     NbaCameraInput(io);   // the free camera flies with the panel open or closed
     NbaBodyTick();
+    NbaPlayerSwapFaces();
     if (!open_) NbaPlayerSwapNote();
     if (NbaCameraModeOn() && !open_) {   // a small reminder while the sticks are the camera's
       const ImVec2 ds = io.DisplaySize;
@@ -306,6 +307,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
         case kHeadsPage:
           ImGui::SeparatorText("SWAP PLAYERS");
           NbaPlayerSwapUi();
+          NbaPlayerSwapFacesUi();
           ImGui::SeparatorText("HEAD SIZE");
           Players();
           Heads();
@@ -449,6 +451,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     }
     g_overlay_open = open_;
     if (!open_ && (buttons & kBack)) {   // BACK + d-pad: left / right change song, up / down swap players
+      NbaPlayerSwapPeek();
       if (pressed & kRight) NbaMusicNext();
       if (pressed & kLeft) NbaMusicPrevious();
       if (pressed & kUp) NbaPlayerSwapPad(1);

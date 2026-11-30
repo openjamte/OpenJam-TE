@@ -51,12 +51,14 @@
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xmemory.h>
+#include <rex/ui/immediate_drawer.h>
 
 #include "guest_base.h"
 #include "host.h"
 #include "inflate.h"
 #include "stat_store.h"
 #include "body_scale.h"
+#include "settings.h"
 
 namespace {
 
@@ -320,6 +322,7 @@ struct Slot {
   int pack = 0;                    // which uniform
   int tex[kKinds] = {-1, -1, -1, -1, -1};   // into g_loaded
   int stat_id = -1;                // the player's slot in the match's ratings (-1 = not found yet)
+  int peek_prev = -1, peek_next = -1;   // who a step back / on would bring (the faces under the HUD)
 };
 
 std::mutex g_lock;
@@ -741,6 +744,125 @@ int Next(const Slot& s, int step) {
   return s.shown;
 }
 
+// ------------------------------------------------------------------ faces under the HUD
+// A face texture is a sheet of photo heads (4 x 2 cells: expressions, then turned ones); the
+// first cell of the second row is the plain front-on head - a ready-made portrait.
+constexpr int kPortrait = 96;   // pixels square
+std::map<std::string, std::vector<uint8_t>> g_portraits;   // face texture -> RGBA (empty = none)
+
+uint32_t TiledBlock(uint32_t x, uint32_t y, uint32_t blocks_wide) {   // Xenos 2D tiling, 16-byte blocks
+  const uint32_t lb = 4;
+  const uint32_t aw = (blocks_wide + 31) & ~31u;
+  const uint32_t macro = ((x >> 5) + (y >> 5) * (aw >> 5)) << (lb + 7);
+  const uint32_t micro = ((x & 7) + ((y & 6) << 2)) << lb;
+  uint32_t a = macro + ((micro & ~15u) << 1) + (micro & 15) + ((y & 8) << (3 + lb)) + ((y & 1) << 4);
+  a = ((a & ~511u) << 3) + ((a & 448) << 2) + (a & 63) + ((y & 16) << 7) +
+      (((((y & 8) >> 2) + (x >> 3)) & 3) << 6);
+  return a >> lb;
+}
+
+void DecodeDxt5(const uint8_t* b, uint8_t out[16][4]) {   // b: 16 bytes, little-endian (DDS order)
+  uint8_t al[8] = {b[0], b[1], 0, 0, 0, 0, 0, 0};
+  if (al[0] > al[1]) {
+    for (int i = 2; i < 8; ++i) al[i] = uint8_t(((8 - i) * al[0] + (i - 1) * al[1]) / 7);
+  } else {
+    for (int i = 2; i < 6; ++i) al[i] = uint8_t(((6 - i) * al[0] + (i - 1) * al[1]) / 5);
+    al[6] = 0;
+    al[7] = 255;
+  }
+  uint64_t abits = 0;
+  for (int i = 0; i < 6; ++i) abits |= uint64_t(b[2 + i]) << (8 * i);
+  const uint16_t c0 = uint16_t(b[8] | b[9] << 8), c1 = uint16_t(b[10] | b[11] << 8);
+  int col[4][3];
+  auto rgb = [](uint16_t c, int* o) {
+    o[0] = ((c >> 11) & 31) * 255 / 31;
+    o[1] = ((c >> 5) & 63) * 255 / 63;
+    o[2] = (c & 31) * 255 / 31;
+  };
+  rgb(c0, col[0]);
+  rgb(c1, col[1]);
+  for (int k = 0; k < 3; ++k) {
+    col[2][k] = (2 * col[0][k] + col[1][k]) / 3;
+    col[3][k] = (col[0][k] + 2 * col[1][k]) / 3;
+  }
+  const uint32_t cbits = uint32_t(b[12] | b[13] << 8 | b[14] << 16 | uint32_t(b[15]) << 24);
+  for (int i = 0; i < 16; ++i) {
+    const int ci = (cbits >> (2 * i)) & 3;
+    out[i][0] = uint8_t(col[ci][0]);
+    out[i][1] = uint8_t(col[ci][1]);
+    out[i][2] = uint8_t(col[ci][2]);
+    out[i][3] = al[(abits >> (3 * i)) & 7];
+  }
+}
+
+// The portrait out of a face file (tiled, 8-in-16 swapped DXT5 base level), or empty.
+std::vector<uint8_t> Portrait(const std::vector<uint8_t>& file) {
+  const Xpr x = Parse(file);
+  if (!x.ok) return {};
+  const uint32_t w = (x.shape & 0x1FFF) + 1, h = ((x.shape >> 13) & 0x1FFF) + 1;
+  const uint32_t bw = w / 4, cw = w / 4, ch = h / 2;   // a cell is a quarter wide, half high
+  if (w < 64 || h < 32) return {};
+  if (uint64_t(x.data) + (uint64_t(TiledBlock(bw - 1, h / 4 - 1, bw)) + 1) * 16 > file.size()) return {};
+  std::vector<uint32_t> sum(size_t(kPortrait) * kPortrait * 5, 0);   // r g b (alpha-weighted), a, count
+  for (uint32_t by = ch / 4; by < h / 4; ++by)
+    for (uint32_t bx = 0; bx < cw / 4; ++bx) {
+      const size_t at = size_t(x.data) + size_t(TiledBlock(bx, by, bw)) * 16;
+      if (at + 16 > file.size()) continue;
+      uint8_t blk[16];
+      for (int i = 0; i < 16; i += 2) {
+        blk[i] = file[at + i + 1];
+        blk[i + 1] = file[at + i];
+      }
+      uint8_t px[16][4];
+      DecodeDxt5(blk, px);
+      for (int i = 0; i < 16; ++i) {
+        // the head fills the middle of its cell: 76% of it, a little above centre
+        const float fx = (float(bx * 4 + (i & 3)) / float(cw) - 0.12f) / 0.76f;
+        const float fy = (float(by * 4 + (i >> 2) - ch) / float(ch) - 0.06f) / 0.76f;
+        if (fx < 0 || fy < 0 || fx >= 1 || fy >= 1) continue;
+        const uint32_t ox = uint32_t(fx * kPortrait), oy = uint32_t(fy * kPortrait);
+        uint32_t* o = &sum[(size_t(oy) * kPortrait + ox) * 5];
+        const uint32_t a = px[i][3];
+        o[0] += px[i][0] * a;
+        o[1] += px[i][1] * a;
+        o[2] += px[i][2] * a;
+        o[3] += a;
+        o[4] += 1;
+      }
+    }
+  std::vector<uint8_t> rgba(size_t(kPortrait) * kPortrait * 4);
+  for (size_t i = 0; i < size_t(kPortrait) * kPortrait; ++i) {
+    const uint32_t* o = &sum[i * 5];
+    for (int k = 0; k < 3; ++k) rgba[i * 4 + k] = uint8_t(o[3] ? o[k] / o[3] : 0);
+    rgba[i * 4 + 3] = uint8_t(o[4] ? o[3] / o[4] : 0);
+  }
+  return rgba;
+}
+
+int Next(const Slot& s, int step);
+
+// After a survey or a swap: who's either side of each slot, its HUD place, and their portraits.
+// g_lock held.
+void Prepare() {
+  for (Slot& s : g_slots) {
+    s.peek_prev = Next(s, -1);
+    s.peek_next = Next(s, 1);
+    const Player& o = g_index[size_t(s.original)];
+    if (s.shown == s.original && o.ratings.size() == 10) {   // (a new match can put them elsewhere)
+      float want[10];
+      for (int k = 0; k < 10; ++k) want[k] = float(o.ratings[size_t(k)]) / 10.0f;
+      const int id = NbaStatFindPlayer(want);
+      if (id >= 0) s.stat_id = id;
+    }
+    for (const int who : {s.peek_prev, s.shown, s.peek_next}) {
+      if (who < 0) continue;
+      const std::string face = TexOf(g_index[size_t(who)], s.pack, kHead);
+      if (face.empty() || g_portraits.count(face)) continue;
+      g_portraits[face] = Portrait(g_players_ast.Read(face));
+    }
+  }
+}
+
 void Worker() {
   {
     std::lock_guard<std::mutex> g(g_lock);
@@ -763,6 +885,7 @@ void Worker() {
     // look again now and then (a new match loads new textures) and before every swap
     if (now - surveyed > 6000 || !g_asks.empty()) {
       Survey();
+      Prepare();
       surveyed = now;
     }
     while (!g_asks.empty()) {
@@ -780,6 +903,7 @@ void Worker() {
       g_note_at = NbaNowMs();
       REXLOG_INFO("player swap: {} -> {} ({}; {} ms)", g_index[size_t(s.original)].Label(),
                   g_index[size_t(to)].Label(), what.empty() ? "nothing fitted" : what, NbaNowMs() - t0);
+      Prepare();
     }
   }
 }
@@ -872,6 +996,101 @@ void NbaPlayerSwapNote() {
   ImGui::SetWindowFontScale(std::max(1.0f, ds.y / 480.0f));
   ImGui::TextUnformatted(g_note.c_str());
   ImGui::End();
+}
+
+// ---- the faces under the HUD's name bars
+namespace {
+rex::ui::ImmediateDrawer* g_drawer = nullptr;
+int g_faces_mode = 1;            // 0 off, 1 while swapping, 2 always
+uint64_t g_peek_at = 0;          // Share last held (UI thread)
+struct FaceRow {
+  int hud = -1;
+  std::string face[3];   // previous, playing, next
+  bool selected = false;
+};
+std::vector<FaceRow> g_rows;     // the last copy taken (the worker can hold g_lock a while)
+uint64_t g_rows_note_at = 0;
+// UI thread only; never freed (the drawer may be gone by the time statics are)
+auto* g_face_tex = new std::map<std::string, std::unique_ptr<rex::ui::ImmediateTexture>>();
+}  // namespace
+
+void NbaPlayerSwapSetDrawer(rex::ui::ImmediateDrawer* drawer) { g_drawer = drawer; }
+void NbaPlayerSwapPeek() { g_peek_at = NbaNowMs(); }
+
+void NbaPlayerSwapSettings(bool save) {
+  NbaSettingI(save, "swap.faces", g_faces_mode);
+  if (!save) g_faces_mode = std::clamp(g_faces_mode, 0, 2);
+}
+
+void NbaPlayerSwapFaces() {
+  if (!g_drawer || g_faces_mode == 0) return;
+  {
+    std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
+    if (g.owns_lock()) {
+      g_rows.clear();
+      g_rows_note_at = g_note_at;
+      for (size_t i = 0; i < g_slots.size(); ++i) {
+        const Slot& s = g_slots[i];
+        if (s.stat_id < 0 || s.stat_id > 3) continue;
+        FaceRow r;
+        r.hud = s.stat_id;
+        r.selected = int(i) == g_selected;
+        const int who[3] = {s.peek_prev, s.shown, s.peek_next};
+        for (int k = 0; k < 3; ++k) {
+          if (who[k] < 0 || (k != 1 && who[k] == s.shown)) continue;
+          r.face[k] = TexOf(g_index[size_t(who[k])], s.pack, kHead);
+          if (g_face_tex->count(r.face[k])) continue;
+          auto it = g_portraits.find(r.face[k]);
+          if (it != g_portraits.end() && !it->second.empty())
+            (*g_face_tex)[r.face[k]] = g_drawer->CreateTexture(
+                kPortrait, kPortrait, rex::ui::ImmediateTextureFilter::kLinear, false, it->second.data());
+        }
+        g_rows.push_back(r);
+      }
+    }
+  }
+  const uint64_t now = NbaNowMs();
+  const bool peeking = now - g_peek_at < 3000 || now - g_rows_note_at < 3000;
+  if (g_faces_mode == 1 && !peeking) return;
+  // the game's picture: 16:9, letterboxed in the window
+  const ImVec2 ds = ImGui::GetIO().DisplaySize;
+  float gw = ds.x, gh = ds.y, gx = 0, gy = 0;
+  if (gw / gh > 16.0f / 9.0f) {
+    gw = gh * 16.0f / 9.0f;
+    gx = (ds.x - gw) / 2;
+  } else {
+    gh = gw * 9.0f / 16.0f;
+    gy = (ds.y - gh) / 2;
+  }
+  static const float kBarX[4] = {0.138f, 0.300f, 0.680f, 0.833f};   // name / turbo bar centres
+  ImDrawList* dl = ImGui::GetBackgroundDrawList();
+  const float big = gh * 0.085f, side_size = big * 0.66f, top = gy + gh * 0.205f, gap = big * 0.06f;
+  auto draw = [&](const std::string& face, float x, float y, float size, float alpha, bool ring) {
+    const ImVec2 a(x, y), b(x + size, y + size);
+    dl->AddRectFilled(a, b, IM_COL32(12, 14, 20, int(215 * alpha)), size * 0.2f);
+    auto it = g_face_tex->find(face);
+    if (it != g_face_tex->end() && it->second)
+      dl->AddImage(reinterpret_cast<ImTextureID>(it->second.get()), a, b, ImVec2(0, 0), ImVec2(1, 1),
+                   IM_COL32(255, 255, 255, int(255 * alpha)));
+    if (ring)
+      dl->AddRect(a, b, IM_COL32(255, 200, 40, 235), size * 0.2f, 0, std::max(2.0f, size * 0.05f));
+    else
+      dl->AddRect(a, b, IM_COL32(255, 255, 255, int(90 * alpha)), size * 0.2f, 0, 1.0f);
+  };
+  for (const FaceRow& r : g_rows) {
+    const float cx = gx + gw * kBarX[r.hud];
+    if (!r.face[0].empty()) draw(r.face[0], cx - big / 2 - gap - side_size, top + (big - side_size) / 2, side_size, 0.6f, false);
+    if (!r.face[1].empty()) draw(r.face[1], cx - big / 2, top, big, 1.0f, peeking && r.selected);
+    if (!r.face[2].empty()) draw(r.face[2], cx + big / 2 + gap, top + (big - side_size) / 2, side_size, 0.6f, false);
+  }
+}
+
+void NbaPlayerSwapFacesUi() {
+  ImGui::TextUnformatted("Faces under names");
+  ImGui::SameLine();
+  const char* const names[3] = {"Off", "While swapping", "Always"};
+  ImGui::SetNextItemWidth(ImGui::GetFontSize() * 9);
+  if (ImGui::Combo("##faces", &g_faces_mode, names, 3)) NbaSettingI(true, "swap.faces", g_faces_mode);
 }
 
 void NbaPlayerSwapUi() {

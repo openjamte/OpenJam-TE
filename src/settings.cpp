@@ -1,6 +1,7 @@
 // NBA JAM: On Fire Edition - the F10 panel's settings, kept between runs. See settings.h.
 
 #include "settings.h"
+#include "player_swap.h"
 
 #include <windows.h>
 
@@ -56,6 +57,7 @@ void RunAll(bool save) {
   NbaBodySettings(save);
   NbaOverlaySettings(save);
   NbaSoundSettings(save);
+  NbaPlayerSwapSettings(save);
 }
 
 }  // namespace
