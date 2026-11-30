@@ -1089,7 +1089,11 @@ void Prepare() {
           for (const auto& pk : p.packs) shoe = shoe || pk[2] == l.own;
         if (EndsWith(l.own, suffix) && !shoe && l.layout.shape == ((511u) | (511u << 13))) {
           s.tex[kJersey] = int(li);
-          if (s.kit_own.empty()) s.kit_own = l.shows;
+          if (s.kit_own.empty()) {
+            s.kit_own = l.shows;
+            if (NbaEnvOn("NBAJAM_SWAP_LOG"))
+              REXLOG_INFO("player swap: match slot {} ({}) wears {}", s.stat_id, home ? "home" : "away", l.own);
+          }
         }
       }
     }
