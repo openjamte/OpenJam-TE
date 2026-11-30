@@ -185,13 +185,15 @@ Xpr Parse(const std::vector<uint8_t>& b) {
 }
 
 // ------------------------------------------------------------------ who's who
-enum Kind { kHead, kBody, kShoes, kName, kModel, kKinds };
-const char* const kKindNames[kKinds] = {"face", "body", "shoes", "name", "build"};
+// kJersey: the uniform picture (jersey and shorts, the team's lettering on it), shared by
+// teammates - so changing it puts both players on that side in the new kit.
+enum Kind { kHead, kBody, kShoes, kName, kModel, kJersey, kKinds };
+const char* const kKindNames[kKinds] = {"face", "body", "shoes", "name", "build", "uniform"};
 
 struct Player {
   int id = 0, team = 0;
   std::string first, last, key, name_tex;
-  std::vector<std::array<std::string, 3>> packs;   // head, body, shoes per uniform
+  std::vector<std::array<std::string, 4>> packs;   // head, body, shoes, jersey per uniform
   std::vector<int> ratings;                        // the ten, 1-10 (editor order)
   float height = 0;                                // ScaledHeight (0 = not in the index)
   std::vector<int> extras;      // speech id, hot spot, archetype, handedness (char), weight
@@ -271,7 +273,7 @@ std::vector<Player> LoadIndex() {
       std::stringstream ps(c[6]);
       std::string pack;
       while (std::getline(ps, pack, ';')) {
-        std::array<std::string, 3> t;
+        std::array<std::string, 4> t;   // (older indexes: no jersey)
         std::stringstream ts(pack);
         for (auto& s : t) std::getline(ts, s, ',');
         p.packs.push_back(t);
@@ -328,10 +330,11 @@ struct Loaded {
 struct Slot {
   int original = -1, shown = -1;   // index players
   int pack = 0;                    // which uniform
-  int tex[kKinds] = {-1, -1, -1, -1, -1};   // into g_loaded
+  int tex[kKinds] = {-1, -1, -1, -1, -1, -1};   // into g_loaded
   int stat_id = -1;                // the player's slot in the match's ratings (-1 = not found yet)
   int peek_prev = -1, peek_next = -1;   // who a step back / on would bring (the faces under the HUD)
   int written = 0;                 // the kinds (1 << kind) the last swap wrote: kept that way
+  std::string kit_own;             // the kit being worn when the match started (going back)
 };
 
 std::mutex g_lock;
@@ -444,7 +447,7 @@ std::string TexOf(const Player& p, int pack, Kind k) {
   if (k == kName) return p.name_tex;
   if (k == kModel) return p.model;
   if (p.packs.empty()) return "";
-  return p.packs[size_t(std::min<int>(pack, int(p.packs.size()) - 1))][size_t(k)];
+  return p.packs[size_t(std::min<int>(pack, int(p.packs.size()) - 1))][size_t(k == kJersey ? 3 : k)];
 }
 
 // Is the page at `at` this name? A name texture is mostly blank, and blank stretches are the
@@ -569,6 +572,14 @@ void Survey() {
       }
     if (who < 0 || taken.count(who)) continue;
     taken.insert(who);
+    // home and away share the face: the pack whose uniform is the one loaded
+    for (size_t k = 0; k < g_index[size_t(who)].packs.size(); ++k) {
+      const std::string& uniform = g_index[size_t(who)].packs[k][3];
+      if (!uniform.empty() && g_index[size_t(who)].packs[k][0] == n && find(uniform) >= 0) {
+        pack = int(k);
+        break;
+      }
+    }
     Slot s;
     s.original = who;
     s.pack = pack;
@@ -577,6 +588,7 @@ void Survey() {
         s.shown = old.shown;
         s.stat_id = old.stat_id;
         s.written = old.written;
+        s.kit_own = old.kit_own;
       }
     if (s.shown < 0) s.shown = who;
     for (int k = 0; k < kKinds; ++k) s.tex[k] = find(TexOf(g_index[size_t(who)], pack, Kind(k)));
@@ -716,6 +728,8 @@ uint32_t FindMips(const Loaded& l, const std::vector<uint8_t>& showing, const Xp
 }
 
 // Put player `to`'s pictures on slot `s`. g_lock held. Returns what changed, for the log.
+std::atomic<bool> g_uniforms{true};   // the uniform follows the player swapped in (swap.uniforms)
+
 std::string Apply(Slot& s, int to, bool textures_only = false) {
   const Player& p = g_index[size_t(to)];
   std::string done;
@@ -735,13 +749,20 @@ std::string Apply(Slot& s, int to, bool textures_only = false) {
     if (!l.layout.ok) continue;
     // shoes and builds another player on court has too are left alone (one copy is loaded per
     // match and drawn for everyone using it, so they'd change on both)
+    if (k == kJersey && !g_uniforms) continue;
     if (k == kShoes || k == kModel) {
       bool shared = false;
       for (const Slot& o : g_slots)
         if (&o != &s && o.tex[k] == s.tex[k]) shared = true;
       if (shared) continue;
     }
-    const std::string want = TexOf(p, s.pack, Kind(k));
+    std::string want = TexOf(p, s.pack, Kind(k));
+    if (k == kJersey) {   // his kit of the kind being worn (home / away)
+      const char* suffix = EndsWith(l.own, "_HOME_CM") ? "_HOME_CM" : EndsWith(l.own, "_AWAY_CM") ? "_AWAY_CM" : "";
+      for (const auto& pk : p.packs)
+        if (*suffix && EndsWith(pk[3], suffix)) want = pk[3];
+      if (to == s.original && !s.kit_own.empty()) want = s.kit_own;   // back: the kit he was wearing
+    }
     if (want.empty()) continue;
     bool all_show = want == l.shows;
     for (const Loaded& c : g_loaded)
@@ -804,6 +825,9 @@ std::string Apply(Slot& s, int to, bool textures_only = false) {
       c->Snap();
     }
     s.written |= 1 << k;
+    if (k == kJersey)   // shared: the last swap to write it owns it (no two swaps rewriting it in turn)
+      for (Slot& o : g_slots)
+        if (&o != &s && o.tex[kJersey] == s.tex[kJersey]) o.written &= ~(1 << kJersey);
     done += std::string(done.empty() ? "" : ", ") + kKindNames[k];
   }
   if (textures_only) return done;
@@ -1053,6 +1077,22 @@ void Prepare() {
     // jersey number in the match's jersey records
     if (s.stat_id < 0 && o.extras.size() >= 6) s.stat_id = NbaJerseySlotOf(o.team, o.extras[5]);
     if (s.stat_id < 0) s.stat_id = NbaJerseySlotByName(o.last, o.extras.size() >= 6 ? o.extras[5] : -1);
+    // the kit: players wear their match team's, not the one in their own pack - the loaded
+    // uniform (512 x 512) for his side's home / away
+    if (s.tex[kJersey] < 0 && s.stat_id >= 0) {
+      const int home = NbaJerseyHomeOf(s.stat_id);
+      const char* suffix = home == 1 ? "_HOME_CM" : home == 0 ? "_AWAY_CM" : nullptr;
+      for (size_t li = 0; suffix && li < g_loaded.size() && s.tex[kJersey] < 0; ++li) {
+        const Loaded& l = g_loaded[li];
+        bool shoe = false;   // shoes' pictures end _CM too
+        for (const Player& p : g_index)
+          for (const auto& pk : p.packs) shoe = shoe || pk[2] == l.own;
+        if (EndsWith(l.own, suffix) && !shoe && l.layout.shape == ((511u) | (511u << 13))) {
+          s.tex[kJersey] = int(li);
+          if (s.kit_own.empty()) s.kit_own = l.shows;
+        }
+      }
+    }
     for (const int who : {s.peek_prev, s.shown, s.peek_next}) {
       if (who < 0) continue;
       const std::string face = TexOf(g_index[size_t(who)], s.pack, kHead);
@@ -1068,8 +1108,8 @@ void Heal() {
   for (Slot& s : g_slots) {
     if (s.shown == s.original || !s.written) continue;
     int stale = 0, kinds = 0;
-    for (int k = 0; k < kKinds; ++k)
-      if ((s.written & (1 << k)) && s.tex[k] >= 0) {
+    for (int k = 0; k < kKinds; ++k)   // (not the kit: shared, and chosen by home / away, not by pack)
+      if (k != kJersey && (s.written & (1 << k)) && s.tex[k] >= 0) {
         ++kinds;
         const std::string want = TexOf(g_index[size_t(s.shown)], s.pack, Kind(k));
         const std::string& own = g_loaded[size_t(s.tex[k])].own;
@@ -1122,7 +1162,12 @@ void Worker() {
       if (si < 0 || si >= int(g_slots.size())) continue;
       Slot& s = g_slots[size_t(si)];
       const int to = step == 0 ? s.original : Next(s, step);
-      if (to == s.shown) continue;
+      if (to == s.shown) {
+        g_note = "No one else to swap in for " + g_index[size_t(s.shown)].Label();
+        g_note_at = NbaNowMs();
+        REXLOG_INFO("player swap: no one else for {} (side {})", g_index[size_t(s.shown)].Label(), SideOf(s));
+        continue;
+      }
       const uint64_t t0 = NbaNowMs();
       const std::string what = Apply(s, to);
       g_note = to == s.original ? g_index[size_t(to)].Label() + " is back"
@@ -1278,6 +1323,11 @@ void NbaPlayerSwapPeek() { g_peek_at = NbaNowMs(); }
 
 void NbaPlayerSwapSettings(bool save) {
   NbaSettingI(save, "swap.faces", g_faces_mode);
+  {
+    bool u = g_uniforms.load();
+    NbaSettingB(save, "swap.uniforms", u);
+    if (!save) g_uniforms = u;
+  }
   for (int side = 0; side < 2; ++side) {
     int pool = g_pool_team[side].load();
     NbaSettingI(save, side ? "swap.pool_team.right" : "swap.pool_team.left", pool);
@@ -1409,6 +1459,13 @@ void NbaPlayerSwapFacesUi() {
         ImGui::EndCombo();
       }
       ImGui::PopID();
+    }
+  }
+  {
+    bool u = g_uniforms.load();
+    if (ImGui::Checkbox("Uniform follows the player (his teammate's changes too)", &u)) {
+      g_uniforms = u;
+      NbaSettingB(true, "swap.uniforms", u);
     }
   }
   ImGui::TextUnformatted("Faces under names");

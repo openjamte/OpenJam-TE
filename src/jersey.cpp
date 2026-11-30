@@ -42,6 +42,7 @@ struct Seen {
   uint32_t context = 0, player = 0, record = 0;
   int team = -1, number = -1;   // as the match was set up (before any swap changed the record)
   std::string name;              // the back name, likewise
+  int home = -1;                 // +20: 1 the home side (home kit), 0 the away side
 };
 Seen g_seen[kSlots];
 
@@ -98,7 +99,7 @@ void NbaJerseySeen(PPCRegister& r3, PPCRegister& r29, PPCRegister& r30, PPCRegis
   const bool again = g_seen[slot].record == r3.u32 && g_seen[slot].team == be32(12);
   const std::string name = again ? g_seen[slot].name
                                  : std::string(reinterpret_cast<const char*>(rec + 40), strnlen(reinterpret_cast<const char*>(rec + 40), 16));
-  g_seen[slot] = {r29.u32, r31.u32, r3.u32, be32(12), again ? g_seen[slot].number : be32(16), name};
+  g_seen[slot] = {r29.u32, r31.u32, r3.u32, be32(12), again ? g_seen[slot].number : be32(16), name, be32(20)};
 }
 
 int NbaJerseySlotByName(const std::string& last, int number) {
@@ -114,6 +115,11 @@ int NbaJerseySlotByName(const std::string& last, int number) {
   }
   if (by_both >= 0) return by_both;
   return names == 1 ? by_name : -1;
+}
+
+int NbaJerseyHomeOf(int slot) {
+  std::lock_guard<std::mutex> g(g_lock);
+  return slot >= 0 && slot < kSlots && g_seen[slot].record ? g_seen[slot].home : -1;
 }
 
 int NbaJerseyTeamOf(int slot) {
