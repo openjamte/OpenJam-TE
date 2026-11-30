@@ -144,6 +144,8 @@ class Archive {
 // An XPR2 texture resource: where its pixels start, and their size and shape.
 struct Xpr {
   uint32_t data = 0, length = 0, shape = 0;
+  uint32_t mips = 0;   // where the smaller levels start, from the pixels (0 = none). In the file they
+                       // follow the full-size image; in memory the game can put them elsewhere.
   bool ok = false;
 };
 // A body geometry (RSF _GEO): its vertex block, STRM count at +9, stride at +13, data at +21;
@@ -171,6 +173,10 @@ Xpr Parse(const std::vector<uint8_t>& b) {
   if (x.data >= b.size() || desc + 12 > b.size()) return x;
   x.length = uint32_t(b.size()) - x.data;
   x.shape = BE32(b.data() + desc + 8);   // (width-1) | (height-1) << 13
+  if (desc + 24 <= b.size()) {
+    const uint32_t m = BE32(b.data() + desc + 20) & 0xFFFFF000u;   // fetch constant dword 5
+    if (m > 0 && m < x.length) x.mips = m;
+  }
   x.ok = true;
   return x;
 }
@@ -299,6 +305,8 @@ struct Loaded {
   std::string shows;     // the texture whose pixels are there now
   Xpr layout;            // the loaded one's (the memory's) layout
   bool loose = false;    // found by the slower search (kept for the match: the quick one misses it)
+  uint32_t mips = 0;     // guest address of its smaller levels, once found (0 = not yet)
+  bool no_mips = false;  // looked for and not found: only the full-size image is written
   std::string snap;      // 32 bytes from its middle as last seen / written: still there = still it
   void Snap() { snap.assign(reinterpret_cast<const char*>(Base() + at + layout.length / 2), 32); }
   bool Still() const {
@@ -546,19 +554,58 @@ void Survey() {
                 NbaNowMs() - t0);
 }
 
+// Where a loaded texture's smaller levels are. The game often loads them apart from the
+// full-size image (for the players of a match: next to it, or megabytes away), so they're found
+// by their bytes: those of the picture showing now. Right after the image is tried first.
+uint32_t FindMips(const Loaded& l, const std::vector<uint8_t>& showing, const Xpr& sx) {
+  if (!sx.ok || !sx.mips || sx.length != l.layout.length) return 0;
+  const uint8_t* want = showing.data() + sx.data + sx.mips;
+  const uint32_t len = sx.length - sx.mips;
+  uint8_t* base = Base();
+  auto here = [&](uint64_t a) { return std::memcmp(base + a, want, len) == 0; };
+  const uint64_t next = uint64_t(l.at) + l.layout.data + sx.mips;
+  MEMORY_BASIC_INFORMATION mbi{};
+  if (VirtualQuery(base + next, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
+      reinterpret_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize >= base + next + len && here(next))
+    return uint32_t(next);
+  std::vector<uint64_t> found;
+  const uint64_t lo = l.at & 0xE0000000u, hi = lo + 0x20000000ull;   // the same view of memory
+  for (uint64_t a = lo; a < hi;) {
+    if (!VirtualQuery(base + a, &mbi, sizeof(mbi))) break;
+    const uint64_t start = uint64_t(reinterpret_cast<uint8_t*>(mbi.BaseAddress) - base);
+    const uint64_t end = std::min<uint64_t>(start + mbi.RegionSize, hi);
+    if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+      for (uint64_t x = (std::max(start, a) + 0xFFF) & ~0xFFFull; x + len <= end; x += 0x1000)
+        if (std::memcmp(base + x, want, 16) == 0 && here(x)) found.push_back(x);
+    if (end <= a) break;
+    a = end;
+  }
+  if (found.empty()) return 0;
+  // copies with the same pixels (another texture identical to it): the nearest
+  uint64_t best = found[0];
+  auto dist = [&](uint64_t a) { return a > l.at ? a - l.at : l.at - a; };
+  for (uint64_t a : found)
+    if (dist(a) < dist(best)) best = a;
+  if (found.size() > 1)
+    REXLOG_INFO("player swap: {} smaller levels found {} times, the nearest used", l.own, found.size());
+  return uint32_t(best);
+}
+
 // Put player `to`'s pictures on slot `s`. g_lock held. Returns what changed, for the log.
 std::string Apply(Slot& s, int to) {
   const Player& p = g_index[size_t(to)];
   std::string done;
   auto* kernel = rex::system::kernel_state();
-  // The build (body vertices) is off unless NBAJAM_SWAP_BUILD=1: the write lands exactly (the
-  // other build's vertex block, byte for byte), but rendering then breaks in some matches -
-  // other players' bodies too (legs gone, white blobs) - so something keeps its own copy of
-  // the vertices (skinning or a converted buffer) that goes out of step. Not solved yet.
-  static const bool builds = NbaEnvOn("NBAJAM_SWAP_BUILD");
+  // The build (body vertices: the other build's vertex block, byte for byte); NBAJAM_SWAP_BUILD=0
+  // turns it off. (It was off, blamed for players losing their legs - that was the face write
+  // running past the face, fixed in FindMips. A player drawn plain white now and then is the
+  // emulator's, not this: it happens with no swap at all.)
+  static const bool builds = NbaEnv("NBAJAM_SWAP_BUILD") != "0";
+  static const std::string skip_kinds = NbaEnv("NBAJAM_SWAP_SKIP");   // tests: face, body, shoes, name
   for (int k = 0; k < kKinds; ++k) {
     if (s.tex[k] < 0) continue;
     if (k == kModel && !builds) continue;
+    if (skip_kinds.find(kKindNames[k]) != std::string::npos) continue;
     Loaded& l = g_loaded[size_t(s.tex[k])];
     if (!l.layout.ok) continue;
     // shoes and builds another player on court has too are left alone (one copy is loaded per
@@ -577,8 +624,26 @@ std::string Apply(Slot& s, int to) {
       REXLOG_INFO("player swap: {} {} doesn't fit {} - left as it was", kKindNames[k], want, l.own);
       continue;
     }
-    std::memcpy(Base() + l.at + l.layout.data, file.data() + x.data, x.length);
-    if (kernel && kernel->memory()) kernel->memory()->InvalidateHostWrite(l.at + l.layout.data, x.length);
+    // The full-size image is where the texture was found; the smaller levels are written only
+    // where they really are (writing the file's whole length from the image ran over whatever
+    // the game had put after it - other players' legs, for one).
+    const uint32_t at = l.at + l.layout.data;
+    const uint32_t image = (k == kModel || !x.mips) ? x.length : x.mips;
+    if (x.mips && !l.mips && !l.no_mips) {
+      const std::vector<uint8_t> showing = l.shows == want ? file : ArchiveFor(Kind(k)).Read(l.shows);
+      l.mips = FindMips(l, showing, Parse(showing));
+      l.no_mips = !l.mips;
+      if (!l.mips) REXLOG_INFO("player swap: {}'s smaller levels not found - only its full-size image changes", l.own);
+    }
+    std::memcpy(Base() + at, file.data() + x.data, image);
+    if (kernel && kernel->memory()) kernel->memory()->InvalidateHostWrite(at, image);
+    if (x.mips && l.mips) {
+      std::memcpy(Base() + l.mips, file.data() + x.data + x.mips, x.length - x.mips);
+      if (kernel && kernel->memory()) kernel->memory()->InvalidateHostWrite(l.mips, x.length - x.mips);
+    }
+    if (NbaEnvOn("NBAJAM_SWAP_LOG"))
+      REXLOG_INFO("player swap: wrote {} {} over {}: image 0x{:08X}..0x{:08X}, smaller levels at 0x{:08X}",
+                  kKindNames[k], want, l.own, at, at + image, l.mips);
     l.shows = want;
     l.Snap();
     done += std::string(done.empty() ? "" : ", ") + kKindNames[k];
@@ -599,10 +664,9 @@ std::string Apply(Slot& s, int to) {
       if (p.height > 0 && NbaStatSetHeight(s.stat_id, p.height)) done += ", height";
       // the build, as arm bulk (the body itself isn't swapped - see kModel): thin and ripped
       // measured against average in bone space (nbajam-ofe-tools RUNTIME_FINDINGS)
-      // Off unless NBAJAM_SWAP_ARMS=1: the arm bulk goes through body_scale's pose writes, and
-      // with them on, players (others too) lost their legs mid-animation in tests - the same
-      // writes the BODY sliders make. Until those are made safe, the build isn't approximated.
-      static const bool arms = NbaEnvOn("NBAJAM_SWAP_ARMS");
+      // NBAJAM_SWAP_ARMS=0 turns it off. (It was off for a while, blamed for players losing
+      // their legs - that was the face write running past the face, fixed in FindMips.)
+      static const bool arms = NbaEnv("NBAJAM_SWAP_ARMS") != "0";
       if (!builds && arms) {
         auto bulk = [](const std::string& geo, float out[4]) {
           out[0] = out[1] = out[2] = out[3] = 1;
@@ -625,10 +689,9 @@ std::string Apply(Slot& s, int to) {
       if (extras) done += ", announcer and hot spot";
       static const char* const kMoveKeys[] = {"PLAYER_PACKAGE_DUNK", "PLAYER_PACKAGE_SHOT", "PLAYER_PACKAGE_LOCO"};
       static const char* const kMoveNames[] = {"dunk", "shot", "loco"};
-      // Moves are off unless NBAJAM_SWAP_MOVES=1: changing a player's dunk/shot packages mid-match
-      // (even to ones loaded for another player) left players' legs missing in the frames after,
-      // other players' too - the animation system doesn't take a package changing under it.
-      static const bool moves = NbaEnvOn("NBAJAM_SWAP_MOVES");
+      // NBAJAM_SWAP_MOVES=0 turns them off. (Also blamed for missing legs before the face
+      // write was fixed; with it fixed, swaps with new moves test clean.)
+      static const bool moves = NbaEnv("NBAJAM_SWAP_MOVES") != "0";
       for (size_t k = 0; moves && k < p.moves.size() && k < 3; ++k)
         if (!p.moves[k].empty() && skip.find(kMoveNames[k]) == std::string::npos) {
           // only packages another player on court has (loaded); setting one that isn't loaded
