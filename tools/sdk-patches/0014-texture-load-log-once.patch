@@ -1,0 +1,37 @@
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+index 66338bb..003980b 100644
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -10,6 +10,9 @@
+  */
+ 
++#include <mutex>
++#include <tuple>
++#include <set>
+ #include <cstdlib>
+ #include <algorithm>
+ #include <atomic>
+ #include <cstdint>
+@@ -371,10 +374,18 @@ uint32_t TextureCache::GuestToHostSwizzle(uint32_t guest_swizzle, uint32_t host_
+ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pending_load_out,
+                                       PendingSharedMemoryRange* pending_ranges_out,
+                                       size_t& pending_range_count_out) {
+-  {   // REX_TEXTURE_LOG=1: every texture load, with where its data is (debugging)
+-    static const bool log_loads = [] { const char* v = std::getenv("REX_TEXTURE_LOG"); return v && *v == '1'; }();
+-    if (log_loads) {
+-      const TextureKey& k = texture.key();
++  {   // REX_TEXTURE_LOG=1: every texture load, with where its data is (debugging); =2: each once
++    static const int log_loads = [] { const char* v = std::getenv("REX_TEXTURE_LOG"); return v ? std::atoi(v) : 0; }();
++    static std::mutex seen_lock;
++    static std::set<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> seen;
++    const TextureKey& k = texture.key();
++    bool log_this = log_loads == 1;
++    if (log_loads == 2) {
++      std::lock_guard<std::mutex> g(seen_lock);
++      log_this = seen.emplace(uint32_t(k.base_page), uint32_t(k.mip_page),
++                              uint32_t(k.width_minus_1) << 16 | uint32_t(k.height_minus_1), uint32_t(k.format)).second;
++    }
++    if (log_this) {
+       REXLOG_INFO("texture load: base 0x{:08X} mips 0x{:08X} {}x{} format {} tiled {} endian {} pitch {}",
+                   uint32_t(k.base_page) << 12, uint32_t(k.mip_page) << 12, k.width_minus_1 + 1,
+                   k.height_minus_1 + 1, uint32_t(k.format), uint32_t(k.tiled), uint32_t(k.endianness),
