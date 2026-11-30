@@ -468,7 +468,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     }
     // RB + d-pad (easier to reach): up / down the next / previous player, right / left pick
     // who; the game sees neither while RB is held (NbaInputFilter)
-    if (!open_ && (buttons & kRB) && !(buttons & kBack)) {
+    if (!open_ && (buttons & kRB) && !(buttons & kBack) && NbaCameraInMatch()) {
       NbaPlayerSwapPeek();
       if (pressed & kUp) NbaPlayerSwapPad(1);
       if (pressed & kDown) NbaPlayerSwapPad(-1);

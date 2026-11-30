@@ -193,6 +193,7 @@ bool OursRecently(const View& v) {
 }
 bool g_have_written = false;
 bool g_have_game = false;
+std::atomic<uint64_t> g_game_seen_at{0};   // when the match camera was last seen (NbaCameraInMatch)
 std::atomic<uint32_t> g_replaced{0}, g_mirrored{0};
 
 // The game's camera shader parameters: a table found through the global at 0x82BCFBF0;
@@ -1081,6 +1082,7 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
   if (gameplay) {
     g_game = v;
     g_have_game = true;
+    g_game_seen_at = NbaNowMs();
   }
   if (g_have_game) {
     static const std::vector<Shot> shots = ParseShots();
@@ -1267,6 +1269,8 @@ void NbaCameraSettings(bool save) {
       NbaSettingF(save, k + "pitch", a.pitch);
     }
 }
+
+bool NbaCameraInMatch() { return NbaNowMs() - g_game_seen_at.load() < 1500; }
 
 void NbaCameraDefault() {
   if (g_cam_mode.load()) NbaCameraModeToggle();
@@ -1497,8 +1501,10 @@ void NbaInputFilter(uint32_t user, rex::input::X_INPUT_STATE* state) {
   }
   NbaPadRecordRaw(user, static_cast<uint16_t>(pad.buttons), pad.left_trigger);
   pad.buttons = static_cast<uint16_t>(pad.buttons) & ~uint16_t(0x0400);   // guide / touchpad: the panel's, not the game's
-  if (pad.buttons & 0x0200)   // RB held: RB + d-pad is the live player swap's (live_tweaks.cpp)
-    pad.buttons = static_cast<uint16_t>(pad.buttons) & ~uint16_t(0x0200 | 0x000F);
+  // RB held in a match: RB + d-pad is the live player swap's (live_tweaks.cpp), so the d-pad
+  // is held back; RB itself always reaches the game (character select pages with it)
+  if ((pad.buttons & 0x0200) && NbaCameraInMatch())
+    pad.buttons = static_cast<uint16_t>(pad.buttons) & ~uint16_t(0x000F);
   if (NbaOverlayWantsPad() || g_cam_mode.load()) {   // the F10 panel / camera mode: a still pad for the game
     // ...but the right stick still turns our camera (the panel doesn't use it), so a view can
     // be tried out with the panel up

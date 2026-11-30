@@ -34,6 +34,8 @@ void NbaCameraResetOffset();
 // Back to the game's own camera: out of camera mode, the game's camera, this view's offset
 // gone (Share + R3; the CAMERA page's "Game camera"). Other camera settings are kept.
 void NbaCameraDefault();
+// A match is being played: the match camera was seen in the last moment (not the menus).
+bool NbaCameraInMatch();
 // Everything on the CAMERA page back to how it starts (leaving camera mode first).
 void NbaCameraResetAll();
 void NbaCameraUi();
