@@ -31,6 +31,9 @@ void NbaCameraModeToggle();
 bool NbaCameraModeOn();
 // Put the current view's camera-mode offset back to none.
 void NbaCameraResetOffset();
+// Back to the game's own camera: out of camera mode, the game's camera, this view's offset
+// gone (Share + R3; the CAMERA page's "Game camera"). Other camera settings are kept.
+void NbaCameraDefault();
 // Everything on the CAMERA page back to how it starts (leaving camera mode first).
 void NbaCameraResetAll();
 void NbaCameraUi();

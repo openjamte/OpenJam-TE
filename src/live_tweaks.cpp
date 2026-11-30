@@ -429,6 +429,11 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
       NbaCameraModeToggle();
       return;
     }
+    if ((buttons & kBack) && (pressed & 0x0080)) {   // Share + R3: the game's own camera again
+      NbaCameraDefault();
+      back_spoilt_ = true;   // (not a Share tap as well)
+      return;
+    }
     if (NbaCameraModeOn() && (pressed & 0x0080) && !open_) {   // R3: the offset back to none
       NbaCameraResetOffset();
       return;

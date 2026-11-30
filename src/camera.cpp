@@ -1268,6 +1268,16 @@ void NbaCameraSettings(bool save) {
     }
 }
 
+void NbaCameraDefault() {
+  if (g_cam_mode.load()) NbaCameraModeToggle();
+  std::lock_guard<std::mutex> g(g_lock);
+  CurrentAdjust() = Adjust();
+  if (g_mode.load() != kGame) { g_have_written = false; g_give_back = true; }
+  g_mode = kGame;
+  g_dk.phase = 0;
+  REXLOG_INFO("camera: back to the game's camera");
+}
+
 void NbaCameraResetOffset() {
   std::lock_guard<std::mutex> g(g_lock);
   CurrentAdjust() = Adjust();
@@ -1345,7 +1355,9 @@ void NbaCameraUi() {
   ImGui::RadioButton("Close behind / first person", &mode, kFirst);
   ImGui::RadioButton("Views", &mode, kView);
   ImGui::RadioButton("Free camera", &mode, kFree);
-  if (mode != before) {
+  if (mode != before && mode == kGame) {
+    NbaCameraDefault();   // the game's camera as it is, offset and all gone
+  } else if (mode != before) {
     std::lock_guard<std::mutex> g(g_lock);
     if (mode == kFree && g_have_game) g_free = Cam::FromView(g_game);   // start where the game's camera is
     if (mode == kGame) { g_have_written = false; g_give_back = true; }
@@ -1364,7 +1376,7 @@ void NbaCameraUi() {
   if (CurrentAdjust().Any() && ImGui::Button("Reset this view's camera offset")) CurrentAdjust() = Adjust();
   bool cp = g_cam_pause.load();
   if (ImGui::Checkbox("Pause the game in camera mode", &cp)) g_cam_pause = cp;
-  ImGui::TextDisabled("camera mode: tap Share / BACK");
+  ImGui::TextDisabled("camera mode: tap Share / BACK    game camera: Share + R3");
   bool vib = g_vibration.load();
   if (ImGui::Checkbox("Controller vibration", &vib)) g_vibration = vib;
   if (mode == kDunk) ImGui::TextDisabled("dunk cam: circling the dunk");

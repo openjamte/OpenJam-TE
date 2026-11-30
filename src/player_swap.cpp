@@ -869,11 +869,25 @@ std::string Apply(Slot& s, int to, bool textures_only = false) {
 }
 
 // The next player for a slot: the same team's roster in order, skipping players on court.
+// Where the players swapped in come from: -1 each player's own team, else that team's id
+// (the F10 panel's "Swap in from"; saved as swap.pool_team).
+std::atomic<int> g_pool_team{-1};
+
 int Next(const Slot& s, int step) {
-  const int team = g_index[size_t(s.original)].team;
+  // the chosen team, with the player himself in it (so he can be gone back to); his own team
+  // when none is chosen or the chosen one has no players in this roster
+  int team = g_pool_team.load();
   std::vector<int> roster;
-  for (size_t i = 0; i < g_index.size(); ++i)
-    if (g_index[i].team == team) roster.push_back(int(i));
+  if (team >= 0)
+    for (size_t i = 0; i < g_index.size(); ++i)
+      if (g_index[i].team == team) roster.push_back(int(i));
+  if (roster.empty()) {
+    team = g_index[size_t(s.original)].team;
+    for (size_t i = 0; i < g_index.size(); ++i)
+      if (g_index[i].team == team) roster.push_back(int(i));
+  } else if (std::find(roster.begin(), roster.end(), s.original) == roster.end()) {
+    roster.insert(roster.begin(), s.original);
+  }
   if (roster.size() < 2) return s.shown;
   auto at = std::find(roster.begin(), roster.end(), s.shown);
   int i = at == roster.end() ? 0 : int(at - roster.begin());
@@ -1094,6 +1108,7 @@ std::atomic<bool> g_started{false};
 
 void Start() {
   if (g_started.exchange(true)) return;
+  if (!NbaEnv("NBAJAM_SWAP_POOL").empty()) g_pool_team = std::atoi(NbaEnv("NBAJAM_SWAP_POOL").c_str());   // tests
   std::thread(Worker).detach();
   // NBAJAM_STAT_PROBE=ms (research): log some store keys for the four slots at that time
   const std::string probe = NbaEnv("NBAJAM_STAT_PROBE");
@@ -1224,6 +1239,9 @@ void NbaPlayerSwapPeek() { g_peek_at = NbaNowMs(); }
 
 void NbaPlayerSwapSettings(bool save) {
   NbaSettingI(save, "swap.faces", g_faces_mode);
+  int pool = g_pool_team.load();
+  NbaSettingI(save, "swap.pool_team", pool);
+  if (!save) g_pool_team = pool;
   if (!save) g_faces_mode = std::clamp(g_faces_mode, 0, 2);
 }
 
@@ -1292,6 +1310,45 @@ void NbaPlayerSwapFaces() {
 
 void NbaPlayerSwapFacesUi() {
   ImGui::TextDisabled("Pad, holding Share: d-pad up / down next / previous player, RB / LB pick who");
+  {   // where the players swapped in come from
+    std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
+    static std::vector<std::pair<int, std::string>> teams;   // id, label (rebuilt with the index)
+    static size_t built_for = 0;
+    if (g.owns_lock() && built_for != g_index.size()) {
+      built_for = g_index.size();
+      teams.clear();
+      std::map<int, std::vector<std::string>> by_team;
+      for (const Player& p : g_index)
+        if (p.team != 99) by_team[p.team].push_back(p.last.empty() ? p.first : p.last);
+      for (const auto& [id, names] : by_team) {
+        if (names.size() < 2) continue;
+        std::string label = "Team " + std::to_string(id) + ":";
+        for (size_t i = 0; i < names.size() && i < 4; ++i) label += (i ? ", " : " ") + names[i];
+        if (names.size() > 4) label += " (" + std::to_string(names.size()) + ")";
+        teams.emplace_back(id, label);
+      }
+    }
+    const int pool = g_pool_team.load();
+    std::string now = "Their own team";
+    for (const auto& [id, label] : teams)
+      if (id == pool) now = label;
+    ImGui::TextUnformatted("Swap in from");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::BeginCombo("##pool", now.c_str())) {
+      if (ImGui::Selectable("Their own team", pool < 0)) {
+        g_pool_team = -1;
+        { int v = -1; NbaSettingI(true, "swap.pool_team", v); }
+      }
+      for (const auto& [id, label] : teams)
+        if (ImGui::Selectable(label.c_str(), id == pool)) {
+          g_pool_team = id;
+          int v = id;
+          NbaSettingI(true, "swap.pool_team", v);
+        }
+      ImGui::EndCombo();
+    }
+  }
   ImGui::TextUnformatted("Faces under names");
   ImGui::SameLine();
   const char* const names[3] = {"Off", "While swapping", "Always"};
