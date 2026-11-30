@@ -65,6 +65,8 @@ set(NBAJAMOFE_SOURCES
     src/inflate.cpp
     src/mem_watch.cpp
     src/stat_store.cpp
+    src/db_trace.cpp
+    src/jersey.cpp
     src/render_capture.cpp
     src/graphics_backend.cpp
 )

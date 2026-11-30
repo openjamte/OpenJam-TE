@@ -59,6 +59,7 @@
 #include "stat_store.h"
 #include "body_scale.h"
 #include "settings.h"
+#include "jersey.h"
 
 namespace {
 
@@ -835,6 +836,13 @@ std::string Apply(Slot& s, int to, bool textures_only = false) {
       for (size_t k = 0; k < p.extras.size() && k < 5 && skip.find("extras") == std::string::npos; ++k)
         extras += NbaStatSetInt(kExtraKeys[k], s.stat_id, uint32_t(p.extras[k])) ? 1 : 0;
       if (extras) done += ", announcer and hot spot";
+      // the jersey: number and back name (drawn again by the game's own jersey code)
+      static const bool numbers = NbaEnv("NBAJAM_SWAP_NUMBER") != "0";
+      if (numbers && p.extras.size() >= 6 && skip.find("number") == std::string::npos &&
+          NbaJerseyKnown(s.stat_id)) {
+        NbaJerseySet(s.stat_id, p.extras[5], p.last.empty() ? p.first : p.last);
+        done += ", number";
+      }
       static const char* const kMoveKeys[] = {"PLAYER_PACKAGE_DUNK", "PLAYER_PACKAGE_SHOT", "PLAYER_PACKAGE_LOCO"};
       static const char* const kMoveNames[] = {"dunk", "shot", "loco"};
       // NBAJAM_SWAP_MOVES=0 turns them off. (Also blamed for missing legs before the face

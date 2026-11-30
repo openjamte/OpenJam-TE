@@ -1,0 +1,16 @@
+// NBA JAM: On Fire Edition - a player's jersey number and back name, changed during a match.
+// See jersey.cpp.
+
+#pragma once
+
+#include <string>
+
+#include <rex/ppc/context.h>
+
+// slot: the match slot (as the stat store's); number < 0 or name empty: left as it is
+void NbaJerseySet(int slot, int number, const std::string& name);
+bool NbaJerseyKnown(int slot);   // the match's jersey for that slot has been seen being drawn
+
+// hooks
+void NbaJerseySeen(PPCRegister& r3, PPCRegister& r29, PPCRegister& r30, PPCRegister& r31);
+void NbaJerseyPump(PPCRegister& r3);   // from the pad hook (game thread)
