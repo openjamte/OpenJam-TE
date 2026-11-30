@@ -466,6 +466,15 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
       if (pressed & kRB) NbaPlayerSwapPad(kSwapMarkNext);
       if (pressed & kLB) NbaPlayerSwapPad(kSwapMarkPrevious);
     }
+    // RB + d-pad (easier to reach): up / down the next / previous player, right / left pick
+    // who; the game sees neither while RB is held (NbaInputFilter)
+    if (!open_ && (buttons & kRB) && !(buttons & kBack)) {
+      NbaPlayerSwapPeek();
+      if (pressed & kUp) NbaPlayerSwapPad(1);
+      if (pressed & kDown) NbaPlayerSwapPad(-1);
+      if (pressed & kRight) NbaPlayerSwapPad(kSwapMarkNext);
+      if (pressed & kLeft) NbaPlayerSwapPad(kSwapMarkPrevious);
+    }
     if (!open_) {
       if (nav_on_) {
         io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;

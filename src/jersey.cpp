@@ -40,6 +40,8 @@ constexpr int kSlots = 8;
 
 struct Seen {
   uint32_t context = 0, player = 0, record = 0;
+  int team = -1, number = -1;   // as the match was set up (before any swap changed the record)
+  std::string name;              // the back name, likewise
 };
 Seen g_seen[kSlots];
 
@@ -89,8 +91,45 @@ void NbaJerseySeen(PPCRegister& r3, PPCRegister& r29, PPCRegister& r30, PPCRegis
   (void)test_started;
   const int slot = int(r30.u32);
   if (slot < 0 || slot >= kSlots || !r3.u32) return;
+  const uint8_t* rec = Base() + r3.u32;
+  auto be32 = [&](int o) { return int(uint32_t(rec[o]) << 24 | uint32_t(rec[o + 1]) << 16 | uint32_t(rec[o + 2]) << 8 | rec[o + 3]); };
   std::lock_guard<std::mutex> g(g_lock);
-  g_seen[slot] = {r29.u32, r31.u32, r3.u32};
+  // the record is drawn again after a swap: keep what the match started with
+  const bool again = g_seen[slot].record == r3.u32 && g_seen[slot].team == be32(12);
+  const std::string name = again ? g_seen[slot].name
+                                 : std::string(reinterpret_cast<const char*>(rec + 40), strnlen(reinterpret_cast<const char*>(rec + 40), 16));
+  g_seen[slot] = {r29.u32, r31.u32, r3.u32, be32(12), again ? g_seen[slot].number : be32(16), name};
+}
+
+int NbaJerseySlotByName(const std::string& last, int number) {
+  std::string want;
+  for (const char c : last) want += char(std::toupper(static_cast<unsigned char>(c)));
+  std::lock_guard<std::mutex> g(g_lock);
+  int by_both = -1, by_name = -1, names = 0;
+  for (int slot = 0; slot < kSlots; ++slot) {
+    if (!g_seen[slot].record || g_seen[slot].name != want) continue;
+    ++names;
+    by_name = slot;
+    if (g_seen[slot].number == number) by_both = by_both < 0 ? slot : -2;
+  }
+  if (by_both >= 0) return by_both;
+  return names == 1 ? by_name : -1;
+}
+
+int NbaJerseyTeamOf(int slot) {
+  std::lock_guard<std::mutex> g(g_lock);
+  return slot >= 0 && slot < kSlots && g_seen[slot].record ? g_seen[slot].team : -1;
+}
+
+int NbaJerseySlotOf(int team, int number) {
+  std::lock_guard<std::mutex> g(g_lock);
+  int found = -1;
+  for (int slot = 0; slot < kSlots; ++slot)
+    if (g_seen[slot].record && g_seen[slot].team == team && g_seen[slot].number == number) {
+      if (found >= 0) return -1;   // two alike: no answer
+      found = slot;
+    }
+  return found;
 }
 
 bool NbaJerseyKnown(int slot) {

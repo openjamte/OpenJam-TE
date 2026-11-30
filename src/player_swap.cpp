@@ -550,13 +550,23 @@ void Survey() {
     const std::string& n = loaded[li].own;
     if (!EndsWith(n, "_HEAD_DIF")) continue;
     // whose face is it (a real roster player rather than a hidden copy, when there's a choice)
-    int who = -1, pack = 0;
+    // several roster entries can share a face (one player on two teams); the one this match
+    // has - his team and number in a jersey record of the match - first, then a real roster
+    // player rather than a hidden copy
+    int who = -1, pack = 0, best = -1;
     for (size_t i = 0; i < g_index.size(); ++i)
-      for (size_t k = 0; k < g_index[i].packs.size(); ++k)
-        if (g_index[i].packs[k][0] == n && (who < 0 || (g_index[size_t(who)].team == 99 && g_index[i].team != 99))) {
+      for (size_t k = 0; k < g_index[i].packs.size(); ++k) {
+        if (g_index[i].packs[k][0] != n) continue;
+        const Player& c = g_index[i];
+        const int score = (c.extras.size() >= 6 && NbaJerseySlotOf(c.team, c.extras[5]) >= 0 ? 2 : 0) +
+                          (c.extras.size() >= 6 && NbaJerseySlotByName(c.last, c.extras[5]) >= 0 ? 2 : 0) +
+                          (c.team != 99 ? 1 : 0);
+        if (score > best) {
+          best = score;
           who = int(i);
           pack = int(k);
         }
+      }
     if (who < 0 || taken.count(who)) continue;
     taken.insert(who);
     Slot s;
@@ -869,18 +879,31 @@ std::string Apply(Slot& s, int to, bool textures_only = false) {
 }
 
 // The next player for a slot: the same team's roster in order, skipping players on court.
-// Where the players swapped in come from: -1 each player's own team, else that team's id
-// (the F10 panel's "Swap in from"; saved as swap.pool_team).
-std::atomic<int> g_pool_team{-1};
+// Where the players swapped in come from, per side of the court (the HUD's left pair, match
+// slots 0-1, and its right pair, 2-3): -1 the player's own team, else that team's id (the F10
+// panel's "Swap in from"; saved as swap.pool_team.left / .right).
+std::atomic<int> g_pool_team[2] = {-1, -1};
+int SideOf(const Slot& s) { return s.stat_id < 0 ? -1 : s.stat_id >= 2 ? 1 : 0; }
 
 int Next(const Slot& s, int step) {
   // the chosen team, with the player himself in it (so he can be gone back to); his own team
   // when none is chosen or the chosen one has no players in this roster
-  int team = g_pool_team.load();
+  const int side = SideOf(s);
+  int team = side < 0 ? -1 : g_pool_team[side].load();
   std::vector<int> roster;
   if (team >= 0)
     for (size_t i = 0; i < g_index.size(); ++i)
       if (g_index[i].team == team) roster.push_back(int(i));
+  if (roster.empty()) {
+    // his own team: the one he plays for in this match (a player can be in a team's line-up
+    // without that being his roster team), else his roster team
+    team = NbaJerseyTeamOf(s.stat_id);
+    if (team >= 0)
+      for (size_t i = 0; i < g_index.size(); ++i)
+        if (g_index[i].team == team) roster.push_back(int(i));
+    if (roster.size() < 2) roster.clear();
+    else if (std::find(roster.begin(), roster.end(), s.original) == roster.end()) roster.insert(roster.begin(), s.original);
+  }
   if (roster.empty()) {
     team = g_index[size_t(s.original)].team;
     for (size_t i = 0; i < g_index.size(); ++i)
@@ -962,10 +985,15 @@ void DecodeDxt5(const uint8_t* b, uint8_t out[16][4]) {   // b: 16 bytes, little
   }
 }
 
-// The portrait out of a face file (tiled, 8-in-16 swapped DXT5 base level), or empty.
+// The portrait out of a face file (8-in-16 swapped DXT5 base level, tiled as the stock faces
+// are or linear as some mods' are), or empty.
 std::vector<uint8_t> Portrait(const std::vector<uint8_t>& file) {
   const Xpr x = Parse(file);
   if (!x.ok) return {};
+  const uint32_t desc = BE32(file.data() + 0x14) + 40;
+  const bool tiled = desc + 4 <= file.size() && (BE32(file.data() + desc) & 0x80000000u);
+  // byte order (fetch constant dword 1, bits 6-7): 1 = 8-in-16 swapped (stock), 0 = as is (some mods')
+  const uint32_t endian = desc + 8 <= file.size() ? (BE32(file.data() + desc + 4) >> 6) & 3 : 1;
   const uint32_t w = (x.shape & 0x1FFF) + 1, h = ((x.shape >> 13) & 0x1FFF) + 1;
   const uint32_t bw = w / 4, cw = w / 4, ch = h / 2;   // a cell is a quarter wide, half high
   if (w < 64 || h < 32) return {};
@@ -973,12 +1001,12 @@ std::vector<uint8_t> Portrait(const std::vector<uint8_t>& file) {
   std::vector<uint32_t> sum(size_t(kPortrait) * kPortrait * 5, 0);   // r g b (alpha-weighted), a, count
   for (uint32_t by = ch / 4; by < h / 4; ++by)
     for (uint32_t bx = 0; bx < cw / 4; ++bx) {
-      const size_t at = size_t(x.data) + size_t(TiledBlock(bx, by, bw)) * 16;
+      const size_t at = size_t(x.data) + size_t(tiled ? TiledBlock(bx, by, bw) : by * bw + bx) * 16;
       if (at + 16 > file.size()) continue;
       uint8_t blk[16];
       for (int i = 0; i < 16; i += 2) {
-        blk[i] = file[at + i + 1];
-        blk[i + 1] = file[at + i];
+        blk[i] = file[at + i + (endian == 1 ? 1 : 0)];
+        blk[i + 1] = file[at + i + (endian == 1 ? 0 : 1)];
       }
       uint8_t px[16][4];
       DecodeDxt5(blk, px);
@@ -1021,6 +1049,10 @@ void Prepare() {
       const int id = NbaStatFindPlayer(want);
       if (id >= 0) s.stat_id = id;
     }
+    // not by the ratings (two alike, or the match's differ from the roster's): by his team and
+    // jersey number in the match's jersey records
+    if (s.stat_id < 0 && o.extras.size() >= 6) s.stat_id = NbaJerseySlotOf(o.team, o.extras[5]);
+    if (s.stat_id < 0) s.stat_id = NbaJerseySlotByName(o.last, o.extras.size() >= 6 ? o.extras[5] : -1);
     for (const int who : {s.peek_prev, s.shown, s.peek_next}) {
       if (who < 0) continue;
       const std::string face = TexOf(g_index[size_t(who)], s.pack, kHead);
@@ -1108,7 +1140,14 @@ std::atomic<bool> g_started{false};
 
 void Start() {
   if (g_started.exchange(true)) return;
-  if (!NbaEnv("NBAJAM_SWAP_POOL").empty()) g_pool_team = std::atoi(NbaEnv("NBAJAM_SWAP_POOL").c_str());   // tests
+  {   // NBAJAM_SWAP_POOL="left,right" team ids (tests)
+    const std::string v = NbaEnv("NBAJAM_SWAP_POOL");
+    if (!v.empty()) {
+      g_pool_team[0] = std::atoi(v.c_str());
+      const size_t c = v.find(',');
+      g_pool_team[1] = c == std::string::npos ? -1 : std::atoi(v.c_str() + c + 1);
+    }
+  }
   std::thread(Worker).detach();
   // NBAJAM_STAT_PROBE=ms (research): log some store keys for the four slots at that time
   const std::string probe = NbaEnv("NBAJAM_STAT_PROBE");
@@ -1239,9 +1278,11 @@ void NbaPlayerSwapPeek() { g_peek_at = NbaNowMs(); }
 
 void NbaPlayerSwapSettings(bool save) {
   NbaSettingI(save, "swap.faces", g_faces_mode);
-  int pool = g_pool_team.load();
-  NbaSettingI(save, "swap.pool_team", pool);
-  if (!save) g_pool_team = pool;
+  for (int side = 0; side < 2; ++side) {
+    int pool = g_pool_team[side].load();
+    NbaSettingI(save, side ? "swap.pool_team.right" : "swap.pool_team.left", pool);
+    if (!save) g_pool_team[side] = pool;
+  }
   if (!save) g_faces_mode = std::clamp(g_faces_mode, 0, 2);
 }
 
@@ -1309,7 +1350,7 @@ void NbaPlayerSwapFaces() {
 }
 
 void NbaPlayerSwapFacesUi() {
-  ImGui::TextDisabled("Pad, holding Share: d-pad up / down next / previous player, RB / LB pick who");
+  ImGui::TextDisabled("Pad, holding RB: d-pad up / down next / previous player, right / left pick who");
   {   // where the players swapped in come from
     std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
     static std::vector<std::pair<int, std::string>> teams;   // id, label (rebuilt with the index)
@@ -1328,25 +1369,46 @@ void NbaPlayerSwapFacesUi() {
         teams.emplace_back(id, label);
       }
     }
-    const int pool = g_pool_team.load();
-    std::string now = "Their own team";
-    for (const auto& [id, label] : teams)
-      if (id == pool) now = label;
-    ImGui::TextUnformatted("Swap in from");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::BeginCombo("##pool", now.c_str())) {
-      if (ImGui::Selectable("Their own team", pool < 0)) {
-        g_pool_team = -1;
-        { int v = -1; NbaSettingI(true, "swap.pool_team", v); }
+    // who's on each side now, to tell the two apart
+    std::string who[2];
+    if (g.owns_lock())
+      for (const Slot& sl : g_slots) {
+        const int side = SideOf(sl);
+        if (side < 0) continue;
+        const Player& o = g_index[size_t(sl.original)];
+        who[side] += (who[side].empty() ? "" : ", ") + (o.last.empty() ? o.first : o.last);
       }
+    static std::string who_kept[2];
+    for (int side = 0; side < 2; ++side)
+      if (!who[side].empty()) who_kept[side] = who[side];
+    ImGui::TextUnformatted("Swap in from:");
+    for (int side = 0; side < 2; ++side) {
+      ImGui::PushID(side);
+      const int pool = g_pool_team[side].load();
+      std::string now = "their own team";
       for (const auto& [id, label] : teams)
-        if (ImGui::Selectable(label.c_str(), id == pool)) {
-          g_pool_team = id;
-          int v = id;
-          NbaSettingI(true, "swap.pool_team", v);
+        if (id == pool) now = label;
+      const std::string side_label = std::string(side ? "Right team" : "Left team") +
+                                     (who_kept[side].empty() ? "" : " (" + who_kept[side] + ")");
+      ImGui::TextUnformatted(side_label.c_str());
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(-1);
+      const char* key = side ? "swap.pool_team.right" : "swap.pool_team.left";
+      if (ImGui::BeginCombo("##pool", now.c_str())) {
+        if (ImGui::Selectable("their own team", pool < 0)) {
+          g_pool_team[side] = -1;
+          int v = -1;
+          NbaSettingI(true, key, v);
         }
-      ImGui::EndCombo();
+        for (const auto& [id, label] : teams)
+          if (ImGui::Selectable(label.c_str(), id == pool)) {
+            g_pool_team[side] = id;
+            int v = id;
+            NbaSettingI(true, key, v);
+          }
+        ImGui::EndCombo();
+      }
+      ImGui::PopID();
     }
   }
   ImGui::TextUnformatted("Faces under names");
