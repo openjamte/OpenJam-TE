@@ -450,12 +450,16 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
       return;
     }
     g_overlay_open = open_;
-    if (!open_ && (buttons & kBack)) {   // BACK + d-pad: left / right change song, up / down swap players
+    // BACK + d-pad: left / right change song, up / down the next / previous player for the marked
+    // one; BACK + RB / LB marks the next / previous player on court
+    if (!open_ && (buttons & kBack)) {
       NbaPlayerSwapPeek();
       if (pressed & kRight) NbaMusicNext();
       if (pressed & kLeft) NbaMusicPrevious();
       if (pressed & kUp) NbaPlayerSwapPad(1);
-      if (pressed & kDown) NbaPlayerSwapPad(0);
+      if (pressed & kDown) NbaPlayerSwapPad(-1);
+      if (pressed & kRB) NbaPlayerSwapPad(kSwapMarkNext);
+      if (pressed & kLB) NbaPlayerSwapPad(kSwapMarkPrevious);
     }
     if (!open_) {
       if (nav_on_) {
