@@ -306,3 +306,18 @@ registers = ["r1", "r3"]
 address = 0x82263E7C
 name = "NbaJerseySeen"
 registers = ["r3", "r29", "r30", "r31"]
+
+# Particle effects: sub_822819F0(r3 = an entity's effect object, r4 = FNV-1 of the event,
+# r5 = index, r6 = blend weights, r7 = RGBA colour) marks an effect event to happen. The hook
+# notes the objects and can hold effects on or recolour them. See src/effects.cpp.
+[[midasm_hook]]
+address = 0x822819F0
+name = "NbaFxTrigger"
+registers = ["r3", "r4", "r5", "r6", "r7"]
+
+# Particle effects: sub_82287B48 reads one element of a particle-effect XML file (r4 = its name
+# in the text, r5 = length); at the root element the extra effects are written in (src/effects.cpp).
+[[midasm_hook]]
+address = 0x82287B48
+name = "NbaFxParse"
+registers = ["r3", "r4", "r5", "r6", "r7"]

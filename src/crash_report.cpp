@@ -35,6 +35,8 @@
 #include <set>
 #include <string>
 
+#include <csignal>
+
 #pragma comment(lib, "dbghelp.lib")
 
 namespace {
@@ -332,10 +334,28 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* info) {
   return EXCEPTION_CONTINUE_SEARCH;
 }
 
+// The runtime's fatal errors (a call to an unregistered guest function, ...) end in
+// std::abort(): write the call stack of those too.
+void OnAbort(int) {
+  if (t_reporting) return;
+  t_reporting = true;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  FILE* f = OpenReport();
+  if (!f) return;
+  EnsureSymbols();
+  fprintf(f, "\n=== abort (a fatal error; see the log) ===\nthread %lu\n", GetCurrentThreadId());
+  void* frames[kMaxFrames]{};
+  USHORT n = RtlCaptureStackBackTrace(0, kMaxFrames, frames, nullptr);
+  for (USHORT i = 0; i < n; ++i) DescribeFrame(f, i, frames[i]);
+  fflush(f);
+  fclose(f);
+}
+
 struct Installer {
   Installer() {
     // First (1) so it runs before the runtime's own handlers. It only reads.
     AddVectoredExceptionHandler(1, &OnException);
+    signal(SIGABRT, &OnAbort);
   }
 };
 

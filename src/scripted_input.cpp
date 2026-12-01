@@ -47,6 +47,7 @@
 #include "scripted_input.h"
 #include "camera.h"
 #include "music.h"
+#include "effects.h"
 #include "sound_packs.h"
 #include "stat_store.h"
 #include "jersey.h"
@@ -244,6 +245,7 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
   if (r26.u32 == 0) {
     NbaGuestFrame();
     NbaMusicPump(r3);
+    NbaFxPump(r3);      // particle effects asked for from the panel (src/effects.cpp)
     NbaJerseyPump(r3);  // jersey numbers for the live player swap (src/jersey.cpp)
     NbaStatPump(r3);    // package names for the live player swap (src/stat_store.cpp)   // songs asked for from the overlay / pad, on this game thread
     {   // NBAJAM_MUSIC_TEST="ms:next;ms:prev;..." (tests)
