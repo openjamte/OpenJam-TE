@@ -9,6 +9,7 @@
 // NBAJAM_STAT_LOG=1 logs what is stored (research).
 
 #include "stat_store.h"
+#include "game_tweaks.h"
 
 #include <atomic>
 #include <cmath>
@@ -82,7 +83,7 @@ uint32_t Slot(int k, int id) {
 
 }  // namespace
 
-void NbaStatSet(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5) {
+void NbaStatSet(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPCRegister& r1) {
   {
     static uint32_t hashes[kKeys] = {};
     static bool made = false;
@@ -90,14 +91,42 @@ void NbaStatSet(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5) {
     const uint32_t h = Load32(r3.u32 + 4);
     for (int k = 0; k < kKeys; ++k)
       if (h == hashes[k]) g_rating[k] = r3.u32;
+    // unlimited turbo (src/game_tweaks.cpp): the meter's new value, whatever the game worked out,
+    // becomes full
+    static const uint32_t turbo = Fnv1("PLAYER_TURBO_METER");
+    if (h == turbo) NbaTurboFindStep(r4.s32, r5.s32);
+    // research: NBAJAM_TURBO_CHAIN=1 logs who sets the meter (the saved return addresses)
+    static const bool chain = NbaEnvOn("NBAJAM_TURBO_CHAIN");
+    static int chains = 0;
+    if (h == turbo && chain && chains < 40 && r5.s32 != 100) {
+      ++chains;
+      std::string s;
+      uint32_t frame = r1.u32;
+      for (int d = 0; d < 10 && frame > 0x70000000u && frame < 0x80000000u; ++d) {
+        const uint32_t back = Load32(frame);
+        if (back <= frame || back >= 0x80000000u) break;
+        char b[16];
+        std::snprintf(b, sizeof(b), " %08X", Load32(back - 8));
+        s += b;
+        frame = back;
+      }
+      REXLOG_INFO("turbo chain: slot {} value {}:{}", r4.s32, r5.s32, s);
+    }
+    if (h == turbo) NbaTurboPublished(r4.s32, r5.s32);
+    if (h == turbo && NbaTurboUnlimited(r4.s32)) {
+      static const bool log_turbo = NbaEnvOn("NBAJAM_TURBO_LOG");
+      if (log_turbo && r5.u32 != 100u) REXLOG_INFO("turbo: slot {} wanted {}, kept full", r4.s32, r5.s32);
+      r5.u64 = 100u;
+    }
   }
   static const bool log = NbaEnvOn("NBAJAM_STAT_LOG");
   if (!log) return;
   std::lock_guard<std::mutex> g(g_lock);
   const uint32_t entry = r3.u32;
   auto it = g_entries.find(entry);
-  if (it != g_entries.end() && it->second >= 12) return;   // enough of any one entry
-  if (g_logged >= 3000) return;
+  static const int per_entry = NbaEnvOn("NBAJAM_STAT_LOG_ALL") ? 400 : 12;
+  if (it != g_entries.end() && it->second >= per_entry) return;   // enough of any one entry
+  if (g_logged >= (per_entry > 12 ? 60000 : 3000)) return;
   ++g_logged;
   if (it == g_entries.end()) {
     std::string label;
@@ -119,8 +148,8 @@ void NbaStatSet(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5) {
   g_entries[entry]++;
   float f;
   std::memcpy(&f, &r5.u32, 4);
-  REXLOG_INFO("stat store: set {} id {} = {} (0x{:08X}, as float {:.4g})", g_labels[entry].empty() ? "?" : g_labels[entry],
-              r4.s32, r5.s32, r5.u32, f);
+  REXLOG_INFO("stat store: set {} [0x{:08X}] id {} = {} (0x{:08X}, as float {:.4g})",
+              g_labels[entry].empty() ? "?" : g_labels[entry], entry, r4.s32, r5.s32, r5.u32, f);
 }
 
 bool NbaStatRatings(int id, float out[10]) {
@@ -204,6 +233,33 @@ uint32_t SlotOf(uint32_t e, int id) {
   return values + uint32_t(4 * (id - first));
 }
 }  // namespace
+
+// The match's rules (GameClock_TimeLimit, PlayerTurbo_MaxValue, ...) sit in the same store as
+// one-value entries: [9, FNV-1(name), 0, ...], the value at *(entry + 32).
+uint32_t NbaStatRuleEntry(const char* key) {
+  static std::mutex lock;
+  static std::map<std::string, uint32_t> found;
+  std::lock_guard<std::mutex> g(lock);
+  const uint32_t near = g_rating[0].load();
+  if (!near) return 0;
+  const uint32_t h = Fnv1(key);
+  auto it = found.find(key);
+  if (it != found.end() && Load32(it->second + 4) == h) return it->second;
+  for (uint32_t a = near - 0x8000; a < near + 0x8000; a += 4)
+    if (Load32(a + 4) == h && Load32(a + 8) == 0u && Load32(a + 32) >= 0x40000000u) {
+      found[key] = a;
+      REXLOG_INFO("stat store: rule {} at 0x{:08X} (value at 0x{:08X})", key, a, Load32(a + 32));
+      return a;
+    }
+  return 0;
+}
+
+bool NbaStatRuleInt(const char* key, int32_t* out) {
+  const uint32_t e = NbaStatRuleEntry(key);
+  if (!e) return false;
+  *out = int32_t(Load32(Load32(e + 32)));
+  return true;
+}
 
 bool NbaStatGetInt(const char* key, int id, uint32_t* out) {
   const uint32_t a = SlotOf(NbaStatEntry(key), id);

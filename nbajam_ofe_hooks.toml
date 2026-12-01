@@ -283,7 +283,7 @@ registers = ["r3", "r4", "r5"]
 [[midasm_hook]]
 address = 0x82712CB0
 name = "NbaStatSet"
-registers = ["r3", "r4", "r5"]
+registers = ["r3", "r4", "r5", "r1"]
 
 # Research: the roster lookup sub_822A9AC8(r3 = field, r4 = table, r5 = row) - entry and its
 # one exit (r3 = the value; the caller's address is saved at r1+104). Inert unless

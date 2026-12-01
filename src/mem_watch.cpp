@@ -181,13 +181,21 @@ void NbaMemWatchBuilt(uint32_t obj, const std::string& name) {
       std::string out = path;
       const size_t at = out.find("NAME");
       if (at != std::string::npos) out.replace(at, 4, name);
+      // NBAJAM_DUMP_AGAIN="n|ms": n more dumps, ms apart (out.1, out.2, ...)
       std::thread([obj, ms, bytes, out] {
         std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-        FILE* f = std::fopen(out.c_str(), "wb");
-        if (!f) return;
-        std::fwrite(reinterpret_cast<uint8_t*>(NbaGuestBase()) + obj, 1, bytes, f);
-        std::fclose(f);
-        REXLOG_INFO("mem watch: dumped 0x{:08X} + {} to {}", obj, bytes, out);
+        int again = 0;
+        unsigned long long gap = 0;
+        std::sscanf(NbaEnv("NBAJAM_DUMP_AGAIN").c_str(), "%d|%llu", &again, &gap);
+        for (int k = 0; k <= again; ++k) {
+          if (k) std::this_thread::sleep_for(std::chrono::milliseconds(gap));
+          const std::string to = k ? out + "." + std::to_string(k) : out;
+          FILE* f = std::fopen(to.c_str(), "wb");
+          if (!f) return;
+          std::fwrite(reinterpret_cast<uint8_t*>(NbaGuestBase()) + obj, 1, bytes, f);
+          std::fclose(f);
+          REXLOG_INFO("mem watch: dumped 0x{:08X} + {} to {}", obj, bytes, to);
+        }
       }).detach();
     }
   }

@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <string>
+
 namespace rex::ui { class ImmediateDrawer; }
 
 void NbaPlayerSwapStart();                // the background worker (index, archives, surveys)
@@ -17,3 +19,5 @@ void NbaPlayerSwapFacesUi();              // the panel's setting for them
 void NbaPlayerSwapPeek();                 // Share is held: show the faces for a moment
 void NbaPlayerSwapSettings(bool save);    // load / save the setting
 void NbaPlayerStatsUi();                 // the PLAYER page's STATS: live ratings and height
+// The name of the player in match slot stat_id (the HUD's order), "" if not known.
+std::string NbaPlayerSwapNameOf(int stat_id);

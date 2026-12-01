@@ -53,6 +53,9 @@ bool NbaCameraStick(float* x, float* y);
 // HUD's two human slots), -1 someone else or not known.
 int NbaCameraRole(float x, float z);
 
+// The HUD slot (0 = first name bar, 1 = second) of the player P1 controls, -1 not known.
+int NbaCameraYourHudSlot();
+
 namespace rex::input { struct X_INPUT_STATE; struct X_INPUT_VIBRATION; }
 // The runtime's pad filters (registered at start-up): every pad state the game is given, and
 // every vibration it asks for (false = dropped).

@@ -762,6 +762,78 @@ void NbaBodyTick() {
     return true;
   }();
   (void)shape;
+  // NBAJAM_RIG_SET="ms|Key=v,..." (tests): at ms after start, every recorded default slot named
+  // Key ("Ball.s") set to v,v,v - any rig (ball, stanchion, player).
+  {
+    static const std::string rig = NbaEnv("NBAJAM_RIG_SET");
+    static bool rig_done = false;
+    static const uint64_t t0 = NbaNowMs();
+    if (!rig_done && !rig.empty() && NbaNowMs() - t0 >= std::strtoull(rig.c_str(), nullptr, 10)) {
+      rig_done = true;
+      std::lock_guard<std::mutex> g(g_lock);
+      uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+      std::string rest = rig.substr(rig.find('|') + 1);
+      size_t at = 0;
+      while (at < rest.size()) {
+        size_t end = rest.find(',', at);
+        if (end == std::string::npos) end = rest.size();
+        const std::string item = rest.substr(at, end - at);
+        at = end + 1;
+        const size_t eq = item.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = item.substr(0, eq);
+        const float v = std::strtof(item.c_str() + eq + 1, nullptr);
+        auto it = g_slots.find(key);
+        if (it == g_slots.end()) { REXLOG_INFO("rig set: {} not recorded", key); continue; }
+        for (const auto& [self, index] : it->second) {
+          const uint32_t values = GetU(base + self + 64);
+          uint8_t* q = base + values + 16 * index;
+          REXLOG_INFO("rig set: {} (0x{:08X} #{}) {:.2f} -> {:.2f}", key, self, index, GetF(q), v);
+          PutF(q, v); PutF(q + 4, v); PutF(q + 8, v);
+        }
+      }
+    }
+  }
+  // NBAJAM_RIG_FIND="ms|selfhex|n" (tests): the live copies of a rig's first n defaults (16 bytes
+  // each) - every 16-byte-aligned place in memory where most of them match.
+  {
+    static const std::string spec = NbaEnv("NBAJAM_RIG_FIND");
+    static bool find_done = false;
+    static const uint64_t t0 = NbaNowMs();
+    if (!find_done && !spec.empty() && NbaNowMs() - t0 >= std::strtoull(spec.c_str(), nullptr, 10)) {
+      find_done = true;
+      unsigned self = 0, n = 0;
+      std::sscanf(spec.c_str() + spec.find('|') + 1, "%x|%u", &self, &n);
+      std::thread([self, n] {
+        uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+        const uint32_t values = GetU(base + self + 64);
+        std::vector<uint8_t> def(base + values, base + values + 16 * n);
+        int found = 0;
+        for (uint64_t a = 0x40000000ull; a < 0xC0000000ull;) {
+          MEMORY_BASIC_INFORMATION mi{};
+          if (!VirtualQuery(base + a, &mi, sizeof(mi))) break;
+          const uint64_t end = uint64_t(reinterpret_cast<uint8_t*>(mi.BaseAddress) - base) + mi.RegionSize;
+          if (mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && (a < 0x70000000ull || a >= 0x80000000ull))
+            for (uint64_t p = a; p + 16 * n <= end && p + 16 * n <= 0xC0000000ull; p += 16) {
+              if (p == values) continue;
+              unsigned same = 0;
+              for (unsigned i = 0; i < n; ++i) same += std::memcmp(base + p + 16 * i, def.data() + 16 * i, 12) == 0;
+              if (same * 4 >= n * 3 && ++found <= 30) {
+                std::string w;
+                for (unsigned i = 0; i < n; ++i) {
+                  char b[40];
+                  std::snprintf(b, sizeof(b), " [%u %.2f %.2f %.2f]", i, GetF(base + p + 16 * i), GetF(base + p + 16 * i + 4), GetF(base + p + 16 * i + 8));
+                  w += b;
+                }
+                REXLOG_INFO("rig find: copy at 0x{:08X} ({}/{} same):{}", uint32_t(p), same, n, w);
+              }
+            }
+          a = end > a ? end : a + 0x1000;
+        }
+        REXLOG_INFO("rig find: {} copies of 0x{:08X}'s defaults (0x{:08X})", found, self, values);
+      }).detach();
+    }
+  }
   static const std::string text = NbaEnv("NBAJAM_BODY");
   static bool done = false;
   if (done || text.empty()) return;

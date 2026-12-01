@@ -60,6 +60,7 @@
 #include "body_scale.h"
 #include "settings.h"
 #include "jersey.h"
+#include "camera.h"
 
 namespace {
 
@@ -345,6 +346,20 @@ std::string g_status = "Start a match to swap players.";
 std::deque<std::pair<int, int>> g_asks;   // (slot, step +1 / -1, 0 = back)
 std::condition_variable g_wake;
 int g_selected = 0;                 // the row the pad works on
+bool g_user_marked = false;         // picked with mark next/previous (else: follow your player)
+
+// Until a player is picked by hand, the pad works on the one you control: the HUD's P1 slot,
+// whose name bar is stat_id 0 or 1 (your side's bars come first).
+void FollowYours() {
+  if (g_user_marked) return;
+  const int hud = NbaCameraYourHudSlot();
+  const int want = hud >= 0 ? hud : 0;
+  for (size_t i = 0; i < g_slots.size(); ++i)
+    if (g_slots[i].stat_id == want) {
+      g_selected = int(i);
+      return;
+    }
+}
 std::string g_note;                 // shown on screen for a moment after a pad swap
 uint64_t g_note_at = 0;
 Archive g_players_ast, g_hud_ast;
@@ -651,6 +666,8 @@ void Survey() {
   }
   g_loaded = std::move(loaded);
   g_slots = std::move(slots);
+  if (changed) g_user_marked = false;   // a new match: back to following your player
+  FollowYours();                        // (so the panel and the faces show who the pad works on)
   g_status = g_slots.empty() ? "No players found on court yet." : "";
   if (changed)
     REXLOG_INFO("player swap: {} textures in memory, {} players on court ({} ms)", g_loaded.size(), g_slots.size(),
@@ -1271,6 +1288,8 @@ void NbaPlayerSwapPad(int what) {
         const int x = g_slots[size_t(a)].stat_id, y = g_slots[size_t(b)].stat_id;
         return (x < 0 ? 99 : x) < (y < 0 ? 99 : y);
       });
+      FollowYours();   // the first press moves on from your player
+      g_user_marked = true;
       const int n = int(order.size());
       const int at = int(std::find(order.begin(), order.end(), g_selected) - order.begin()) % n;
       g_selected = order[size_t((at + (what == kSwapMarkNext ? 1 : n - 1)) % n)];
@@ -1278,6 +1297,7 @@ void NbaPlayerSwapPad(int what) {
       g_note_at = NbaNowMs();
       return;
     }
+    FollowYours();
     g_selected = std::min(g_selected, int(g_slots.size()) - 1);
     g_asks.emplace_back(g_selected, what);
   }
@@ -1512,6 +1532,18 @@ void NbaPlayerSwapUi() {
 namespace {
 constexpr const char* kRatingNames[10] = {"Speed", "3-pointers", "2-pointers", "Dunks", "Passing",
                                           "Dribbling", "Steals", "Blocks", "Strength", "Clutch"};
+}
+
+std::string NbaPlayerSwapNameOf(int stat_id) {
+  static std::string kept[8];
+  if (stat_id < 0 || stat_id >= 8) return "";
+  std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
+  if (g.owns_lock()) {
+    kept[stat_id].clear();
+    for (const Slot& sl : g_slots)
+      if (sl.stat_id == stat_id) kept[stat_id] = g_index[size_t(sl.shown)].Label();
+  }
+  return kept[stat_id];
 }
 
 void NbaPlayerStatsUi() {

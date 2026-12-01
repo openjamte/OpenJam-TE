@@ -1476,6 +1476,13 @@ bool NbaCameraStick(float* x, float* y) {
   return true;
 }
 
+int NbaCameraYourHudSlot() {
+  uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+  if (!Readable(base + kP1Slot, 1)) return -1;
+  const uint8_t f = base[kP1Slot];
+  return f == 0 || f == 4 ? f / 4 : -1;
+}
+
 int NbaCameraRole(float x, float z) {
   uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
   if (!Readable(base + kP1Slot, 1)) return -1;

@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 #include <rex/ppc/context.h>
@@ -21,6 +22,10 @@ int NbaStatFindPlayer(const float want[10]);
 // and a slot's raw 32-bit value (text values are kept as FNV-1 hashes).
 uint32_t NbaStatEntry(const char* key);
 bool NbaStatGetInt(const char* key, int id, uint32_t* out);
+// The match's rules, in the same store: an entry by name and its (one) value's address, 0 if not
+// found; and an integer rule's value.
+uint32_t NbaStatRuleEntry(const char* key);
+bool NbaStatRuleInt(const char* key, int32_t* out);
 bool NbaStatSetInt(const char* key, int id, uint32_t v);
 
 // A text value (a package name): set through the game's own setter on a game thread, from
@@ -32,4 +37,4 @@ void NbaStatPump(PPCRegister& r3);
 bool NbaStatSetTextIfLoaded(const char* key, int id, const std::string& text);
 
 // The hook (sub_82712CB0's entry).
-void NbaStatSet(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5);
+void NbaStatSet(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPCRegister& r1);

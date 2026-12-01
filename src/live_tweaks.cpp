@@ -25,6 +25,7 @@
 #include "settings.h"
 #include "sound_packs.h"
 #include "player_swap.h"
+#include "game_tweaks.h"
 #include "mem_watch.h"
 #include "music.h"
 #include "host.h"
@@ -204,8 +205,8 @@ const ImVec4 kRowHot(0.227f, 0.157f, 0.07f, 0.96f);
 const ImVec4 kEdge(0.149f, 0.212f, 0.306f, 1.0f);
 const ImVec4 kNameV(0.96f, 0.97f, 0.98f, 1.0f);
 const ImVec4 kQuietV(0.59f, 0.65f, 0.725f, 1.0f);
-enum Page { kCameraPage, kBodyPage, kPlayerPage, kFunPage, kPages };
-const char* kPageNames[kPages] = {"CAMERA", "BODY", "PLAYER", "FUN"};
+enum Page { kCameraPage, kBodyPage, kPlayerPage, kGamePage, kFunPage, kPages };
+const char* kPageNames[kPages] = {"CAMERA", "BODY", "PLAYER", "GAME", "FUN"};
 // XINPUT button bits
 constexpr uint16_t kUp = 0x1, kDown = 0x2, kLeft = 0x4, kRight = 0x8, kBack = 0x20, kGuide = 0x400,
                    kLB = 0x100, kRB = 0x200, kA = 0x1000, kB = 0x2000;
@@ -316,6 +317,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
           ImGui::SeparatorText("STATS");
           NbaPlayerStatsUi();
           break;
+        case kGamePage: NbaGameUi(); break;
         default:
           Music();
           ImGui::SeparatorText("SOUND");

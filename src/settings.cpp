@@ -2,6 +2,7 @@
 
 #include "settings.h"
 #include "player_swap.h"
+#include "game_tweaks.h"
 
 #include <windows.h>
 
@@ -58,6 +59,7 @@ void RunAll(bool save) {
   NbaOverlaySettings(save);
   NbaSoundSettings(save);
   NbaPlayerSwapSettings(save);
+  NbaGameSettings(save);
 }
 
 }  // namespace
