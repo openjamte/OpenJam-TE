@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
 #include <map>
 #include <sstream>
 #include <cmath>
@@ -532,6 +533,8 @@ void NbaTurboPublished(int id, int value) {
 // ---------------------------------------------------------------- rubber banding and rules
 namespace {
 
+float g_hoop_ft = 10.0f;   // the rim height setting (game.hoop_height_ft), used from the next start
+
 std::atomic<int> g_band{1};   // 0 off, 1 the game's, 2 stronger (x2.5)
 constexpr float kBandFactor[3] = {0.0f, 1.0f, 2.5f};
 std::mutex g_band_lock;
@@ -649,6 +652,8 @@ void NbaGameSettings(bool save) {
   NbaSettingI(save, "game.turbo_unlimited", bits);
   int band = g_band.load();
   NbaSettingI(save, "game.rubber_banding", band);
+  NbaSettingF(save, "game.hoop_height_ft", g_hoop_ft);
+  if (!save) g_hoop_ft = std::clamp(g_hoop_ft, 6.0f, 16.0f);
   float ball = g_ball_size.load();
   NbaSettingF(save, "game.ball_size", ball);
   if (!save) g_ball_size = std::clamp(ball, 0.25f, 6.0f);
@@ -705,6 +710,17 @@ void NbaGameUi() {
     ImGui::TextDisabled("How it looks only: it still bounces, and fits the hoop, like a normal ball.");
   }
 
+  ImGui::SeparatorText("HOOPS");
+  {
+    static const float started_with = g_hoop_ft;
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12);
+    if (ImGui::SliderFloat("Rim height##hoop", &g_hoop_ft, 6.0f, 16.0f, "%.1f ft")) save = true;
+    ImGui::SameLine();
+    if (ImGui::SmallButton("10 ft##hoop")) { g_hoop_ft = 10.0f; save = true; }
+    if (g_hoop_ft != started_with) ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "Restart the game to use it.");
+    else ImGui::TextDisabled("Set when the game starts: shots and dunks go to the new height.");
+  }
+
   ImGui::SeparatorText("RUBBER BANDING");
   {
     int band = g_band.load();
@@ -757,3 +773,55 @@ void NbaGameUi() {
   ImGui::TextDisabled("for the next quarter.");
   if (save) NbaGameSettings(true);
 }
+
+// ---------------------------------------------------------------- hoop height (from the next start)
+// The hoops' stand (stanchion_rig) is set up once, as the game starts: sub_82307BF0 stores each
+// joint's default (NbaRigDefault sees each call), and every hoop copies them when it's made.
+// The arm's offset (StaticRig.Arm.t, y = 11.94; arm + backboard = 13.35 units = the 10 ft rim)
+// lifts everything above it - backboard, rim, net - and the game aims shots and dunks at the rim
+// it builds from them, so raising it there raises the hoop for play as well as looks (tested:
+// shots and dunks went to a 12 ft rim). The store isn't done when the hook sees the call, so the
+// raise goes in at the next call. 1 ft = 1.335 units.
+namespace {
+
+float HoopSettingFromFile() {   // the ini, read directly: the panel's settings load later
+  const std::filesystem::path path = NbaExeDir() / "live_tweaks.ini";
+  FILE* f = _wfopen(path.wstring().c_str(), L"r");
+  if (!f) return 10.0f;
+  char line[256];
+  float ft = 10.0f;
+  int lines = 0;
+  while (std::fgets(line, sizeof(line), f)) {
+    ++lines;
+    if (std::strncmp(line, "game.hoop_height_ft=", 20) == 0) ft = float(std::atof(line + 20));
+  }
+  std::fclose(f);
+  (void)lines;
+  return std::clamp(ft, 6.0f, 16.0f);
+}
+}  // namespace
+
+void NbaHoopRigStore(uint32_t self, uint32_t index, const char* name) {
+  static const float raise = [] {
+    const float ft = HoopSettingFromFile();
+    if (ft != 10.0f) REXLOG_INFO("hoop height: rim at {:.1f} ft this run", ft);
+    return (ft - 10.0f) * 1.335f;
+  }();
+  static uint32_t pending_self = 0, pending_index = 0;
+  if (pending_self && (self != pending_self || index != pending_index)) {
+    const uint32_t values = Load32(pending_self + 64);
+    const uint32_t y = values + 16 * pending_index + 4;
+    const float was = LoadF(y);
+    if (was > 5.0f && was < 30.0f) {
+      StoreF(y, was + raise);
+      REXLOG_INFO("hoop height: arm {:.2f} -> {:.2f} ({:.1f} ft rim)", was, was + raise, 10.0f + raise / 1.335f);
+    }
+    pending_self = 0;
+  }
+  if (raise != 0.0f && std::strcmp(name, "StaticRig.Arm.t") == 0) {
+    pending_self = self;
+    pending_index = index;
+  }
+}
+
+float NbaHoopHeightFt() { return g_hoop_ft; }

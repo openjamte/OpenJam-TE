@@ -6,6 +6,7 @@
 
 #include "anim_probe.h"
 #include "body_scale.h"
+#include "game_tweaks.h"
 
 #include "guest_base.h"
 #include "host.h"
@@ -556,6 +557,7 @@ void NbaRigDefault(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5) {
     }
   }
   NbaBodyRecord(r3.u32, r4.u32, name);   // body-part scaling (F10 panel)
+  NbaHoopRigStore(r3.u32, r4.u32, name);   // rim height (F10 GAME page)
   static const bool on = NbaEnvOn("NBAJAM_RIG_DUMP");
   if (!on) return;
   static std::mutex lock;

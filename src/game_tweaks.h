@@ -15,3 +15,9 @@ void NbaTurboFindStep(int slot, int value);
 void NbaGameUi();
 // Load / save (from NbaSettingsTick); also starts the worker.
 void NbaGameSettings(bool save);
+
+// From the rig set-up hook (src/anim_probe.cpp NbaRigDefault), every default it stores: raises the
+// hoops' arm by the rim height setting (read from live_tweaks.ini as the game starts).
+#include <cstdint>
+void NbaHoopRigStore(uint32_t self, uint32_t index, const char* name);
+float NbaHoopHeightFt();
