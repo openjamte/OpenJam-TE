@@ -26,3 +26,8 @@ unsigned long long NbaGuestFrameCount();
 // the ImGui drawer both exist.
 void NbaTrackFrameRateInTitle(rex::ui::ImGuiDrawer* drawer,
                               rex::ui::Window* window);
+
+#include <rex/ppc/context.h>
+// Research: the game's Sleep calls (NBAJAM_SLEEP_LOG).
+void NbaSleepSeen(PPCRegister& r3, PPCRegister& r12);
+void NbaFrameStepSeen(PPCRegister& r29);

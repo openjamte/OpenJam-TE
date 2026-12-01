@@ -26,8 +26,13 @@
 #include <rex/logging.h>
 
 #include <algorithm>
+#include <cstring>
+#include <string>
+#include <mutex>
+#include <map>
 
 #include "host.h"
+#include "guest_base.h"
 
 #include <imgui.h>
 
@@ -107,4 +112,49 @@ void NbaTrackFrameRateInTitle(rex::ui::ImGuiDrawer* drawer,
   // A dialog adds itself to the drawer and is owned by it from then on; this
   // one is never closed, so it lives as long as the drawer does.
   new FrameRateTitle(drawer, window);
+}
+
+// Research: NBAJAM_SLEEP_LOG=1 - once a second, each caller of the game's Sleep (by return address)
+// with how many times it slept and for how long in all.
+void NbaSleepSeen(PPCRegister& r3, PPCRegister& r12) {
+  static const bool log = NbaEnvOn("NBAJAM_SLEEP_LOG");
+  if (!log) return;
+  static std::mutex m;
+  static std::map<uint32_t, std::pair<int, uint64_t>> calls;
+  static uint64_t last = NbaNowMs();
+  std::lock_guard<std::mutex> g(m);
+  auto& c = calls[r12.u32];
+  ++c.first;
+  c.second += r3.u32 == 0xFFFFFFFFu ? 0 : r3.u32;
+  if (NbaNowMs() - last >= 1000) {
+    last = NbaNowMs();
+    std::string out;
+    for (auto& [lr, v] : calls) out += fmt::format(" {:08X}:{}x/{}ms", lr, v.first, v.second);
+    REXLOG_INFO("sleeps:{}", out);
+    calls.clear();
+  }
+}
+
+// Research: NBAJAM_DT_LOG=1 - the effect system's running time (a double at this+920, advanced by
+// each frame's step) against the wall clock and the frame count, once a second.
+void NbaFrameStepSeen(PPCRegister& r29) {
+  static const bool log = NbaEnvOn("NBAJAM_DT_LOG");
+  if (!log) return;
+  uint64_t raw;
+  std::memcpy(&raw, reinterpret_cast<uint8_t*>(NbaGuestBase()) + r29.u32 + 920, 8);
+  raw = __builtin_bswap64(raw);
+  double t;
+  std::memcpy(&t, &raw, 8);
+  static double t0 = -1;
+  static uint64_t w0 = 0, calls = 0;
+  ++calls;
+  if (t0 < 0 || t < t0) { t0 = t; w0 = NbaNowMs(); calls = 0; return; }
+  const uint64_t w = NbaNowMs();
+  if (w - w0 >= 2000) {
+    REXLOG_INFO("frame step: game time +{:.3f} s over {:.3f} s of wall clock in {} updates ({:.5f} s each)", t - t0,
+                (w - w0) / 1000.0, calls, calls ? (t - t0) / calls : 0.0);
+    t0 = t;
+    w0 = w;
+    calls = 0;
+  }
 }

@@ -328,3 +328,24 @@ registers = ["r3", "r4", "r5", "r6", "r7"]
 address = 0x82552730
 name = "NbaFileReadSeen"
 registers = ["r3", "r4", "r5", "r6"]
+
+# Research (NBAJAM_SLEEP_LOG=1, src/window_title.cpp): who sleeps, how long, how often - for the
+# frame limiter. sub_82550F78 is SleepEx(r3 = ms, r4 = alertable); at +8 its caller's address is in
+# r12 (mflr r12). sub_8254ED78, one of its two wrappers, likewise at +8.
+[[midasm_hook]]
+address = 0x82550F80
+name = "NbaSleepSeen"
+registers = ["r3", "r12"]
+
+[[midasm_hook]]
+address = 0x8254ED80
+name = "NbaSleepSeen"
+registers = ["r3", "r12"]
+
+# Research (NBAJAM_DT_LOG=1, src/window_title.cpp): the effect system's per-frame update
+# sub_82281EF0(this, f1 = time step) adds the step to a double at this+920; just after, r29 = this.
+# Comparing that total with the wall clock tells a fixed step from a measured one.
+[[midasm_hook]]
+address = 0x82281F1C
+name = "NbaFrameStepSeen"
+registers = ["r29"]
