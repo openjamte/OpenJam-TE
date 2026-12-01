@@ -1,6 +1,6 @@
 // NBA JAM: On Fire Edition - the F10 panel's EFFECTS page: the game's particle effects (flaming
 // ball, fire trails, burning nets, ...) set off and held on at will, and extra ones (flaming
-// players, smoke, meteors, ...) added to the match.
+// players, smoke, power-up orbs, meteors, a boss court's light show, ...) added to the match.
 //
 // Effects are described by XML in rend_misc_big.ast (FX_COMMON_PARTICLES and one file per court):
 // each entity (the ball, "bounce1".."bounce4" - the players - the stanchions, the world) gets
@@ -18,14 +18,16 @@
 // Extra effects. The XML is read straight from the archive's text, element by element
 // (sub_82287B48), at every match load. When the reader reports the root element nothing after
 // it has been read, so the text is minified in place (comments and whitespace between tags:
-// ~6.8 KB of 16 KB) and the room that frees takes our entries, padded with spaces to the
-// original length. Their events are our own (OJ_...), so only the panel fires them.
+// 6868 bytes of 16194) and the room that frees takes our entries, padded with spaces to the
+// original length. Their events are our own (J...), so only the panel fires them.
 //
 // Limits found the hard way (each one crashes the match load, a call through an unbuilt
 // particle object):
 //   - a match holds a fixed number of effect instances: the fullcourt's 122 (97 common + 25 of
 //     the court's) took 20 more, not 24. Every entry in the shared player list is 4 instances,
-//     so extras go in each player's own list (PlayerEffects1..4) and the total is kept to 20.
+//     so extras go in each player's own list (PlayerEffects1..4). Dropping the shared list's six
+//     floor reflections (of the turbo and fire trails: 24 instances, 1663 bytes) makes room for
+//     24 more.
 //   - only some bones work as places: Hips, Neck, Head, LeftHand, RightHand, LeftFootEnd,
 //     RightFootEnd, LeftToeBase, RightToeBase, Trajectory (the floor under a player), Ball.
 //     Spine*, *UpLeg, *Arm are not.
@@ -35,7 +37,7 @@
 // NBAJAM_FX_LOG=1: every (object, event) the game triggers, once each.
 // NBAJAM_FX_PARSE_LOG=1: the effect XML as the game reads it (first 400 elements).
 // NBAJAM_FX_NO_EXTRAS=1: leave the XML alone.
-// NBAJAM_FX_TEST="ms|EVENT[|index];..." (tests): fire EVENT on the match's effect object.
+// NBAJAM_FX_TEST="ms|EVENT[|index];ms|SET key=value;..." (tests).
 
 #include "effects.h"
 
@@ -70,7 +72,10 @@ constexpr uint64_t kImageBase = 0x82000000ull;
 constexpr uint64_t kImageSize = 0xC50000ull;
 constexpr uint64_t kCodeBase = 0x82200000ull;
 constexpr int kPlayers = 4;
-constexpr int kBudget = 20;   // extra effect instances a match takes (see above)
+constexpr int kSlots = 20;            // extra effect instances a match takes (see above)
+constexpr int kReflectionSlots = 10;  // ... and more without the trails' floor reflections (24 freed; 30 in all is what's been tried in every mix)
+constexpr int kRoom = 6868 - 100;     // bytes for our XML (with a margin)
+constexpr int kReflectionRoom = 1663;
 
 uint8_t* Base() { return reinterpret_cast<uint8_t*>(NbaGuestBase()); }
 uint32_t Load32(uint32_t a) {
@@ -98,103 +103,285 @@ uint32_t Fnv1(const std::string& s) {
 // ---------------------------------------------------------------- what there is
 struct Place {
   const char* fx;
-  const char* bone;
+  const char* bone;   // null: LocWorld
 };
 
-// A player's look: held on while chosen (from the next match: it's added to the match).
+// Held on while ticked (added to the match as it loads).
 struct LookDef {
-  const char* key;     // in event names and settings
+  const char* key;     // two letters, in event names
   const char* label;
   std::vector<Place> places;
   const char* trail;   // the game's own trail event to go with it (free), or null
 };
 const LookDef kLooks[] = {
-    {"NONE", "None", {}, nullptr},
-    {"FLAMES", "Flames",
+    {"FL", "Flames",
      {{"fx_fire_shoe", "Head"}, {"fx_fire_shoe", "Hips"}, {"fx_fire_shoe", "LeftHand"}, {"fx_fire_shoe", "RightHand"}},
      "FIRETRAIL"},
-    {"BLUE", "Blue flames",
+    {"BF", "Blue flames",
      {{"fx_bluefire_shoe", "Head"}, {"fx_bluefire_shoe", "Hips"}, {"fx_bluefire_shoe", "LeftHand"},
       {"fx_bluefire_shoe", "RightHand"}},
      "TEAMFIRETRAIL"},
-    {"BURN", "Burning body",
-     {{"fx_fire_body", "Hips"}, {"fx_fire_body_shoulders", "Neck"}, {"fx_fire_body", "Head"}}, nullptr},
-    {"SMOKE", "Smoking", {{"fx_smoking_player", "Hips"}}, nullptr},
-    {"EMBERS", "Embers", {{"fx_embers", "Hips"}}, nullptr},
-    {"RED", "Red trail", {{"fx_turbo_red", "LeftToeBase"}, {"fx_turbo_red", "RightToeBase"}}, nullptr},
-    {"GREEN", "Green trail", {{"fx_turbo_green", "LeftToeBase"}, {"fx_turbo_green", "RightToeBase"}}, nullptr},
-    {"PURPLE", "Purple trail", {{"fx_turbo_purple", "LeftToeBase"}, {"fx_turbo_purple", "RightToeBase"}}, nullptr},
+    {"BB", "Burning body", {{"fx_fire_body", "Hips"}, {"fx_fire_body_shoulders", "Neck"}, {"fx_fire_body", "Head"}}, nullptr},
+    {"SM", "Smoking", {{"fx_smoking_player", "Hips"}}, nullptr},
+    {"EM", "Embers", {{"fx_embers", "Hips"}}, nullptr},
+    {"FT", "Floor fire trail (Wade)", {{"fx_fire_trail", "Trajectory"}}, nullptr},
+    {"BT", "Blue floor trail (Paul)", {{"fx_fire_trail_blue", "Trajectory"}}, nullptr},
+    {"RT", "Red trail", {{"fx_turbo_red", "LeftToeBase"}, {"fx_turbo_red", "RightToeBase"}}, nullptr},
+    {"GT", "Green trail", {{"fx_turbo_green", "LeftToeBase"}, {"fx_turbo_green", "RightToeBase"}}, nullptr},
+    {"PT", "Purple trail", {{"fx_turbo_purple", "LeftToeBase"}, {"fx_turbo_purple", "RightToeBase"}}, nullptr},
+    {"OQ", "Speed orb", {{"fx_powerup_quick", "Hips"}}, nullptr},
+    {"OP", "Power orb", {{"fx_powerup_power", "Hips"}}, nullptr},
+    {"OA", "Accuracy orb", {{"fx_powerup_accuracy", "Hips"}}, nullptr},
+    {"OR", "Rubber orb", {{"fx_powerup_rubber", "Hips"}}, nullptr},
+    {"OS", "Shrink orb", {{"fx_powerup_shrink", "Hips"}}, nullptr},
 };
 constexpr int kLookCount = int(sizeof(kLooks) / sizeof(kLooks[0]));
 
-// One-shot effects on a player (from the next match, once chosen).
+// One-shot effects (added to the match as it loads; a button fires one).
 struct BurstDef {
   const char* key;
   const char* label;
   Place place;
 };
 const BurstDef kBursts[] = {
-    {"METEOR", "Meteor", {"fx_meteor_impact", "Trajectory"}},
-    {"NOVA", "Fire ring", {"fx_nova_fire", "Trajectory"}},
-    {"TELEPORT", "Teleport", {"fx_magic_teleport_1", "Hips"}},
-    {"SPLASH", "Splash", {"fx_shove_splash_01", "Hips"}},
-    {"IMPACT", "Impact", {"fx_shove_reaction", "Hips"}},
-    {"GLASS", "Shatter", {"fx_glassbreak", "Head"}},
+    {"MT", "Meteor (Bird)", {"fx_meteor_impact", "Trajectory"}},
+    {"NV", "Fire ring (Dr J)", {"fx_nova_fire", "Trajectory"}},
+    {"TP", "Teleport (Magic)", {"fx_magic_teleport_1", "Hips"}},
+    {"IM", "Shove (Malone)", {"fx_shove_reaction", "Hips"}},
+    {"CH", "Chalk (LeBron)", {"fx_lebron_chalk", "Trajectory"}},
+    {"SP", "Splash", {"fx_shove_splash_01", "Hips"}},
+    {"GL", "Shatter", {"fx_glassbreak", "Head"}},
 };
 constexpr int kBurstCount = int(sizeof(kBursts) / sizeof(kBursts[0]));
 
-// Extras on the ball (from the next match).
-const BurstDef kBallExtras[] = {
-    {"SMOKE", "Smoke", {"fx_smoking_player", "Ball"}},
-    {"EMBERS", "Embers", {"fx_embers", "Ball"}},
-    {"METEOR", "Meteor (button)", {"fx_meteor_impact", "Ball"}},
+struct BallDef {
+  const char* key;
+  const char* label;
+  Place place;
+  bool continuous;
 };
-constexpr int kBallExtraCount = 3;
-constexpr int kBallMeteor = 2;   // the one-shot one
+const BallDef kBallExtras[] = {
+    {"SM", "Smoke", {"fx_smoking_player", "Ball"}, true},
+    {"EM", "Embers", {"fx_embers", "Ball"}, true},
+    {"PO", "Power orb", {"fx_powerup_power", "Ball"}, true},
+    {"MT", "Meteor", {"fx_meteor_impact", "Ball"}, false},
+};
+constexpr int kBallExtraCount = int(sizeof(kBallExtras) / sizeof(kBallExtras[0]));
+
+// A boss court's light show (lasers, fog, glares), on any court. Placed for the half court.
+struct ShowDef {
+  const char* label;
+  const char* name;   // fx_hc_<name>_glares / _fog / _laser
+};
+const ShowDef kShows[] = {
+    {"None", ""},         {"Jordan", "jordan"}, {"Bird", "bird"},   {"Magic", "magic"},
+    {"Dr J", "dr_j"},     {"Kobe", "kobe"},     {"Shaq", "shaq"},   {"LeBron", "james"},
+    {"Wade", "wade"},     {"Paul", "paul"},     {"Malone", "malone"}, {"Ming", "ming"},
+    {"21", "21"},         {"Domination", "dom"}, {"Elimination", "elim"},
+};
+constexpr int kShowCount = int(sizeof(kShows) / sizeof(kShows[0]));
 
 // ---------------------------------------------------------------- settings and state
-// The loadout: what goes into the next match.
-std::atomic<int> g_look[kPlayers];       // index into kLooks
+// Ticked: added to the next match, and shown (live) while ticked.
+std::atomic<int> g_looks[kPlayers];      // bits of kLooks
 std::atomic<int> g_bursts[kPlayers];     // bits of kBursts
 std::atomic<int> g_ball_extras{0};       // bits of kBallExtras
-// Live: what's held on.
+std::atomic<int> g_show{0};              // index into kShows
+std::atomic<bool> g_show_on{true};
+std::atomic<bool> g_no_reflections{false};
+// The game's own, live.
 std::atomic<int> g_ball{0};              // 0 normal, 1 flaming, 2 blue flames, 3 turbo glow
-std::atomic<bool> g_look_on[kPlayers];   // the player's look shown
-std::atomic<bool> g_shoes[kPlayers];     // the game's shoe fire (and HUD flame)
-std::atomic<int> g_trail[kPlayers];      // the game's trails: 0 none, 1 fire, 2 blue fire
+std::atomic<bool> g_shoes[kPlayers];     // shoe fire (and the name bar's)
+std::atomic<int> g_trail[kPlayers];      // 0 none, 1 fire, 2 blue fire
 
 std::mutex g_lock;
 uint32_t g_fx = 0;              // this match's effect object (learnt from the game's own triggers)
-bool g_match = false;           // a match's effects were read and the object is known
-struct Loaded {                 // what this match's XML got
-  int look[kPlayers] = {};
+bool g_match = false;           // in a match, the object known
+struct Choice {                 // what goes (or went) into a match
+  int looks[kPlayers] = {};
   int bursts[kPlayers] = {};
   int ball = 0;
-} g_loaded;
-// What has been fired, to fire only changes: the event id -> on.
-std::vector<std::pair<uint32_t, int>> g_sent_on;   // (event, index) currently on, sent by us
+  int show = 0;
+  bool no_reflections = false;
+} g_loaded;                     // this match's
+std::vector<std::pair<uint32_t, int>> g_sent_on;   // (event, index) on, as we sent them
 std::vector<std::pair<uint32_t, int>> g_oneshots;   // asked for from the panel
 bool g_resend = false;
 
-int LookCost(int look) { return int(kLooks[std::clamp(look, 0, kLookCount - 1)].places.size()); }
-int Cost(const int look[kPlayers], const int bursts[kPlayers], int ball) {
-  int n = 0;
-  for (int p = 0; p < kPlayers; ++p) {
-    n += LookCost(look[p]);
-    for (int b = 0; b < kBurstCount; ++b) n += (bursts[p] >> b) & 1;
-  }
-  for (int b = 0; b < kBallExtraCount; ++b) n += (ball >> b) & 1;
-  return n;
-}
-int WantedCost() {
-  int look[kPlayers], bursts[kPlayers];
-  for (int p = 0; p < kPlayers; ++p) { look[p] = g_look[p]; bursts[p] = g_bursts[p]; }
-  return Cost(look, bursts, g_ball_extras);
+Choice Wanted() {
+  Choice c;
+  for (int p = 0; p < kPlayers; ++p) { c.looks[p] = g_looks[p]; c.bursts[p] = g_bursts[p]; }
+  c.ball = g_ball_extras;
+  c.show = std::clamp(g_show.load(), 0, kShowCount - 1);
+  c.no_reflections = g_no_reflections;
+  return c;
 }
 
-std::string LookEvent(int p, int look) { return "OJ_P" + std::to_string(p + 1) + "_" + kLooks[look].key; }
-std::string BurstEvent(int p, int b) { return "OJ_P" + std::to_string(p + 1) + "_" + kBursts[b].key; }
-std::string BallEvent(int b) { return std::string("OJ_BALL_") + kBallExtras[b].key; }
+std::string LookEvent(int p, int i) { return "J" + std::to_string(p + 1) + kLooks[i].key; }
+std::string BurstEvent(int p, int i) { return "J" + std::to_string(p + 1) + "X" + kBursts[i].key; }
+std::string BallEvent(int i) { return std::string("JB") + kBallExtras[i].key; }
+const char* kShowEvent = "JSHOW";
+
+// ---------------------------------------------------------------- the XML
+std::string Entry(const std::string& event, bool continuous, const Place& at) {
+  std::string x = std::string("<particleEffect name=\"") + at.fx + "\"><trigger type=\"TURN_ON\"><event msg=\"" +
+                  event + (continuous ? "_ON" : "") + "\"/></trigger>";
+  if (continuous) x += "<trigger type=\"TURN_OFF\"><event msg=\"" + event + "_OFF\"/></trigger>";
+  x += at.bone ? std::string("<location type=\"LocBone\" name=\"") + at.bone + "\"/>" : "<location type=\"LocWorld\"/>";
+  return x + "</particleEffect>";
+}
+
+// Our XML for one list ("PlayerEffects1".."4", "BallEffects"); counts instances into *n.
+std::string ListXml(const Choice& c, const std::string& list, int* n) {
+  std::string x;
+  auto add = [&](const std::string& e, bool cont, const Place& at) { x += Entry(e, cont, at); ++*n; };
+  if (list == "BallEffects") {
+    for (int i = 0; i < kBallExtraCount; ++i)
+      if ((c.ball >> i) & 1) add(BallEvent(i), kBallExtras[i].continuous, kBallExtras[i].place);
+    return x;
+  }
+  if (list == "JShow") {
+    if (c.show > 0) {
+      static std::string names[kShowCount][3];
+      for (int k = 0; k < 3; ++k) {
+        static const char* part[3] = {"_glares", "_fog", "_laser"};
+        names[c.show][k] = std::string("fx_hc_") + kShows[c.show].name + part[k];
+        add(kShowEvent, true, Place{names[c.show][k].c_str(), nullptr});
+      }
+    }
+    return x;
+  }
+  const int p = list.back() - '1';
+  if (p < 0 || p >= kPlayers) return x;
+  for (int i = 0; i < kLookCount; ++i)
+    if ((c.looks[p] >> i) & 1)
+      for (const Place& at : kLooks[i].places) add(LookEvent(p, i), true, at);
+  for (int i = 0; i < kBurstCount; ++i)
+    if ((c.bursts[p] >> i) & 1) add(BurstEvent(p, i), false, kBursts[i].place);
+  return x;
+}
+
+const char* kLists[] = {"PlayerEffects1", "PlayerEffects2", "PlayerEffects3", "PlayerEffects4", "BallEffects", "JShow"};
+// The light show's list and its assignment to the world (as the court files do it).
+const char* kShowList = "<particleEffectList name=\"JShow\"></particleEffectList>";
+const char* kShowAssign = "<assign type=\"World\"><effectList value=\"JShow\"/></assign>";
+
+void Measure(const Choice& c, int* slots, int* bytes) {
+  *slots = 0;
+  *bytes = 0;
+  for (const char* l : kLists) *bytes += int(ListXml(c, l, slots).size());
+  if (c.show > 0) *bytes += int(std::strlen(kShowList) + std::strlen(kShowAssign));
+}
+int SlotLimit(const Choice& c) { return kSlots + (c.no_reflections ? kReflectionSlots : 0); }
+int ByteLimit(const Choice& c) { return kRoom + (c.no_reflections ? kReflectionRoom : 0); }
+bool Fits(const Choice& c) {
+  int s, b;
+  Measure(c, &s, &b);
+  return s <= SlotLimit(c) && b <= ByteLimit(c);
+}
+
+std::string Minify(const std::string& in) {
+  std::string out;
+  out.reserve(in.size());
+  size_t i = 0;
+  auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  while (i < in.size()) {
+    if (in.compare(i, 4, "<!--") == 0) {
+      const size_t e = in.find("-->", i + 4);
+      i = e == std::string::npos ? in.size() : e + 3;
+      continue;
+    }
+    if (space(in[i])) {
+      size_t j = i;
+      while (j < in.size() && space(in[j])) ++j;
+      const bool between_tags = !out.empty() && out.back() == '>' && j < in.size() && in[j] == '<';
+      if (!between_tags && !out.empty()) out += ' ';
+      i = j;
+      continue;
+    }
+    out += in[i++];
+  }
+  return out;
+}
+
+// Take the floor-reflection effects out of the shared player list.
+void DropReflections(std::string& m) {
+  const std::string open = "<particleEffectList name=\"CommonPlayerEffects\">";
+  size_t at = m.find(open);
+  if (at == std::string::npos) return;
+  size_t end = m.find("</particleEffectList>", at);
+  at += open.size();
+  while (at < end) {
+    const size_t s = m.find("<particleEffect ", at);
+    if (s == std::string::npos || s >= end) break;
+    const size_t e = m.find("</particleEffect>", s);
+    if (e == std::string::npos || e > end) break;
+    const size_t stop = e + std::strlen("</particleEffect>");
+    if (m.substr(s, stop - s).find("<reflection value=\"true\"/>") != std::string::npos) {
+      m.erase(s, stop - s);
+      end -= stop - s;
+      at = s;
+    } else {
+      at = stop;
+    }
+  }
+}
+
+bool AddTo(std::string& m, const std::string& list, const std::string& xml) {
+  if (xml.empty()) return true;
+  const std::string open = "<particleEffectList name=\"" + list + "\">";
+  const size_t at = m.find(open);
+  if (at == std::string::npos) return false;
+  m.insert(at + open.size(), xml);
+  return true;
+}
+
+// The root element of a particle XML was just reported; doc = its '<'.
+void Inject(uint32_t doc) {
+  static const std::string kEnd = "</particleSIM>";
+  std::string text;
+  for (uint32_t a = doc; a < doc + 0x20000; ++a) {
+    const char ch = char(Base()[a]);
+    if (ch == 0) break;
+    text += ch;
+    if (text.size() >= kEnd.size() && text.compare(text.size() - kEnd.size(), kEnd.size(), kEnd) == 0) break;
+  }
+  if (text.size() < kEnd.size() || text.compare(text.size() - kEnd.size(), kEnd.size(), kEnd) != 0) return;
+  if (text.find("value=\"ball\"") == std::string::npos || text.find("name=\"PlayerEffects1\"") == std::string::npos ||
+      text.find("\"J1") != std::string::npos)
+    return;   // not the common file (or already done)
+
+  Choice c = Wanted();
+  if (!Fits(c)) {   // (the panel doesn't allow it; to be sure)
+    REXLOG_WARN("fx: the effects chosen don't fit the match; none added");
+    c = Choice{};
+  }
+  std::string m = Minify(text);
+  if (c.no_reflections) DropReflections(m);
+  bool ok = m.compare(0, 13, "<particleSIM>") == 0;
+  if (ok && c.show > 0) {
+    const size_t a = m.find("<particleAssignment>");
+    const size_t e = m.find("</particleSIM>");
+    ok = a != std::string::npos && e != std::string::npos;
+    if (ok) {
+      m.insert(e, kShowList);
+      m.insert(a + std::strlen("<particleAssignment>"), kShowAssign);
+    }
+  }
+  int n = 0;
+  for (const char* l : kLists) ok = ok && AddTo(m, l, ListXml(c, l, &n));
+  if (!ok || m.size() > text.size()) {
+    REXLOG_WARN("fx: couldn't add the extra effects ({} bytes for {})", m.size(), text.size());
+    c = Choice{};
+  } else {
+    m.insert(m.size() - kEnd.size(), std::string(text.size() - m.size(), ' '));
+    std::memcpy(Base() + doc, m.data(), m.size());
+    REXLOG_INFO("fx: {} extra effect(s) added to the match{}", n,
+                c.no_reflections ? " (trail reflections taken out)" : "");
+  }
+  std::lock_guard<std::mutex> g(g_lock);
+  g_loaded = c;
+}
 
 // ---------------------------------------------------------------- the effect object
 std::vector<uint32_t> TableOf(uint32_t fx) {
@@ -235,144 +422,60 @@ bool Fire(PPCContext& ctx, uint32_t fx, uint32_t h, int index) {
   return true;
 }
 
-// ---------------------------------------------------------------- the XML
-std::string Entry(const std::string& event, bool continuous, const Place& at) {
-  std::string x = std::string("<particleEffect name=\"") + at.fx + "\"><trigger type=\"TURN_ON\"><event msg=\"" +
-                  event + (continuous ? "_ON" : "") + "\"/></trigger>";
-  if (continuous) x += "<trigger type=\"TURN_OFF\"><event msg=\"" + event + "_OFF\"/></trigger>";
-  return x + "<location type=\"LocBone\" name=\"" + at.bone + "\"/></particleEffect>";
-}
-
-std::string Minify(const std::string& in) {
-  std::string out;
-  out.reserve(in.size());
-  size_t i = 0;
-  auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
-  while (i < in.size()) {
-    if (in.compare(i, 4, "<!--") == 0) {
-      const size_t e = in.find("-->", i + 4);
-      i = e == std::string::npos ? in.size() : e + 3;
-      continue;
-    }
-    if (space(in[i])) {
-      size_t j = i;
-      while (j < in.size() && space(in[j])) ++j;
-      const bool between_tags = !out.empty() && out.back() == '>' && j < in.size() && in[j] == '<';
-      if (!between_tags && !out.empty()) out += ' ';
-      i = j;
-      continue;
-    }
-    out += in[i++];
-  }
-  return out;
-}
-
-bool AddTo(std::string& m, const std::string& list, const std::string& xml) {
-  if (xml.empty()) return true;
-  const std::string open = "<particleEffectList name=\"" + list + "\">";
-  const size_t at = m.find(open);
-  if (at == std::string::npos) return false;
-  m.insert(at + open.size(), xml);
-  return true;
-}
-
-// The root element of a particle XML was just reported; doc = its '<'.
-void Inject(uint32_t doc) {
-  static const std::string kEnd = "</particleSIM>";
-  std::string text;
-  for (uint32_t a = doc; a < doc + 0x20000; ++a) {
-    const char c = char(Base()[a]);
-    if (c == 0) break;
-    text += c;
-    if (text.size() >= kEnd.size() && text.compare(text.size() - kEnd.size(), kEnd.size(), kEnd) == 0) break;
-  }
-  if (text.size() < kEnd.size() || text.compare(text.size() - kEnd.size(), kEnd.size(), kEnd) != 0) return;
-  if (text.find("value=\"ball\"") == std::string::npos || text.find("name=\"PlayerEffects1\"") == std::string::npos ||
-      text.find("OJ_") != std::string::npos)
-    return;   // not the common file (or already done)
-
-  Loaded l;
-  for (int p = 0; p < kPlayers; ++p) {
-    l.look[p] = std::clamp(g_look[p].load(), 0, kLookCount - 1);
-    l.bursts[p] = g_bursts[p];
-  }
-  l.ball = g_ball_extras;
-  if (Cost(l.look, l.bursts, l.ball) > kBudget) {   // (the panel doesn't allow it; to be sure)
-    l = Loaded{};
-    REXLOG_WARN("fx: the effects chosen are over the match's budget; none added");
-  }
-  std::string m = Minify(text);
-  bool ok = m.compare(0, 13, "<particleSIM>") == 0;
-  for (int p = 0; p < kPlayers && ok; ++p) {
-    std::string x;
-    for (const Place& at : kLooks[l.look[p]].places) x += Entry(LookEvent(p, l.look[p]), true, at);
-    for (int b = 0; b < kBurstCount; ++b)
-      if ((l.bursts[p] >> b) & 1) x += Entry(BurstEvent(p, b), false, kBursts[b].place);
-    ok = AddTo(m, "PlayerEffects" + std::to_string(p + 1), x);
-  }
-  std::string x;
-  for (int b = 0; b < kBallExtraCount; ++b)
-    if ((l.ball >> b) & 1) x += Entry(BallEvent(b), b != kBallMeteor, kBallExtras[b].place);
-  ok = ok && AddTo(m, "BallEffects", x);
-  if (!ok || m.size() > text.size()) {
-    REXLOG_WARN("fx: couldn't add the extra effects ({} bytes for {})", m.size(), text.size());
-    l = Loaded{};
-  } else {
-    m.insert(m.size() - kEnd.size(), std::string(text.size() - m.size(), ' '));
-    std::memcpy(Base() + doc, m.data(), m.size());
-    REXLOG_INFO("fx: {} extra effect(s) added to the match", Cost(l.look, l.bursts, l.ball));
-  }
-  std::lock_guard<std::mutex> g(g_lock);
-  g_loaded = l;
-}
-
 // ---------------------------------------------------------------- holding effects on
-// The game's events we hold against: its "off" for something the panel has on.
 struct Held {
   uint32_t off;
-  int index;
+  int index;   // -1: any
 };
 std::vector<Held> HeldOffs() {
   std::vector<Held> v;
   static const uint32_t ball_off[4] = {0, Fnv1("BALL_FIRE_OFF"), Fnv1("BALL_TEAMFIRE_OFF"), Fnv1("TURBO_BALL_OFF")};
+  static const uint32_t shoes_off = Fnv1("PLAYER_FIRE_OFF"), fire_off = Fnv1("FIRETRAIL_OFF"),
+                        blue_off = Fnv1("TEAMFIRETRAIL_OFF");
   const int ball = g_ball;
   if (ball > 0 && ball < 4) v.push_back({ball_off[ball], -1});
   for (int p = 0; p < kPlayers; ++p) {
-    if (g_shoes[p]) v.push_back({Fnv1("PLAYER_FIRE_OFF"), p});
-    if (g_trail[p] == 1) v.push_back({Fnv1("FIRETRAIL_OFF"), p});
-    if (g_trail[p] == 2) v.push_back({Fnv1("TEAMFIRETRAIL_OFF"), p});
+    if (g_shoes[p]) v.push_back({shoes_off, p});
+    if (g_trail[p] == 1) v.push_back({fire_off, p});
+    if (g_trail[p] == 2) v.push_back({blue_off, p});
   }
   return v;
 }
 
-// Everything that should be on now: (event name without _ON/_OFF, index).
-std::vector<std::pair<std::string, int>> WantedOn(const Loaded& l) {
+// What should be on now (event name without _ON/_OFF, index); what we turn on and off at all.
+std::vector<std::pair<std::string, int>> WantedOn(const Choice& l) {
   std::vector<std::pair<std::string, int>> v;
   static const char* ball[4] = {nullptr, "BALL_FIRE", "BALL_TEAMFIRE", "TURBO_BALL"};
   if (g_ball > 0 && g_ball < 4) v.push_back({ball[g_ball], 0});
-  for (int b = 0; b < kBallExtraCount; ++b)
-    if (b != kBallMeteor && ((l.ball >> b) & 1)) v.push_back({BallEvent(b), 0});
+  const int bx = l.ball & g_ball_extras;
+  for (int i = 0; i < kBallExtraCount; ++i)
+    if (kBallExtras[i].continuous && ((bx >> i) & 1)) v.push_back({BallEvent(i), 0});
+  if (l.show > 0 && l.show == g_show && g_show_on) v.push_back({kShowEvent, 0});
   for (int p = 0; p < kPlayers; ++p) {
     if (g_shoes[p]) v.push_back({"PLAYER_FIRE", p});
+    const int looks = l.looks[p] & g_looks[p];
     int trail = g_trail[p];
-    if (g_look_on[p] && l.look[p] && kLooks[l.look[p]].trail && !trail)
-      v.push_back({kLooks[l.look[p]].trail, p});
+    for (int i = 0; i < kLookCount; ++i) {
+      if (!((looks >> i) & 1)) continue;
+      v.push_back({LookEvent(p, i), 0});
+      if (kLooks[i].trail && !trail) trail = std::string(kLooks[i].trail) == "FIRETRAIL" ? 1 : 2;
+    }
     if (trail == 1) v.push_back({"FIRETRAIL", p});
     if (trail == 2) v.push_back({"TEAMFIRETRAIL", p});
-    if (g_look_on[p] && l.look[p]) v.push_back({LookEvent(p, l.look[p]), 0});
   }
   return v;
 }
-// The events whose on/off we manage (to turn off what's no longer wanted).
-std::vector<std::pair<std::string, int>> Managed(const Loaded& l) {
+std::vector<std::pair<std::string, int>> Managed(const Choice& l) {
   std::vector<std::pair<std::string, int>> v = {{"BALL_FIRE", 0}, {"BALL_TEAMFIRE", 0}, {"TURBO_BALL", 0}};
-  for (int b = 0; b < kBallExtraCount; ++b)
-    if (b != kBallMeteor && ((l.ball >> b) & 1)) v.push_back({BallEvent(b), 0});
+  for (int i = 0; i < kBallExtraCount; ++i)
+    if (kBallExtras[i].continuous && ((l.ball >> i) & 1)) v.push_back({BallEvent(i), 0});
+  if (l.show > 0) v.push_back({kShowEvent, 0});
   for (int p = 0; p < kPlayers; ++p) {
     v.push_back({"PLAYER_FIRE", p});
     v.push_back({"FIRETRAIL", p});
     v.push_back({"TEAMFIRETRAIL", p});
-    if (l.look[p]) v.push_back({LookEvent(p, l.look[p]), 0});
+    for (int i = 0; i < kLookCount; ++i)
+      if ((l.looks[p] >> i) & 1) v.push_back({LookEvent(p, i), 0});
   }
   return v;
 }
@@ -404,7 +507,6 @@ void LoadPlan() {
 }
 
 void TestStep(PPCContext& ctx, uint32_t fx) {
-  LoadPlan();
   if (g_plan_at >= g_plan.size() || NbaNowMs() - g_plan_start < g_plan[g_plan_at].at) return;
   const std::string step = g_plan[g_plan_at++].event;
   std::string ev = step;
@@ -414,24 +516,23 @@ void TestStep(PPCContext& ctx, uint32_t fx) {
     ev = step.substr(0, bar);
     index = std::atoi(step.c_str() + bar + 1);
   }
-  // "SET name=value" steps change the panel's settings (tests of the page's own logic).
-  if (ev.rfind("SET ", 0) == 0) {
+  if (ev.rfind("SET ", 0) == 0) {   // "SET key=value": the panel's settings (keys as in the ini)
     const std::string kv = ev.substr(4);
     const size_t eq = kv.find('=');
     const std::string k = kv.substr(0, eq);
     const int v = std::atoi(kv.c_str() + eq + 1);
+    const int p = (k.size() > 1 ? k.back() - '1' : 0) & 3;
     if (k == "ball") g_ball = v;
-    if (k.rfind("look", 0) == 0) g_look[std::atoi(k.c_str() + 4) % kPlayers] = v;
-    if (k.rfind("on", 0) == 0) g_look_on[std::atoi(k.c_str() + 2) % kPlayers] = v != 0;
-    if (k.rfind("shoes", 0) == 0) g_shoes[std::atoi(k.c_str() + 5) % kPlayers] = v != 0;
-    if (k.rfind("trail", 0) == 0) g_trail[std::atoi(k.c_str() + 5) % kPlayers] = v;
-    if (k.rfind("bursts", 0) == 0) g_bursts[std::atoi(k.c_str() + 6) % kPlayers] = v;
-    if (k == "ballx") g_ball_extras = v;
+    if (k == "show_on") g_show_on = v != 0;
+    if (k.rfind("looks", 0) == 0) g_looks[p] = v;
+    if (k.rfind("shoes", 0) == 0) g_shoes[p] = v != 0;
+    if (k.rfind("trail", 0) == 0) g_trail[p] = v;
     REXLOG_INFO("fx test: set {} = {}", k, v);
     return;
   }
   const bool ok = fx && Fire(ctx, fx, Fnv1(ev), index);
-  REXLOG_INFO("fx test: {} index {} {}", ev, index, ok ? "fired" : "not in this match");
+  REXLOG_INFO("fx test: {} index {} {} (the match has {} events)", ev, index, ok ? "fired" : "not in this match",
+              TableOf(fx).size());
 }
 
 }  // namespace
@@ -443,17 +544,14 @@ void NbaFxTrigger(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPCRegister
   static const bool log = NbaEnvOn("NBAJAM_FX_LOG");
   const uint32_t fx = r3.u32, h = r4.u32;
   const int index = int(r5.u32 & 0xFFFF);
+  static const uint32_t nis_end = Fnv1("NIS_END");
   {
     std::lock_guard<std::mutex> g(g_lock);
     if (fx != g_fx) {
       g_fx = fx;
       g_resend = true;
     }
-  }
-  static const uint32_t nis_end = Fnv1("NIS_END");
-  if (h == nis_end) {   // after a cut scene: put ours back
-    std::lock_guard<std::mutex> g(g_lock);
-    g_resend = true;
+    if (h == nis_end) g_resend = true;   // after a cut scene: put ours back
   }
   for (const Held& held : HeldOffs()) {
     if (h == held.off && (held.index < 0 || held.index == index)) {
@@ -500,13 +598,17 @@ void NbaFxPump(PPCRegister& r3) {
   LoadPlan();   // (test times count from the start)
   PPCContext& ctx = *reinterpret_cast<PPCContext*>(&r3);
   uint32_t fx;
-  Loaded l;
+  Choice l;
   {
     std::lock_guard<std::mutex> g(g_lock);
     fx = g_fx;
     l = g_loaded;
   }
-  if (!fx || !NbaStatEntry("PLAYER_TURBO_METER")) return;   // not in a match
+  if (!fx || !NbaStatEntry("PLAYER_TURBO_METER")) {   // not in a match
+    std::lock_guard<std::mutex> g(g_lock);
+    g_match = false;
+    return;
+  }
   TestStep(ctx, fx);
 
   std::vector<std::pair<uint32_t, int>> shots;
@@ -521,27 +623,26 @@ void NbaFxPump(PPCRegister& r3) {
   }
   for (const auto& [h, index] : shots) Fire(ctx, fx, h, index);
 
-  // On/off: fire what changed.
   static uint64_t last = 0;
   if (NbaNowMs() - last < 100 && !resend) return;
   last = NbaNowMs();
-  const auto want = WantedOn(l);
   std::vector<std::pair<uint32_t, int>> sent;
   {
     std::lock_guard<std::mutex> g(g_lock);
     sent = g_sent_on;
   }
+  auto in = [](const std::vector<std::pair<uint32_t, int>>& v, uint32_t h, int i) {
+    return std::find(v.begin(), v.end(), std::make_pair(h, i)) != v.end();
+  };
   std::vector<std::pair<uint32_t, int>> now;
-  for (const auto& [name, index] : want) {
+  for (const auto& [name, index] : WantedOn(l)) {
     const uint32_t on = Fnv1(name + "_ON");
     now.push_back({on, index});
-    if (std::find(sent.begin(), sent.end(), std::make_pair(on, index)) == sent.end()) Fire(ctx, fx, on, index);
+    if (!in(sent, on, index)) Fire(ctx, fx, on, index);
   }
   for (const auto& [name, index] : Managed(l)) {
     const uint32_t on = Fnv1(name + "_ON");
-    const bool was = std::find(sent.begin(), sent.end(), std::make_pair(on, index)) != sent.end();
-    const bool is = std::find(now.begin(), now.end(), std::make_pair(on, index)) != now.end();
-    if (was && !is) Fire(ctx, fx, Fnv1(name + "_OFF"), index);
+    if (in(sent, on, index) && !in(now, on, index)) Fire(ctx, fx, Fnv1(name + "_OFF"), index);
   }
   std::lock_guard<std::mutex> g(g_lock);
   g_sent_on = now;
@@ -549,22 +650,23 @@ void NbaFxPump(PPCRegister& r3) {
 
 // ---------------------------------------------------------------- settings and page
 void NbaFxSettings(bool save) {
-  int ball = g_ball, ballx = g_ball_extras;
+  int ball = g_ball, ballx = g_ball_extras, show = g_show, show_on = g_show_on ? 1 : 0,
+      norefl = g_no_reflections ? 1 : 0;
   NbaSettingI(save, "fx.ball", ball);
   NbaSettingI(save, "fx.ball_extras", ballx);
+  NbaSettingI(save, "fx.show", show);
+  NbaSettingI(save, "fx.show_on", show_on);
+  NbaSettingI(save, "fx.no_reflections", norefl);
   for (int p = 0; p < kPlayers; ++p) {
     const std::string k = "fx.p" + std::to_string(p + 1) + ".";
-    int look = g_look[p], bursts = g_bursts[p], on = g_look_on[p] ? 1 : 0, shoes = g_shoes[p] ? 1 : 0,
-        trail = g_trail[p];
-    NbaSettingI(save, k + "look", look);
+    int looks = g_looks[p], bursts = g_bursts[p], shoes = g_shoes[p] ? 1 : 0, trail = g_trail[p];
+    NbaSettingI(save, k + "looks", looks);
     NbaSettingI(save, k + "bursts", bursts);
-    NbaSettingI(save, k + "look_on", on);
     NbaSettingI(save, k + "shoes", shoes);
     NbaSettingI(save, k + "trail", trail);
     if (!save) {
-      g_look[p] = std::clamp(look, 0, kLookCount - 1);
+      g_looks[p] = looks & ((1 << kLookCount) - 1);
       g_bursts[p] = bursts & ((1 << kBurstCount) - 1);
-      g_look_on[p] = on != 0;
       g_shoes[p] = shoes != 0;
       g_trail[p] = std::clamp(trail, 0, 2);
     }
@@ -572,16 +674,34 @@ void NbaFxSettings(bool save) {
   if (!save) {
     g_ball = std::clamp(ball, 0, 3);
     g_ball_extras = ballx & ((1 << kBallExtraCount) - 1);
-    if (WantedCost() > kBudget) {   // (an edited file)
-      for (int p = 0; p < kPlayers; ++p) { g_look[p] = 0; g_bursts[p] = 0; }
+    g_show = std::clamp(show, 0, kShowCount - 1);
+    g_show_on = show_on != 0;
+    g_no_reflections = norefl != 0;
+    if (!Fits(Wanted())) {   // (an edited file)
+      for (int p = 0; p < kPlayers; ++p) { g_looks[p] = 0; g_bursts[p] = 0; }
       g_ball_extras = 0;
+      g_show = 0;
     }
   }
 }
 
+namespace {
+
+// Change one bit of an atomic set, if what's chosen then still fits.
+bool Toggle(std::atomic<int>& bits, int bit, bool on) {
+  const int was = bits;
+  bits = on ? was | (1 << bit) : was & ~(1 << bit);
+  if (on && !Fits(Wanted())) {
+    bits = was;
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
 void NbaFxUi() {
-  bool save = false;
-  Loaded l;
+  Choice l;
   bool match;
   {
     std::lock_guard<std::mutex> g(g_lock);
@@ -592,86 +712,128 @@ void NbaFxUi() {
     std::lock_guard<std::mutex> g(g_lock);
     g_oneshots.push_back({Fnv1(event), index});
   };
+  // A ticked box whose effect isn't in this match yet gets a "*".
+  auto pending = [&](bool want, bool loaded) {
+    if (match && want && !loaded) {
+      ImGui::SameLine(0, 2);
+      ImGui::TextDisabled("*");
+    }
+  };
   const float w = ImGui::GetFontSize() * 9;
+  std::string names[kPlayers];
+  for (int p = 0; p < kPlayers; ++p) {
+    names[p] = NbaPlayerSwapNameOf(p);
+    if (names[p].empty()) names[p] = std::string(p < 2 ? "Left " : "Right ") + std::to_string(p % 2 + 1);
+    if (names[p].size() > 10) names[p].resize(10);
+  }
 
   ImGui::SeparatorText("BALL");
   {
     int ball = g_ball;
-    const char* names[4] = {"Normal", "Flaming", "Blue flames", "Turbo glow"};
+    const char* modes[4] = {"Normal", "Flaming", "Blue flames", "Turbo glow"};
     ImGui::SetNextItemWidth(w);
-    if (ImGui::Combo("Ball##fxball", &ball, names, 4)) { g_ball = ball; save = true; }
-    for (int b = 0; b < kBallExtraCount; ++b) {
-      bool on = (g_ball_extras >> b) & 1;
+    if (ImGui::Combo("Ball##fxball", &ball, modes, 4)) g_ball = ball;
+    for (int i = 0; i < kBallExtraCount; ++i) {
+      bool on = (g_ball_extras >> i) & 1;
       ImGui::SameLine();
-      if (ImGui::Checkbox((std::string(kBallExtras[b].label) + "##fxbx" + std::to_string(b)).c_str(), &on)) {
-        const int was = g_ball_extras;
-        g_ball_extras = on ? was | (1 << b) : was & ~(1 << b);
-        if (WantedCost() > kBudget) g_ball_extras = was;
-        save = true;
+      if (ImGui::Checkbox((std::string(kBallExtras[i].label) + "##bx" + std::to_string(i)).c_str(), &on))
+        Toggle(g_ball_extras, i, on);
+      pending(on, (l.ball >> i) & 1);
+    }
+    for (int i = 0; i < kBallExtraCount; ++i)
+      if (!kBallExtras[i].continuous && match && ((l.ball >> i) & 1)) {
+        if (ImGui::Button((std::string(kBallExtras[i].label) + " on the ball").c_str())) shot(BallEvent(i), 0);
       }
-    }
-    if (match && ((l.ball >> kBallMeteor) & 1)) {
-      if (ImGui::Button("Meteor on the ball")) shot(BallEvent(kBallMeteor), 0);
-    }
   }
 
   ImGui::SeparatorText("PLAYERS");
-  const char* look_names[kLookCount];
-  for (int i = 0; i < kLookCount; ++i) look_names[i] = kLooks[i].label;
-  for (int p = 0; p < kPlayers; ++p) {
-    ImGui::PushID(p);
-    std::string who = NbaPlayerSwapNameOf(p);
-    if (who.empty()) who = std::string(p < 2 ? "Left" : "Right") + " player " + std::to_string(p % 2 + 1);
-    ImGui::TextUnformatted(who.c_str());
-    bool shoes = g_shoes[p];
-    if (ImGui::Checkbox("Shoe fire", &shoes)) { g_shoes[p] = shoes; save = true; }
-    ImGui::SameLine();
-    int trail = g_trail[p];
-    const char* trails[3] = {"No trail", "Fire trail", "Blue fire trail"};
-    ImGui::SetNextItemWidth(w);
-    if (ImGui::Combo("##trail", &trail, trails, 3)) { g_trail[p] = trail; save = true; }
-    int look = g_look[p];
-    ImGui::SetNextItemWidth(w);
-    if (ImGui::Combo("Look##look", &look, look_names, kLookCount)) {
-      const int was = g_look[p];
-      g_look[p] = look;
-      if (WantedCost() > kBudget) g_look[p] = was;
-      else g_look_on[p] = true;
-      save = true;
+  const ImGuiTableFlags tf = ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg;
+  if (ImGui::BeginTable("##fxgame", kPlayers + 1, tf)) {
+    ImGui::TableSetupColumn("");
+    for (int p = 0; p < kPlayers; ++p) ImGui::TableSetupColumn(names[p].c_str());
+    ImGui::TableHeadersRow();
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::TextUnformatted("Shoe fire");
+    for (int p = 0; p < kPlayers; ++p) {
+      ImGui::TableNextColumn();
+      bool on = g_shoes[p];
+      if (ImGui::Checkbox(("##shoes" + std::to_string(p)).c_str(), &on)) g_shoes[p] = on;
     }
-    ImGui::SameLine();
-    bool on = g_look_on[p];
-    if (ImGui::Checkbox("Show", &on)) { g_look_on[p] = on; save = true; }
-    if (match && l.look[p] != g_look[p]) {
-      ImGui::SameLine();
-      ImGui::TextDisabled(l.look[p] ? "(now: %s)" : "(next match)", kLooks[l.look[p]].label);
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::TextUnformatted("Trail");
+    for (int p = 0; p < kPlayers; ++p) {
+      ImGui::TableNextColumn();
+      int t = g_trail[p];
+      const char* trails[3] = {"-", "Fire", "Blue"};
+      ImGui::SetNextItemWidth(ImGui::GetFontSize() * 4.5f);
+      if (ImGui::Combo(("##trail" + std::to_string(p)).c_str(), &t, trails, 3)) g_trail[p] = t;
     }
-    // bursts: buttons for the ones in this match, choices for the next
-    bool any = false;
-    for (int b = 0; b < kBurstCount; ++b) {
-      if (!(match && ((l.bursts[p] >> b) & 1))) continue;
-      if (any) ImGui::SameLine();
-      any = true;
-      if (ImGui::Button(kBursts[b].label)) shot(BurstEvent(p, b), 0);
+    for (int i = 0; i < kLookCount; ++i) {
+      ImGui::TableNextRow();
+      ImGui::TableNextColumn();
+      ImGui::Text("%s (%d)", kLooks[i].label, int(kLooks[i].places.size()));
+      for (int p = 0; p < kPlayers; ++p) {
+        ImGui::TableNextColumn();
+        bool on = (g_looks[p] >> i) & 1;
+        if (ImGui::Checkbox(("##look" + std::to_string(p * 32 + i)).c_str(), &on)) Toggle(g_looks[p], i, on);
+        pending(on, (l.looks[p] >> i) & 1);
+      }
     }
-    if (ImGui::TreeNode("Bursts to have")) {
-      for (int b = 0; b < kBurstCount; ++b) {
-        bool have = (g_bursts[p] >> b) & 1;
-        if (b % 3) ImGui::SameLine();
-        if (ImGui::Checkbox(kBursts[b].label, &have)) {
-          const int was = g_bursts[p];
-          g_bursts[p] = have ? was | (1 << b) : was & ~(1 << b);
-          if (WantedCost() > kBudget) g_bursts[p] = was;
-          save = true;
+    for (int i = 0; i < kBurstCount; ++i) {
+      ImGui::TableNextRow();
+      ImGui::TableNextColumn();
+      ImGui::Text("%s (1)", kBursts[i].label);
+      for (int p = 0; p < kPlayers; ++p) {
+        ImGui::TableNextColumn();
+        bool on = (g_bursts[p] >> i) & 1;
+        if (ImGui::Checkbox(("##burst" + std::to_string(p * 32 + i)).c_str(), &on)) Toggle(g_bursts[p], i, on);
+        if (match && ((l.bursts[p] >> i) & 1)) {
+          ImGui::SameLine();
+          if (ImGui::SmallButton(("Go##go" + std::to_string(p * 32 + i)).c_str())) shot(BurstEvent(p, i), 0);
+        } else {
+          pending(on, false);
         }
       }
-      ImGui::TreePop();
     }
-    ImGui::PopID();
+    ImGui::EndTable();
   }
-  ImGui::TextDisabled("Looks and bursts are added as a match loads: %d of %d effect slots chosen.", WantedCost(),
-                      kBudget);
-  ImGui::TextDisabled("Changing them takes effect from the next match; Show and the rest are live.");
+  ImGui::TextDisabled("Shoe fire and trails are the game's own, any time. The rest are added as a match");
+  ImGui::TextDisabled("loads (* = from the next match); unticking one hides it at once.");
+
+  ImGui::SeparatorText("BOSS LIGHT SHOW");
+  {
+    const char* shows[kShowCount];
+    for (int i = 0; i < kShowCount; ++i) shows[i] = kShows[i].label;
+    int s = g_show;
+    ImGui::SetNextItemWidth(w);
+    if (ImGui::Combo("Court's lights (3)##show", &s, shows, kShowCount)) {
+      const int was = g_show;
+      g_show = s;
+      if (!Fits(Wanted())) g_show = was;
+    }
+    ImGui::SameLine();
+    bool on = g_show_on;
+    if (ImGui::Checkbox("On##showon", &on)) g_show_on = on;
+    pending(g_show > 0, l.show == g_show);
+  }
+
+  ImGui::SeparatorText("ROOM");
+  {
+    bool nr = g_no_reflections;
+    if (ImGui::Checkbox("More room: no turbo / fire trail reflections in the floor", &nr)) {
+      g_no_reflections = nr;
+      if (!nr && !Fits(Wanted())) {
+        g_no_reflections = true;   // the choices need it: take some off first
+      }
+    }
+    const Choice c = Wanted();
+    int s, b;
+    Measure(c, &s, &b);
+    ImGui::TextDisabled("Effects added: %d of %d slots, %d%% of the text room.", s, SlotLimit(c),
+                        100 * b / std::max(1, ByteLimit(c)));
+  }
 
   ImGui::SeparatorText("HOOPS");
   if (!match) ImGui::TextDisabled("In a match.");
@@ -688,5 +850,4 @@ void NbaFxUi() {
     if (ImGui::Button("Shatter the glass")) shot("GLASS_BREAK", side);
     ImGui::PopID();
   }
-  (void)save;   // (saved by the settings tick, NbaFxSettings)
 }
