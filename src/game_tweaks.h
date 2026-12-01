@@ -21,3 +21,5 @@ void NbaGameSettings(bool save);
 #include <cstdint>
 void NbaHoopRigStore(uint32_t self, uint32_t index, const char* name);
 float NbaHoopHeightFt();
+// The FUN page's animation: the ball drawn at size k (0 = back to the GAME page's ball size).
+void NbaBallAnimate(float k);

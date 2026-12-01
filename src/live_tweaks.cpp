@@ -189,8 +189,9 @@ bool IsPlayer(uint32_t obj, bool* reflection) {
 
 enum Style { kPulse, kWave, kWobble, kGrowPop, kStyles };
 // What the animation grows: heads of the chosen players; shoes and bodies of everyone.
-enum Target { kHeads, kShoes, kBodies, kHeadsShoes, kHeadsBodies, kTargets };
-const char* kTargetNames[kTargets] = {"Heads", "Shoes", "Bodies", "Heads and shoes", "Heads and bodies"};
+enum Target { kHeads, kShoes, kBodies, kHeadsShoes, kHeadsBodies, kBall, kHeadsBall, kTargets };
+const char* kTargetNames[kTargets] = {"Heads", "Shoes", "Bodies", "Heads and shoes", "Heads and bodies", "Ball",
+                                      "Heads and ball"};
 const char* kStyleNames[kStyles] = {"Pulse (together)", "Wave (one after another)",
                                     "Wobble (random)", "Grow and pop"};
 
@@ -273,6 +274,22 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
           StoreF32(p.obj + kHead, head_);
           p.sized = true;
         }
+    }
+    {   // NBAJAM_ANIM_TEST="ms|target|from|to|speed" (tests): start the panel's animation then
+      static const std::string spec = NbaEnv("NBAJAM_ANIM_TEST");
+      static const uint64_t t0 = NbaNowMs();
+      static bool started = false;
+      unsigned long long ms = 0;
+      int target = 0;
+      float lo = 1, hi = 1, speed = 1;
+      if (!started && !spec.empty() && std::sscanf(spec.c_str(), "%llu|%d|%f|%f|%f", &ms, &target, &lo, &hi, &speed) == 5 &&
+          NbaNowMs() - t0 >= ms && !players_.empty()) {
+        started = true;
+        target_ = std::clamp(target, 0, kTargets - 1);
+        lo_ = lo; hi_ = hi; speed_ = speed;
+        animating_ = true;
+        t_ = 0;
+      }
     }
     if (animating_) Animate(io.DeltaTime);
     NbaCameraInput(io);   // the free camera flies with the panel open or closed
@@ -607,6 +624,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
         for (Player& p : players_)
           if (Chosen(p)) StoreF32(p.obj + kHead, p.stock);
         NbaBodyAnimate(1.0f, 1.0f);
+        NbaBallAnimate(0.0f);
       } else if (!players_.empty()) {
         animating_ = true;
         t_ = 0;
@@ -616,7 +634,8 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
 
   void Animate(float dt) {
     t_ += dt;
-    const bool heads = target_ == kHeads || target_ == kHeadsShoes || target_ == kHeadsBodies;
+    const bool heads = target_ == kHeads || target_ == kHeadsShoes || target_ == kHeadsBodies || target_ == kHeadsBall;
+    const bool ball = target_ == kBall || target_ == kHeadsBall;
     const bool shoes = target_ == kShoes || target_ == kHeadsShoes;
     const bool bodies = target_ == kBodies || target_ == kHeadsBodies;
     {   // shoes and bodies: everyone together, on the first player's beat; kept to sane sizes
@@ -625,6 +644,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
       if (style_ == kGrowPop) x = x * x;
       const float v = lo_ + (hi_ - lo_) * x;
       NbaBodyAnimate(shoes ? std::clamp(v, 0.3f, 3.0f) : 1.0f, bodies ? std::clamp(v, 0.4f, 2.0f) : 1.0f);
+      NbaBallAnimate(ball ? std::clamp(v, 0.25f, 6.0f) : 0.0f);
     }
     if (!heads) return;
     std::vector<std::string> order;
@@ -676,6 +696,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
       {
         animating_ = false;
         NbaBodyAnimate(1.0f, 1.0f);
+        NbaBallAnimate(0.0f);
         for (Player& p : players_) StoreF32(p.obj + kHead, p.stock);
         head_ = 1.0f;
         heads_all_ = false;

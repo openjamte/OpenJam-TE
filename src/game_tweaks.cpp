@@ -363,8 +363,11 @@ bool BallStillThere(uint32_t a, const std::vector<uint8_t>& orig) {
   return true;
 }
 
+std::atomic<float> g_ball_anim{0.0f};   // the FUN page's animation (0 = not animating)
+
 void BallTick(bool new_match) {
-  const float want = g_ball_size.load();
+  const float anim = g_ball_anim.load();
+  const float want = anim > 0.0f ? anim : g_ball_size.load();
   std::lock_guard<std::mutex> g(g_ball_lock);
   static uint64_t looked = 0;
   if (want == 1.0f && g_ball_applied == 1.0f) return;   // nothing of ours anywhere
@@ -825,3 +828,15 @@ void NbaHoopRigStore(uint32_t self, uint32_t index, const char* name) {
 }
 
 float NbaHoopHeightFt() { return g_hoop_ft; }
+
+// The FUN page's animation: the ball at size k this frame (0 = back to the GAME page's size).
+void NbaBallAnimate(float k) {
+  g_ball_anim = k > 0.0f ? std::clamp(k, 0.25f, 6.0f) : 0.0f;
+  std::unique_lock<std::mutex> g(g_ball_lock, std::try_to_lock);   // (never wait on the render thread)
+  if (!g.owns_lock() || g_ball_meshes.empty()) return;              // the worker finds it, then keeps up
+  const float want = k > 0.0f ? g_ball_anim.load() : g_ball_size.load();
+  if (want != g_ball_applied) {
+    BallScale(want);
+    g_ball_applied = want;
+  }
+}
