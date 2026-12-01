@@ -808,6 +808,11 @@ void NbaBodyTick() {
         uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
         const uint32_t values = GetU(base + self + 64);
         std::vector<uint8_t> def(base + values, base + values + 16 * n);
+        for (unsigned i = 0; i < n; ++i)
+          REXLOG_INFO("rig find: default {} = {:.4f} {:.4f} {:.4f} {:.4f} ({:08X} {:08X} {:08X} {:08X})", i,
+                      GetF(base + values + 16 * i), GetF(base + values + 16 * i + 4), GetF(base + values + 16 * i + 8),
+                      GetF(base + values + 16 * i + 12), GetU(base + values + 16 * i), GetU(base + values + 16 * i + 4),
+                      GetU(base + values + 16 * i + 8), GetU(base + values + 16 * i + 12));
         int found = 0;
         for (uint64_t a = 0x40000000ull; a < 0xC0000000ull;) {
           MEMORY_BASIC_INFORMATION mi{};
@@ -818,7 +823,7 @@ void NbaBodyTick() {
               if (p == values) continue;
               unsigned same = 0;
               for (unsigned i = 0; i < n; ++i) same += std::memcmp(base + p + 16 * i, def.data() + 16 * i, 12) == 0;
-              if (same * 4 >= n * 3 && ++found <= 30) {
+              if (same * 2 >= n && ++found <= 30) {
                 std::string w;
                 for (unsigned i = 0; i < n; ++i) {
                   char b[40];
