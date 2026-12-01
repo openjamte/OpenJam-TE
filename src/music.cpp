@@ -15,12 +15,14 @@
 
 #include <atomic>
 #include <cstring>
+#include <string>
 
 #include <rex/logging.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/func.h>
 
 #include "guest_base.h"
+#include "host.h"
 
 namespace {
 
@@ -93,6 +95,26 @@ bool NbaMusicNowPlaying(int* playlist, int* number, int* count) {
 }
 
 void NbaMusicPump(PPCRegister& r3) {
+  {   // research: NBAJAM_MUSIC_LISTS=1 logs every playlist's song ids, and each change of song
+    static const bool on = NbaEnvOn("NBAJAM_MUSIC_LISTS");
+    static int last = -1;
+    List l;
+    if (on && Current(l)) {
+      const int now = l.playlist * 1000 + l.current % l.count;
+      if (now != last) {
+        last = now;
+        const uint32_t lists = Load32(l.controller + 8);
+        for (int p = 0; p < 3; ++p) {
+          const uint32_t e = lists + uint32_t(p) * 20, b = Load32(e), en = Load32(e + 4);
+          std::string ids;
+          for (uint32_t a = b; Plausible(b) && a < en && a < b + 4 * 64; a += 4) ids += " " + std::to_string(Load32(a));
+          REXLOG_INFO("music lists: playlist {} (now at {}):{}", p, Load32(e + 16), ids);
+        }
+        REXLOG_INFO("music lists: playing playlist {} song {} (id {})", l.playlist, l.current % l.count,
+                    Load32(l.begin + uint32_t(l.current % l.count) * 4));
+      }
+    }
+  }
   const int asked = g_asked.exchange(0);
   if (!asked) return;
   List l;
@@ -117,4 +139,14 @@ void NbaMusicPump(PPCRegister& r3) {
   int pl, n, c;
   if (NbaMusicNowPlaying(&pl, &n, &c))
     REXLOG_INFO("music: {} - playlist {} song {} of {}", asked == 1 ? "next" : "previous", pl, n, c);
+}
+
+// Research: every read through sub_82552730 (NBAJAM_READ_LOG=1), e.g. which pieces of
+// main_stream.mus the title screen plays.
+void NbaFileReadSeen(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPCRegister& r6) {
+  (void)r4;
+  static const bool on = NbaEnvOn("NBAJAM_READ_LOG");
+  static std::atomic<int> n{0};
+  if (!on || ++n > 20000) return;
+  REXLOG_INFO("read: file 0x{:08X} len 0x{:X} offset 0x{:X}", r3.u32, r5.u32, r6.u64);
 }

@@ -321,3 +321,10 @@ registers = ["r3", "r4", "r5", "r6", "r7"]
 address = 0x82287B48
 name = "NbaFxParse"
 registers = ["r3", "r4", "r5", "r6", "r7"]
+
+# Research: sub_82552730(r3 = file, r4 = buffer, r5 = length, r6 = offset), the game's file read.
+# NBAJAM_READ_LOG=1 logs each read (src/music.cpp), to see which parts of a file a screen uses.
+[[midasm_hook]]
+address = 0x82552730
+name = "NbaFileReadSeen"
+registers = ["r3", "r4", "r5", "r6"]

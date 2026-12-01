@@ -388,6 +388,43 @@ void BallTick(bool new_match) {
   }
 }
 
+// ---- research: NBAJAM_KEYS_FIND="ms|every_ms|keys file": which of many 8-byte keys (lines
+// "label hexhexhex...", 16 hex digits) are in guest memory, in one pass; logs the labels found.
+// Used to tell which piece of main_stream.mus the music is playing (its audio is in memory).
+void FindKeys(const std::string& spec) {
+  const size_t a = spec.find('|'), b = spec.find('|', a + 1);
+  if (a == std::string::npos || b == std::string::npos) return;
+  const uint64_t ms = std::strtoull(spec.c_str(), nullptr, 10), every = std::strtoull(spec.c_str() + a + 1, nullptr, 10);
+  std::map<uint64_t, std::string> keys;
+  {
+    FILE* f = std::fopen(spec.substr(b + 1).c_str(), "r");
+    if (!f) { REXLOG_WARN("find keys: no file"); return; }
+    char label[64], hex[64];
+    while (std::fscanf(f, "%63s %63s", label, hex) == 2) keys[std::strtoull(hex, nullptr, 16)] = label;
+    std::fclose(f);
+  }
+  const uint64_t t0 = NbaNowMs();
+  for (int round = 0; round < 20; ++round) {
+    while (NbaNowMs() - t0 < ms + round * every) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+    std::map<std::string, int> found;
+    for (const Region& r : Committed()) {
+      if (r.lo >= 0xC0000000u) continue;
+      for (uint64_t x = r.lo; x + 8 <= r.hi; x += 4) {
+        uint64_t v;
+        std::memcpy(&v, base + x, 8);
+        v = __builtin_bswap64(v);
+        auto it = keys.find(v);
+        if (it != keys.end()) ++found[it->second];
+      }
+    }
+    std::string list;
+    for (auto& [k, n] : found) list += " " + k;
+    REXLOG_INFO("find keys: round {} ({} s): {} found:{}", round, (NbaNowMs() - t0) / 1000, found.size(), list);
+    if (!every) break;
+  }
+}
+
 // ---- research: NBAJAM_FIND_BYTES="ms|hex bytes": every place in guest memory holding them.
 void FindBytes(const std::string& spec) {   // "ms|hex,hex,..." (several patterns)
   const size_t bar = spec.find('|');
@@ -488,6 +525,8 @@ void Start() {
         for (const auto& [a, o] : g_ball_meshes) REXLOG_INFO("ball test: mesh at 0x{:08X}", a);
         REXLOG_INFO("ball test: {} mesh copies scaled x{}", n, k);
       }).detach();
+    const std::string keys = NbaEnv("NBAJAM_KEYS_FIND");
+    if (!keys.empty()) std::thread(FindKeys, keys).detach();
     const std::string find = NbaEnv("NBAJAM_FIND_BYTES");
     if (!find.empty()) std::thread(FindBytes, find).detach();
   }

@@ -14,3 +14,4 @@ bool NbaMusicNowPlaying(int* playlist, int* number, int* count);
 
 // From the pad hook, on a game thread: carry out what was asked for.
 void NbaMusicPump(PPCRegister& r3);
+void NbaFileReadSeen(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPCRegister& r6);
