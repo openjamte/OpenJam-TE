@@ -23,6 +23,12 @@
 
 #include "window_title.h"
 
+#include <rex/logging.h>
+
+#include <algorithm>
+
+#include "host.h"
+
 #include <imgui.h>
 
 #include <atomic>
@@ -70,7 +76,21 @@ class FrameRateTitle : public rex::ui::ImGuiDialog {
 }  // namespace
 
 void NbaGuestFrame() {
-  g_guest_frames.fetch_add(1, std::memory_order_relaxed);
+  const uint64_t n = g_guest_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+  // NBAJAM_FPS_LOG=1: the game's frame rate once a second, with its slowest frame (ms).
+  static const bool log = NbaEnvOn("NBAJAM_FPS_LOG");
+  if (!log) return;
+  static uint64_t start = NbaNowMs(), last_ms = start, last_n = 0, prev = start, worst = 0;
+  const uint64_t now = NbaNowMs();
+  worst = std::max(worst, now - prev);
+  prev = now;
+  if (now - last_ms >= 1000) {
+    REXLOG_INFO("fps: {:.1f} (slowest frame {} ms) at {} s", double(n - last_n) * 1000.0 / double(now - last_ms), worst,
+                (now - start) / 1000);
+    last_ms = now;
+    last_n = n;
+    worst = 0;
+  }
 }
 
 unsigned long long NbaGuestFrameCount() {
