@@ -564,9 +564,15 @@ void Survey() {
   };
   std::vector<Slot> slots;
   std::set<int> taken;
+  // Players by their faces first; then, for any still unfound, by their bodies - a face from
+  // dlc_textures (OpenJam's DLC faces, put in by name at load) isn't the archive's picture, so
+  // its fingerprint never matches memory, while the body is the archive's. A body can be shared
+  // (look-alikes), so it only counts when the player's team and number are this match's.
+  for (int pass = 0; pass < 2; ++pass)
   for (size_t li = 0; li < loaded.size(); ++li) {
     const std::string& n = loaded[li].own;
-    if (!EndsWith(n, "_HEAD_DIF")) continue;
+    const int part = pass == 0 ? 0 : 1;      // pack item: 0 head, 1 body
+    if (!EndsWith(n, pass == 0 ? "_HEAD_DIF" : "_BODY_DIF")) continue;
     // whose face is it (a real roster player rather than a hidden copy, when there's a choice)
     // several roster entries can share a face (one player on two teams); the one this match
     // has - his team and number in a jersey record of the match - first, then a real roster
@@ -574,7 +580,8 @@ void Survey() {
     int who = -1, pack = 0, best = -1;
     for (size_t i = 0; i < g_index.size(); ++i)
       for (size_t k = 0; k < g_index[i].packs.size(); ++k) {
-        if (g_index[i].packs[k][0] != n) continue;
+        if (g_index[i].packs[k][size_t(part)] != n) continue;
+        if (pass == 1 && taken.count(int(i))) continue;   // (found by his face already)
         const Player& c = g_index[i];
         const int score = (c.extras.size() >= 6 && NbaJerseySlotOf(c.team, c.extras[5]) >= 0 ? 2 : 0) +
                           (c.extras.size() >= 6 && NbaJerseySlotByName(c.last, c.extras[5]) >= 0 ? 2 : 0) +
@@ -586,11 +593,12 @@ void Survey() {
         }
       }
     if (who < 0 || taken.count(who)) continue;
+    if (pass == 1 && best < 2) continue;      // a body alone: only with the match's team / number
     taken.insert(who);
     // home and away share the face: the pack whose uniform is the one loaded
     for (size_t k = 0; k < g_index[size_t(who)].packs.size(); ++k) {
       const std::string& uniform = g_index[size_t(who)].packs[k][3];
-      if (!uniform.empty() && g_index[size_t(who)].packs[k][0] == n && find(uniform) >= 0) {
+      if (!uniform.empty() && g_index[size_t(who)].packs[k][size_t(part)] == n && find(uniform) >= 0) {
         pack = int(k);
         break;
       }
