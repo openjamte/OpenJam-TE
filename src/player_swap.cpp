@@ -617,6 +617,46 @@ void Survey() {
     for (int k = 0; k < kKinds; ++k) s.tex[k] = find(TexOf(g_index[size_t(who)], pack, Kind(k)));
     slots.push_back(s);
   }
+  // The match's own record of who is in each of its four slots (roster row, from the jersey
+  // set-up): any slot the pictures above didn't find gets its player from there, with whatever
+  // of his textures are in memory (a swap writes those and the ratings; a picture not found -
+  // a DLC face - stays as it is). So every player on court can be changed.
+  for (int ms = 0; ms < 4; ++ms) {
+    const int row = NbaJerseyRowOf(ms);
+    if (row < 0) continue;
+    int who = -1;
+    for (size_t i = 0; i < g_index.size(); ++i)
+      if (g_index[i].id == row) who = int(i);
+    if (who < 0 || taken.count(who)) continue;
+    // already found by a picture? (its match slot isn't set yet: worked out as it will be, from
+    // his team and number, else his back name and number)
+    bool have = false;
+    for (const Slot& sl : slots) {
+      const Player& o = g_index[size_t(sl.original)];
+      const int num = o.extras.size() >= 6 ? o.extras[5] : -1;
+      int at = sl.stat_id;
+      if (at < 0 && num >= 0) at = NbaJerseySlotOf(o.team, num);
+      if (at < 0) at = NbaJerseySlotByName(o.last, num);
+      if (at == ms) have = true;
+    }
+    if (have) continue;
+    taken.insert(who);
+    Slot s;
+    s.original = who;
+    const Player& pl = g_index[size_t(who)];
+    const int home = NbaJerseyHomeOf(ms);
+    s.pack = pl.packs.size() > 1 && home >= 0 ? (home ? 1 : 0) : 0;   // packs: away, home
+    for (const Slot& old : g_slots)
+      if (old.original == who) {
+        s.shown = old.shown;
+        s.written = old.written;
+        s.kit_own = old.kit_own;
+      }
+    if (s.shown < 0) s.shown = who;
+    s.stat_id = ms;
+    for (int k = 0; k < kKinds; ++k) s.tex[k] = find(TexOf(pl, s.pack, Kind(k)));
+    slots.push_back(s);
+  }
   // Names by more of their pixels: the HUD's own copy of a name can differ in part from its
   // file (the one under P1 always does), while a copy left from the screens before the match
   // matches it exactly - so the samples alone can find only the copy that isn't drawn. Every
@@ -966,6 +1006,7 @@ int Next(const Slot& s, int step) {
   for (size_t tries = 0; tries < roster.size(); ++tries) {
     i = (i + step + int(roster.size())) % int(roster.size());
     const int cand = roster[size_t(i)];
+    if (cand == s.shown) continue;   // (round to him again: no one else here - try further)
     // only players whose face fits where this one's is (a half swap looks wrong)
     if (s.tex[kHead] >= 0 && cand != s.original) {
       const Loaded& head = g_loaded[size_t(s.tex[kHead])];
@@ -979,6 +1020,36 @@ int Next(const Slot& s, int step) {
     for (const Slot& o : g_slots)
       if (&o != &s && o.shown == cand) busy = true;
     if (!busy) return cand;
+  }
+  // Nobody free in that team (a two-man team, both on court): anyone in the game - every
+  // roster player but the hidden ones - so each of the four can always be changed.
+  {
+    std::vector<int> all;
+    for (size_t i = 0; i < g_index.size(); ++i)
+      if (g_index[i].team != 99 || int(i) == s.original) all.push_back(int(i));
+    // players whose face fits first; failing that anyone (the face then stays as it is - the
+    // writer leaves a picture that doesn't fit - and the rest changes)
+    for (int need_fit = 1; need_fit >= 0 && all.size() >= 2; --need_fit) {
+      auto it = std::find(all.begin(), all.end(), s.shown);
+      int j = it == all.end() ? 0 : int(it - all.begin());
+      for (size_t tries = 0; tries < all.size(); ++tries) {
+        j = (j + step + int(all.size())) % int(all.size());
+        const int cand = all[size_t(j)];
+        if (cand == s.shown) continue;
+        if (need_fit && s.tex[kHead] >= 0 && cand != s.original) {
+          const Loaded& head = g_loaded[size_t(s.tex[kHead])];
+          const std::string want = TexOf(g_index[size_t(cand)], s.pack, kHead);
+          bool fits = false;
+          for (const Print& pr : g_prints)
+            if (pr.name == want) fits = pr.length == head.layout.length && pr.shape == head.layout.shape;
+          if (!fits) continue;
+        }
+        bool busy = false;
+        for (const Slot& o : g_slots)
+          if (&o != &s && o.shown == cand) busy = true;
+        if (!busy) return cand;
+      }
+    }
   }
   return s.shown;
 }

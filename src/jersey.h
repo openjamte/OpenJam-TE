@@ -18,6 +18,8 @@ int NbaJerseySlotOf(int team, int number);
 int NbaJerseySlotByName(const std::string& last, int number);
 // the team (roster team id) the player in that slot plays for in this match, or -1
 int NbaJerseyTeamOf(int slot);
+// The roster row (player ID) the match put in that slot, or -1.
+int NbaJerseyRowOf(int slot);
 // 1 if the player in that slot is on the home side (wearing the home kit), 0 away, -1 unknown
 int NbaJerseyHomeOf(int slot);
 
