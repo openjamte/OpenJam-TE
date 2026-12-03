@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 
 #include <rex/logging.h>
@@ -22,6 +23,17 @@
 namespace {
 
 std::map<std::string, std::string> g_values;   // panel thread only
+
+// The game's Settings screen asks from its own thread: requests wait here for the panel's frame,
+// and it reads a copy of the values.
+std::mutex g_shared_lock;
+std::vector<std::pair<std::string, std::string>> g_requests;
+std::map<std::string, std::string> g_snapshot;
+
+void Publish() {
+  std::lock_guard<std::mutex> g(g_shared_lock);
+  g_snapshot = g_values;
+}
 
 std::filesystem::path File() {
   wchar_t exe[MAX_PATH] = {};
@@ -95,15 +107,48 @@ void NbaSettingB(bool save, const std::string& key, bool& v) {
   v = i != 0;
 }
 
+void NbaSettingsRequest(const std::vector<std::pair<std::string, std::string>>& values) {
+  std::lock_guard<std::mutex> g(g_shared_lock);
+  g_requests.insert(g_requests.end(), values.begin(), values.end());
+}
+
+std::map<std::string, std::string> NbaSettingsSnapshot() {
+  std::lock_guard<std::mutex> g(g_shared_lock);
+  std::map<std::string, std::string> out = g_snapshot;
+  for (const auto& [k, v] : g_requests) {
+    if (v.empty()) out.erase(k); else out[k] = v;
+  }
+  return out;
+}
+
 void NbaSettingsTick() {
   static bool loaded = false;
   static std::string written;
   static uint64_t last = 0;
+  if (loaded) {   // the game's Settings screen asked for something: in, through every part
+    std::vector<std::pair<std::string, std::string>> asked;
+    {
+      std::lock_guard<std::mutex> g(g_shared_lock);
+      asked.swap(g_requests);
+    }
+    if (!asked.empty()) {
+      RunAll(true);
+      for (const auto& [k, v] : asked) {
+        if (v.empty()) g_values.erase(k); else g_values[k] = v;
+      }
+      RunAll(false);
+      RunAll(true);
+      Publish();
+      if (last != ~0ull) last = 0;   // saved on this frame
+    }
+  }
   if (!loaded) {
     loaded = true;
     if (NbaEnvOn("NBAJAM_NO_SETTINGS")) {   // tests: start from the defaults, write nothing
       written = "-";
       last = ~0ull;
+      RunAll(true);   // the defaults, for the game's Settings screen to show
+      Publish();
       return;
     }
     Load();
@@ -112,6 +157,7 @@ void NbaSettingsTick() {
     RunAll(true);
     written = Serialise();   // what's there now counts as saved
     last = NbaNowMs();
+    Publish();
     return;
   }
   if (last == ~0ull) return;
@@ -119,6 +165,7 @@ void NbaSettingsTick() {
   if (now - last < 2000) return;
   last = now;
   RunAll(true);
+  Publish();
   const std::string text = Serialise();
   if (text == written) return;
   const std::filesystem::path tmp = File().string() + ".tmp";

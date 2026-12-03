@@ -1,4 +1,6 @@
-// NBA JAM: On Fire Edition - a Video tab in the game's own Settings screen
+// NBA JAM: On Fire Edition - Video and Match tabs in the game's own Settings screen
+//
+// (Match, tab 9, works exactly as Video does below; its rows are src/match_settings.cpp.)
 //
 // Options > Settings is one screen with a row of tabs - Gameplay, Privileges
 // and Audio from the main menu - and it holds no settings of its own. It asks
@@ -53,11 +55,14 @@
 #include <rex/system/xmemory.h>
 
 #include "guest_base.h"
+#include "match_settings.h"
 #include "video_settings.h"
 
 namespace {
 
 constexpr uint32_t kVideoTab = 8;
+constexpr uint32_t kMatchTab = 9;   // the F10 panel's match options (src/match_settings.cpp)
+constexpr uint32_t kMatchFirstId = 0x7200;
 constexpr uint32_t kAudioTab = 4;
 constexpr uint32_t kFirstId = 0x7100;
 
@@ -136,64 +141,101 @@ bool IsVideoRow(uint32_t id) {
   return id >= kFirstId && id < kFirstId + NbaVideoRows().size();
 }
 
+bool IsMatchRow(uint32_t id) {
+  return id >= kMatchFirstId && id < kMatchFirstId + NbaMatchRowCount();
+}
+
+bool OurTab(uint32_t tab) { return tab == kVideoTab || tab == kMatchTab; }
+
+// A row of either tab, by id.
+struct AnyRow {
+  std::string name;
+  std::vector<std::string> choices;
+  int at = 0;
+};
+
+AnyRow RowOf(uint32_t id) {
+  if (IsMatchRow(id)) {
+    const NbaMatchRow m = NbaMatchRows()[id - kMatchFirstId];
+    return {m.name, m.choices, m.at};
+  }
+  const NbaVideoRow v = NbaVideoRows()[id - kFirstId];
+  return {v.name, v.choices, v.at};
+}
+
 }  // namespace
 
 void NbaVideoTabList(PPCRegister& r1, PPCRegister& r25) {
   const uint32_t list = r1.u32 + 96;
   const uint32_t n = r25.u32;
-  if (n < 2 || n > 3) return;   // a single tab is a screen of its own
+  // In a match (the pause menu's Options > Settings) the list is Audio alone; from the main menu
+  // Gameplay, Privileges and Audio. Either way Video and Match go on the end.
+  if (n < 1 || n > 3) return;
   bool audio = false;
   for (uint32_t i = 0; i < n; ++i) {
     audio = audio || Load32(list + 4 * i) == kAudioTab;
   }
   if (!audio) return;
-  const uint32_t v = __builtin_bswap32(kVideoTab);
+  // two more on the end (the list has room: the function's frame keeps 96-167 free)
+  const uint32_t v = __builtin_bswap32(kVideoTab), m = __builtin_bswap32(kMatchTab);
   std::memcpy(Base() + list + 4 * n, &v, 4);
-  r25.u64 = n + 1;
+  std::memcpy(Base() + list + 4 * (n + 1), &m, 4);
+  r25.u64 = n + 2;
 }
 
 void NbaVideoTabNameKey(PPCRegister& r5, PPCRegister& r28) {
-  if (r28.u32 == kVideoTab) r5.u64 = Load32(kTabNameKeys + 4 * kAudioTab);
+  if (OurTab(r28.u32)) r5.u64 = Load32(kTabNameKeys + 4 * kAudioTab);
 }
 
 void NbaVideoTabName(PPCRegister& r6, PPCRegister& r28) {
   if (r28.u32 == kVideoTab) r6.u64 = Text("VIDEO");
+  if (r28.u32 == kMatchTab) r6.u64 = Text("MATCH");
 }
 
 void NbaVideoTabMessage(PPCRegister& r6, PPCRegister& r28) {
   if (r28.u32 == kVideoTab) {
     r6.u64 = Text("Output resolution, render scale and refresh rate apply after restart.");
   }
+  if (r28.u32 == kMatchTab) {
+    r6.u64 = Text("Match options (more on F10). Rim height: after a restart.");
+  }
 }
 
 void NbaVideoTabNoDescription(PPCRegister& r27, PPCRegister& r28) {
-  if (r28.u32 == kVideoTab) r27.u64 = 0;
+  if (OurTab(r28.u32)) r27.u64 = 0;
 }
 
 void NbaVideoTabRows(PPCRegister& r3, PPCRegister& r29, PPCRegister& r31) {
-  if (r29.u32 != kVideoTab) return;
+  if (!OurTab(r29.u32)) return;
   PPCContext& ctx = Context(r3);
   const uint32_t out = r31.u32;
-  const auto rows = NbaVideoRows();
-  for (uint32_t i = 0; i < rows.size(); ++i) {
-    Virtual(ctx, out, kSetInt, i, Text("id"), kFirstId + i);
+  const bool match = r29.u32 == kMatchTab;
+  std::vector<std::string> names;
+  if (match) {
+    for (const auto& m : NbaMatchRows()) names.push_back(m.name);
+  } else {
+    for (const auto& v : NbaVideoRows()) names.push_back(v.name);
+  }
+  const uint32_t first = match ? kMatchFirstId : kFirstId;
+  for (uint32_t i = 0; i < names.size(); ++i) {
+    Virtual(ctx, out, kSetInt, i, Text("id"), first + i);
     Virtual(ctx, out, kSetInt, i, Text("control"), 0);
-    Virtual(ctx, out, kSetString, i, Text("name"), Text(rows[i].name));
+    Virtual(ctx, out, kSetString, i, Text("name"), Text(names[i]));
     Virtual(ctx, out, kSetBool, i, Text("canedit"), 1);
   }
 }
 
 bool NbaVideoTabRowCount(PPCRegister& r3, PPCRegister& r4) {
-  if (r4.u32 != kVideoTab) return false;
-  r3.u64 = NbaVideoRows().size();
+  if (!OurTab(r4.u32)) return false;
+  r3.u64 = r4.u32 == kMatchTab ? NbaMatchRowCount() : NbaVideoRows().size();
   return true;
 }
 
 bool NbaVideoTabChoices(PPCRegister& r3, PPCRegister& r4, PPCRegister& r6) {
-  if (!IsVideoRow(r4.u32)) return false;
+  if (!IsVideoRow(r4.u32) && !IsMatchRow(r4.u32)) return false;
   PPCContext& ctx = Context(r3);
   const uint32_t out = r6.u32;
-  const NbaVideoRow row = NbaVideoRows()[r4.u32 - kFirstId];
+  const AnyRow row = RowOf(r4.u32);
   Virtual(ctx, out, kSetCount, row.choices.size());
   for (uint32_t i = 0; i < row.choices.size(); ++i) {
     Virtual(ctx, out, kSetText, i, Text(row.choices[i]));
@@ -202,24 +244,27 @@ bool NbaVideoTabChoices(PPCRegister& r3, PPCRegister& r4, PPCRegister& r6) {
 }
 
 bool NbaVideoTabValue(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5) {
-  if (!IsVideoRow(r4.u32)) return false;
+  if (!IsVideoRow(r4.u32) && !IsMatchRow(r4.u32)) return false;
   PPCContext& ctx = Context(r3);
   const uint32_t out = r5.u32;
-  Virtual(ctx, out, kSetInt, uint32_t(NbaVideoRows()[r4.u32 - kFirstId].at));
+  Virtual(ctx, out, kSetInt, uint32_t(RowOf(r4.u32).at));
   return true;
 }
 
 bool NbaVideoTabChange(PPCRegister& r3, PPCRegister& r4, PPCRegister& r6) {
-  if (!IsVideoRow(r4.u32)) return false;
+  if (!IsVideoRow(r4.u32) && !IsMatchRow(r4.u32)) return false;
   PPCContext& ctx = Context(r3);
-  const int row = int(r4.u32 - kFirstId);
   const int at = int(Virtual(ctx, r6.u32, kGetInt));
-  NbaVideoSet(row, at);
+  if (IsMatchRow(r4.u32)) {
+    NbaMatchSet(int(r4.u32 - kMatchFirstId), at);
+  } else {
+    NbaVideoSet(int(r4.u32 - kFirstId), at);
+  }
   return true;
 }
 
 bool NbaVideoTabReset(PPCRegister& r4) {
-  if (r4.u32 != kVideoTab) return false;
-  NbaVideoReset();
+  if (!OurTab(r4.u32)) return false;
+  if (r4.u32 == kMatchTab) NbaMatchReset(); else NbaVideoReset();
   return true;
 }

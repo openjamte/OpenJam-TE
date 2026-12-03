@@ -6,7 +6,10 @@
 
 #pragma once
 
+#include <map>
 #include <string>
+#include <utility>
+#include <vector>
 
 // Called from the panel's draw, every frame: loads once, then saves what changed.
 void NbaSettingsTick();
@@ -16,6 +19,12 @@ void NbaSettingsTick();
 void NbaSettingF(bool save, const std::string& key, float& v);
 void NbaSettingI(bool save, const std::string& key, int& v);
 void NbaSettingB(bool save, const std::string& key, bool& v);
+
+// From any thread (the game's own Settings screen): set keys to values ("" removes the key, so
+// the part uses its own default), applied on the panel's next frame as if the file had said so.
+void NbaSettingsRequest(const std::vector<std::pair<std::string, std::string>>& values);
+// From any thread: every key's value as last saved, with requests not yet applied on top.
+std::map<std::string, std::string> NbaSettingsSnapshot();
 
 // Forget every key starting with prefix (before saving a group whose members come and go).
 void NbaSettingsErase(const std::string& prefix);
