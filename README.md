@@ -132,6 +132,15 @@
 - **BACK + d-pad left / right**: previous / next music track.
 - **BACK + d-pad up / down** and **BACK + LB / RB**: the player swap (same as RB).
 
+### Demo mode
+
+- Every feature in turn, with a caption for each: made for showing TE off in a video.
+- **F8** starts and stops it (or **Start the demo** on the F10 panel's Fun page).
+  - Start it before a match. Then start a match: the demo begins when the match does.
+- It runs about 3 minutes. When it ends, or you press F8, your own settings come back.
+- **Change it:** `demo_script.txt` beside the game (written the first time the demo runs) has its order, timings and captions.
+- **Record it:** set `NBAJAM_AUDIO_RECORD=<file>` and the game writes its sound to that file. Record the window at the same time, and `tools/cut_demo.py` makes the full video, a clip per caption, and YouTube chapters.
+
 ### Sound
 
 - **Classic announcer**

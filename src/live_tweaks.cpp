@@ -33,6 +33,7 @@
 #include "scripted_input.h"
 #include "mod_picker.h"
 #include "body_scale.h"
+#include "demo_mode.h"
 
 #include "guest_base.h"
 
@@ -197,6 +198,7 @@ const char* kStyleNames[kStyles] = {"Pulse (together)", "Wave (one after another
                                     "Wobble (random)", "Grow and pop"};
 
 std::atomic<bool> g_overlay_open{false};
+std::atomic<int> g_show_page{-2};   // asked for by the demo: a page, -1 closed, -2 nothing
 
 // The front end's look (the mod picker's palette): dark navy plates, orange for what's chosen.
 constexpr ImU32 kOrange = IM_COL32(255, 162, 60, 255);
@@ -258,6 +260,10 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
  protected:
   void OnDraw(ImGuiIO& io) override {
     if (ImGui::IsKeyPressed(ImGuiKey_F10, false)) open_ = !open_;
+    if (const int want = g_show_page.exchange(-2); want != -2) {
+      open_ = want >= 0;
+      if (want >= 0) page_ = want % kPages;
+    }
     {   // NBAJAM_OVERLAY_PAGE=n (tests): open on that page at start-up
       static const std::string want = NbaEnv("NBAJAM_OVERLAY_PAGE");
       static bool done = false;
@@ -276,6 +282,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     Collect();
     if (g_reset_asked.exchange(false)) DoResetAll();   // tests (NBAJAM_MUSIC_TEST ms:reset)
     NbaSettingsTick();
+    NbaDemoTick(io);
     NbaPlayerSwapStart();
     NbaMemWatchStart();
     if (heads_all_ && head_ != 1.0f && !animating_) {
@@ -709,6 +716,9 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
 
   // The panel itself: text size, and back to where it starts.
   void Panel() {
+    ImGui::SeparatorText("DEMO");
+    if (ImGui::Button(NbaDemoRunning() ? "Stop the demo (F8)" : "Start the demo (F8)")) NbaDemoToggle();
+    ImGui::TextDisabled("Every feature in turn, with captions (demo_script.txt beside the game).");
     ImGui::SeparatorText("THIS PANEL");
     static const char* sizes[kTextSizes] = {"Small", "Normal", "Large", "Huge"};
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7);
@@ -823,6 +833,7 @@ void NbaLiveTweaksCreate(rex::ui::ImGuiDrawer* drawer) {
 }
 
 bool NbaOverlayWantsPad() { return g_overlay_open.load(); }
+void NbaOverlayShow(int page) { g_show_page = page; }
 
 void NbaOverlayResetAll() { g_reset_asked = true; }
 

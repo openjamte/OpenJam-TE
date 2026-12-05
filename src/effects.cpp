@@ -731,6 +731,11 @@ bool Toggle(std::atomic<int>& bits, int bit, bool on) {
 
 }  // namespace
 
+void NbaFxShoot(const std::string& event, int index) {
+  std::lock_guard<std::mutex> g(g_lock);
+  g_oneshots.push_back({Fnv1(event), index});
+}
+
 void NbaFxUi() {
   Choice l;
   bool match;

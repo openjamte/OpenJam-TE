@@ -26,6 +26,9 @@ void NbaSettingsRequest(const std::vector<std::pair<std::string, std::string>>& 
 // From any thread: every key's value as last saved, with requests not yet applied on top.
 std::map<std::string, std::string> NbaSettingsSnapshot();
 
+// While held (the demo), nothing is written to the file; requests still go in.
+void NbaSettingsHold(bool hold);
+
 // Forget every key starting with prefix (before saving a group whose members come and go).
 void NbaSettingsErase(const std::string& prefix);
 

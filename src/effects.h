@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <string>
+
 #include <rex/ppc/context.h>
 
 // Hook at sub_822819F0's entry: an effect event is triggered on an entity's effect object.
@@ -14,3 +16,5 @@ void NbaFxParse(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPCRegister& 
 // The EFFECTS page, and its settings (from NbaSettingsTick).
 void NbaFxUi();
 void NbaFxSettings(bool save);
+// Fire an effect event by name (the game's, e.g. GLASS_BREAK, or the panel's own); from any thread.
+void NbaFxShoot(const std::string& event, int index);

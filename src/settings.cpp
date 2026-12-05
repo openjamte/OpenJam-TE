@@ -1,6 +1,8 @@
 // NBA JAM: On Fire Edition - the F10 panel's settings, kept between runs. See settings.h.
 
 #include "settings.h"
+
+#include <atomic>
 #include "effects.h"
 #include "player_swap.h"
 #include "game_tweaks.h"
@@ -121,6 +123,9 @@ std::map<std::string, std::string> NbaSettingsSnapshot() {
   return out;
 }
 
+std::atomic<bool> g_hold{false};
+void NbaSettingsHold(bool hold) { g_hold = hold; }
+
 void NbaSettingsTick() {
   static bool loaded = false;
   static std::string written;
@@ -160,7 +165,7 @@ void NbaSettingsTick() {
     Publish();
     return;
   }
-  if (last == ~0ull) return;
+  if (last == ~0ull || g_hold) return;
   const uint64_t now = NbaNowMs();
   if (now - last < 2000) return;
   last = now;

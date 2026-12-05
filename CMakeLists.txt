@@ -59,6 +59,7 @@ set(NBAJAMOFE_SOURCES
     src/video_settings.cpp
     src/video_tab.cpp
     src/match_settings.cpp
+    src/demo_mode.cpp
     src/music.cpp
     src/settings.cpp
     src/sound_packs.cpp
