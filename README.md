@@ -7,6 +7,12 @@ an in-game tweaks panel, more match options in the game's own menus, swapping pl
 of a match, and a companion editor for new teams, your own music and the classic 1993 arcade heads
 and announcer.
 
+> [!WARNING]
+> **TE is buggy, and some of it can break the game. That's part of the fun.** It changes a running
+> game it was never designed for: players can glitch, a match can crash, and some combinations of
+> settings do strange things. Save often. If something goes badly wrong, use **Reset everything** on
+> the F10 panel's Fun page, or delete `live_tweaks.ini` beside the game to start afresh.
+
 You need your own copy of the game. Installing, mods, video settings, saves and Linux are all as in
 OpenJam: see the **[OpenJam README](README_OPENJAM.md)**.
 
@@ -23,7 +29,7 @@ next time.
 
 | Page | What's on it |
 |---|---|
-| **Camera** | The game's camera, a free camera you fly with the sticks, behind your player, first person from the player's eyes, and 12 set views (rims, overhead, sidelines, isometric, baselines). A dunk cam that cuts in for dunks, in 4 styles. Field of view, vibration, pause while in camera mode. |
+| **Camera** | The game's camera, a free camera you fly with the sticks, behind your player, first person from the player's eyes, and 12 set views (rims, overhead, sidelines, isometric, baselines). A dunk cam that cuts in for dunks, in 4 styles. Field of view, vibration, pause while in camera mode. First person and behind-the-player aren't perfect yet: expect odd angles and the camera passing through players. |
 | **Body** | Body parts scaled per player or for everyone: feet, hands, forearms, arms, legs, neck, chest, the whole player. Head size per player or for everyone. |
 | **Player** | The live player swap (below), and each player's ten ratings and height, live. |
 | **Game** | Rim height (8-12 ft, from the next start), ball size, unlimited turbo per side, comeback assist (off, the game's, stronger) and the match's rules changed live, such as how many baskets in a row set a player on fire. |
