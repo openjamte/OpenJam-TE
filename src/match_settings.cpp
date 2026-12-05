@@ -91,6 +91,53 @@ const std::vector<Row>& Rows() {
       r.push_back(fire);
     }
     r.push_back({"Vibration", {{"Off", {{"camera.vibration", "0"}}}, {"On", {{"camera.vibration", "1"}}}}, 1});
+
+    // Bodies, for everyone (the F10 BODY page sets them part by part and per player).
+    auto scale = [&](const char* name, std::vector<const char*> keys, std::vector<std::pair<const char*, const char*>> steps,
+                     int stock) {
+      Row row{name, {}, stock};
+      for (const auto& [label, v] : steps) {
+        KeyValues set;
+        for (const char* k : keys) set.push_back({k, v});
+        row.choices.push_back({label, set});
+      }
+      r.push_back(row);
+    };
+    scale("Player size", {"body.whole_player"},
+          {{"Small", "0.75"}, {"Normal", "1"}, {"Big", "1.25"}, {"Giant", "1.5"}}, 1);
+    scale("Big feet", {"body.big_feet"}, {{"Normal", "1"}, {"Big", "1.5"}, {"Huge", "2"}, {"Clown", "3"}}, 0);
+    scale("Hands", {"body.hands"}, {{"Small", "0.6"}, {"Normal", "1"}, {"Big", "1.6"}, {"Huge", "2.5"}}, 1);
+    scale("Arms", {"body.upper_arms", "body.forearms"},
+          {{"Thin", "0.7"}, {"Normal", "1"}, {"Big", "1.4"}, {"Huge", "1.8"}}, 1);
+    scale("Legs", {"body.thighs", "body.shins"}, {{"Short", "0.8"}, {"Normal", "1"}, {"Long", "1.2"}}, 1);
+    scale("Big head cheat size", {"heads.big_head_cheat"},
+          {{"Game's own", "1.6"}, {"Bigger", "2.5"}, {"Enormous", "4"}}, 0);
+
+    // Effects (the F10 EFFECTS page has the rest: per-player looks and one-shots).
+    r.push_back({"Ball look",
+                 {{"Normal", {{"fx.ball", "0"}}},
+                  {"Flaming", {{"fx.ball", "1"}}},
+                  {"Blue flames", {{"fx.ball", "2"}}},
+                  {"Turbo glow", {{"fx.ball", "3"}}}},
+                 0});
+    scale("Shoe fire", {"fx.p1.shoes", "fx.p2.shoes", "fx.p3.shoes", "fx.p4.shoes"}, {{"Off", "0"}, {"Everyone", "1"}}, 0);
+    scale("Floor trails", {"fx.p1.trail", "fx.p2.trail", "fx.p3.trail", "fx.p4.trail"},
+          {{"Off", "0"}, {"Fire", "1"}, {"Blue fire", "2"}}, 0);
+    {
+      Row show{"Boss light show", {{"Off", {{"fx.show", "0"}}}}, 0};
+      const char* bosses[] = {"Jordan", "Bird", "Magic", "Dr J", "Kobe", "Shaq", "LeBron", "Wade",
+                              "Paul", "Malone", "Ming", "21", "Domination", "Elimination"};
+      for (int i = 0; i < 14; ++i)
+        show.choices.push_back({bosses[i], {{"fx.show", std::to_string(i + 1)}, {"fx.show_on", "1"}}});
+      r.push_back(show);
+    }
+    r.push_back({"Ticked one-shot effects",
+                 {{"By hand (F10)", {{"fx.repeat", "0"}}},
+                  {"Every 0.5 s", {{"fx.repeat", "1"}}},
+                  {"Every second", {{"fx.repeat", "2"}}},
+                  {"Every 2 s", {{"fx.repeat", "3"}}},
+                  {"Every 5 s", {{"fx.repeat", "4"}}}},
+                 2});
     return r;
   }();
   return rows;

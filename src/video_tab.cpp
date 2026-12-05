@@ -44,6 +44,8 @@
 #include "video_tab.h"
 
 #include <cstring>
+#include <set>
+#include <string>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -64,6 +66,7 @@ constexpr uint32_t kVideoTab = 8;
 constexpr uint32_t kMatchTab = 9;   // the F10 panel's match options (src/match_settings.cpp)
 constexpr uint32_t kMatchFirstId = 0x7200;
 constexpr uint32_t kAudioTab = 4;
+constexpr uint32_t kPrivilegesTab = 1;
 constexpr uint32_t kFirstId = 0x7100;
 
 // The module's layout, as generated/default/nbajam_ofe_pch.h has it: the
@@ -169,15 +172,31 @@ void NbaVideoTabList(PPCRegister& r1, PPCRegister& r25) {
   const uint32_t list = r1.u32 + 96;
   const uint32_t n = r25.u32;
   // In a match (the pause menu's Options > Settings) the list is Audio alone; from the main menu
-  // Gameplay, Privileges and Audio. Either way Video and Match go on the end.
+  // Gameplay, Privileges and Audio. Either way Video and Match go on the end. Before a match:
+  // 7 and 1 (see below).
   if (n < 1 || n > 3) return;
+  {   // which tabs each screen asks for, once each (the pre-match screen's differ)
+    static std::set<std::string> seen;
+    std::string s;
+    for (uint32_t i = 0; i < n; ++i) s += std::to_string(Load32(list + 4 * i)) + " ";
+    if (seen.insert(s).second) REXLOG_INFO("settings tabs: {}", s);
+  }
   bool audio = false;
   for (uint32_t i = 0; i < n; ++i) {
     audio = audio || Load32(list + 4 * i) == kAudioTab;
   }
-  if (!audio) return;
-  // two more on the end (the list has room: the function's frame keeps 96-167 free)
   const uint32_t v = __builtin_bswap32(kVideoTab), m = __builtin_bswap32(kMatchTab);
+  if (!audio) {
+    // The screen before a match (after the teams are chosen) asks for its Gameplay tab (7) and
+    // Privileges (1): Match goes on the end there too (Video has no business there).
+    bool privileges = false;
+    for (uint32_t i = 0; i < n; ++i) privileges = privileges || Load32(list + 4 * i) == kPrivilegesTab;
+    if (!privileges) return;
+    std::memcpy(Base() + list + 4 * n, &m, 4);
+    r25.u64 = n + 1;
+    return;
+  }
+  // two more on the end (the list has room: the function's frame keeps 96-167 free)
   std::memcpy(Base() + list + 4 * n, &v, 4);
   std::memcpy(Base() + list + 4 * (n + 1), &m, 4);
   r25.u64 = n + 2;
@@ -252,13 +271,15 @@ bool NbaVideoTabValue(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5) {
 }
 
 bool NbaVideoTabChange(PPCRegister& r3, PPCRegister& r4, PPCRegister& r6) {
-  if (!IsVideoRow(r4.u32) && !IsMatchRow(r4.u32)) return false;
+  // r4 is the guest's register: the call below can change it, so the row is read first.
+  const uint32_t id = r4.u32;
+  if (!IsVideoRow(id) && !IsMatchRow(id)) return false;
   PPCContext& ctx = Context(r3);
   const int at = int(Virtual(ctx, r6.u32, kGetInt));
-  if (IsMatchRow(r4.u32)) {
-    NbaMatchSet(int(r4.u32 - kMatchFirstId), at);
+  if (IsMatchRow(id)) {
+    NbaMatchSet(int(id - kMatchFirstId), at);
   } else {
-    NbaVideoSet(int(r4.u32 - kFirstId), at);
+    NbaVideoSet(int(id - kFirstId), at);
   }
   return true;
 }

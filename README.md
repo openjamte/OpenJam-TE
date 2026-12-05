@@ -54,6 +54,8 @@
   - **A**: choose
   - **B**: go back
 - **Your settings stay.** The panel saves them in `live_tweaks.ini` beside the game.
+- **With the mouse:** drag the panel to move it. Drag its edges or corner to resize it.
+  - **Fun** page › **This panel**: text size, and **Panel back to its place**.
 
 **The pages:**
 
@@ -81,6 +83,8 @@
 - **Effects**
   - The game's fire effects, at any time: flaming ball, players on fire, turbo and fire trails, bursts, burning nets, shattered glass
   - Extra effects that a match does not usually show: power-up orbs, floor trails, chalk, the boss courts' light shows
+  - One-shot effects on the ball or a player: shatter, fire ring, splash, teleport, meteor
+    - Tick them, then they go off by themselves (every second by default), or press **Go**.
 - **Fun**
   - Next / previous music track
   - Classic or original announcer
@@ -88,23 +92,19 @@
   - The Big Head cheat's size
   - **Reset everything**
 
-### Match tab in the game's Settings
+### MATCH tab in the game's own menus
 
-- **Where:** **Options › Settings › MATCH**, next to **VIDEO**.
-  - From the main menu.
-  - From the pause menu during a match.
+- **Where:**
+  - **Before a match:** the **PRIVILEGES** screen after you choose the teams, next to **GAMEPLAY** and **PRIVILEGES**.
+  - **Options › Settings › MATCH**, next to **VIDEO**, from the main menu.
+  - **The pause menu:** Options › Settings › MATCH.
 - **LT / RT** change tab.
 - **Options:**
-  - Camera
-  - Dunk camera
-  - Rim height
-  - Ball size
-  - Head size
-  - Unlimited turbo
-  - Comeback assist
-  - Baskets in a row to catch fire
-  - Vibration
-- The Match tab and the F10 panel use the same settings. A change in one shows in the other.
+  - **Match:** camera, dunk camera, rim height, ball size, head size, unlimited turbo, comeback assist, baskets in a row to catch fire, vibration
+  - **Bodies, for everyone:** player size, big feet, hands, arms, legs, Big Head cheat size
+  - **Effects:** ball look, shoe fire, floor trails, boss light show, how often ticked one-shot effects go off
+- The MATCH tab and the F10 panel use the same settings. A change in one shows in the other.
+- The F10 panel still has the finer controls: per-player sizes and effects, sliders, and the **Go** buttons.
 
 ### Live player swap
 
