@@ -362,7 +362,7 @@ leaves your machine.
 {repo}
 """
 
-REPO = "https://github.com/GTTeancum/OpenJam"   # TODO: the OpenJam TE repo
+REPO = "https://github.com/openjamte/OpenJam-TE"
 
 
 def show(folder, target, what):

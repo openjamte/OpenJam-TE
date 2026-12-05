@@ -27,7 +27,8 @@ Manager) is OpenJam's, described in the rest of this README.
   The face, body, uniform, jersey number and name, HUD name, ratings and
   height all change with them.
 - Classic arcade heads and the Tournament Edition announcer can be added
-  from your own MAME romsets, using the companion editor.
+  from your own MAME romsets, using the companion
+  [OpenJam TE Editor](https://github.com/openjamte/OpenJam-TE-Editor).
 
 Not affiliated with OpenJam's authors, EA, Midway, the NBA or Microsoft.
 
