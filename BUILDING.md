@@ -72,7 +72,7 @@ clang++ -std=c++23 -Isrc src/save_migration.cpp tests/save_migration_test.cpp `
 
 It covers full save packages and headers, profiles, achievements, retained
 originals, existing local progress, interrupted imports and copy failures.
-The player-facing migration procedure is in [README.md](README.md#saves-and-upgrades).
+The player-facing migration procedure is in [README_OPENJAM.md](README_OPENJAM.md#saves-and-upgrades).
 
 The controller regression harness uses SDL virtual gamepads confined to its own
 process. It opens no window and sends no host input. From the same developer
