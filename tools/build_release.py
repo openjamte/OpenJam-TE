@@ -433,6 +433,34 @@ def missing_from(shipped, hint):
     return bool(missing)
 
 
+def scrub_home(folder):
+    """The builder's home folder (C:/Users/<name>) out of the shipped programs.
+
+    The compiler writes source and symbol paths into them (log messages, the PDB's name). Each
+    is overwritten with a placeholder of the same length, so nothing else in the file moves:
+    they are only ever printed, never opened.
+    """
+    home = Path.home()
+    name = home.name
+    if len(name) < 3:
+        return
+    stand_in = ("builder" + "_" * len(name))[:len(name)]
+    olds = []
+    for text in {str(home), str(home).replace("\\", "/"), str(home).lower()}:
+        olds.append((text.encode("utf-8"), text.replace(name, stand_in).replace(name.lower(), stand_in).encode("utf-8")))
+        olds.append((text.encode("utf-16-le"), text.replace(name, stand_in).replace(name.lower(), stand_in).encode("utf-16-le")))
+    for path in sorted(folder.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in (".exe", ".dll", ".so", ""):
+            continue
+        data = path.read_bytes()
+        new = data
+        for old, rep in olds:
+            new = new.replace(old, rep)
+        if new != data:
+            path.write_bytes(new)
+            print("  %-32s builder's folder name taken out" % path.name)
+
+
 def windows(version):
     if missing_from(SHIPPED, "run the build and tools/build_manager.py first"):
         return 1
@@ -446,6 +474,7 @@ def windows(version):
         README.format(version=version, repo=REPO).replace("\n", "\r\n"),
         encoding="utf-8", newline="")
     show(folder, "README.txt", "instructions")
+    scrub_home(folder)
     write_file_checksums(folder, name)
 
     archive = OUT / (name + ".zip")

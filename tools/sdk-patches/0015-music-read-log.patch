@@ -1,0 +1,22 @@
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_io.cpp b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+index 3f1a852..246b085 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ /**
+  ******************************************************************************
+  * Xenia : Xbox 360 Emulator Research Project                                 *
+@@ -210,6 +211,12 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
+   }
+ 
+   if (XSUCCEEDED(result)) {
++    {   // research: NBAJAM_MUS_LOG=1 logs every read of a .mus file (offset, length)
++      static const bool mus_log = [] { const char* e = std::getenv("NBAJAM_MUS_LOG"); return e && *e == '1'; }();
++      if (mus_log && file->name().find(".mus") != std::string::npos)
++        REXLOG_INFO("musread: {} offset 0x{:X} len 0x{:X}", file->name(), (byte_offset_ptr && (int64_t)*byte_offset_ptr >= 0) ? (uint64_t)*byte_offset_ptr : file->position(),
++                    (uint32_t)buffer_length);
++    }
+     if (true || file->is_synchronous()) {
+       // Synchronous.
+       uint32_t bytes_read = 0;
