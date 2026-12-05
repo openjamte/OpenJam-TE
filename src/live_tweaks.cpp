@@ -243,6 +243,16 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     const float was = m;
     NbaSettingF(save, "heads.big_head_cheat", m);
     if (!save && m != was && m > 0.05f && m < 10.0f) StoreF32(kBigHeadMultiplier, m);
+    // Where the panel is and how big (in the 720-line layout, so it scales with the window)
+    NbaSettingF(save, "panel.x", panel_x_);
+    NbaSettingF(save, "panel.y", panel_y_);
+    NbaSettingF(save, "panel.w", panel_w_);
+    NbaSettingF(save, "panel.h", panel_h_);
+    NbaSettingI(save, "panel.text", text_size_);
+    if (!save) {
+      text_size_ = std::clamp(text_size_, 0, kTextSizes - 1);
+      place_panel_ = true;
+    }
   }
 
  protected:
@@ -308,16 +318,35 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     }
     if (!open_) return;
 
-    // Sized to the window: the front end is laid out for 720 lines.
-    const float s = std::max(1.0f, std::min(3.0f, io.DisplaySize.y / 720.0f));
+    // Sized to the window: the front end is laid out for 720 lines. The panel can be moved
+    // and resized with the mouse; where it is is kept in those 720-line units.
+    const float layout = std::max(1.0f, std::min(3.0f, io.DisplaySize.y / 720.0f));
+    const float s = layout * kTextScale[text_size_];
+    if (layout != placed_at_) {   // first time, or the window changed size
+      placed_at_ = layout;
+      place_panel_ = true;
+    }
     PushLook(s);
-    ImGui::SetNextWindowPos(ImVec2(28 * s, 70 * s), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(470 * s, 0), ImGuiCond_Always);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, io.DisplaySize.y - 140 * s));
+    if (place_panel_) {
+      const float vw = io.DisplaySize.x / layout, vh = io.DisplaySize.y / layout;
+      panel_w_ = std::clamp(panel_w_, 260.0f, vw);
+      panel_h_ = std::clamp(panel_h_, 160.0f, vh);
+      panel_x_ = std::clamp(panel_x_, 0.0f, vw - 60.0f);
+      panel_y_ = std::clamp(panel_y_, 0.0f, vh - 60.0f);
+      ImGui::SetNextWindowPos(ImVec2(panel_x_ * layout, panel_y_ * layout), ImGuiCond_Always);
+      ImGui::SetNextWindowSize(ImVec2(panel_w_ * layout, panel_h_ * layout), ImGuiCond_Always);
+      place_panel_ = false;
+    }
+    ImGui::SetNextWindowSizeConstraints(ImVec2(260 * layout, 160 * layout), io.DisplaySize);
     if (focus_) { ImGui::SetNextWindowFocus(); focus_ = false; }
-    const bool shown = ImGui::Begin("##livetweaks", nullptr,
-                                    ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                                        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
+    const bool shown = ImGui::Begin("##livetweaks", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse);
+    {   // dragged or resized with the mouse: kept
+      const ImVec2 at = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+      panel_x_ = at.x / layout;
+      panel_y_ = at.y / layout;
+      panel_w_ = size.x / layout;
+      panel_h_ = size.y / layout;
+    }
     if (shown) {
       Header(s);
       switch (page_) {
@@ -349,6 +378,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
           ImGui::SeparatorText("BIG HEAD CHEAT");
           BigHead();
 #endif
+          Panel();
           ResetAll();
       }
       Footer(s);
@@ -677,6 +707,25 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     }
   }
 
+  // The panel itself: text size, and back to where it starts.
+  void Panel() {
+    ImGui::SeparatorText("THIS PANEL");
+    static const char* sizes[kTextSizes] = {"Small", "Normal", "Large", "Huge"};
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7);
+    ImGui::Combo("Text size", &text_size_, sizes, kTextSizes);
+    ImGui::SameLine();
+    if (ImGui::Button("Panel back to its place")) ResetPanel();
+    ImGui::TextDisabled("Drag the panel to move it; drag its edges or corner to resize it.");
+  }
+  void ResetPanel() {
+    panel_x_ = 28.0f;
+    panel_y_ = 70.0f;
+    panel_w_ = 470.0f;
+    panel_h_ = 580.0f;
+    text_size_ = 1;
+    place_panel_ = true;
+  }
+
   // Everything in the panel back to how it starts: press twice (the first press asks).
   void ResetAll() {
     ImGui::SeparatorText("RESET");
@@ -734,6 +783,13 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
   uint16_t last_back_ = 0;
   bool back_spoilt_ = true;
   bool cursor_ = false;
+  // The panel's place and size (720-line units) and text size; see OnDraw.
+  static constexpr int kTextSizes = 4;
+  static constexpr float kTextScale[kTextSizes] = {0.85f, 1.0f, 1.2f, 1.45f};
+  float panel_x_ = 28.0f, panel_y_ = 70.0f, panel_w_ = 470.0f, panel_h_ = 580.0f;
+  int text_size_ = 1;
+  bool place_panel_ = true;
+  float placed_at_ = 0.0f;
   std::vector<Player> players_;
   std::mutex objects_lock_;
   float head_ = 1.0f;

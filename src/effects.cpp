@@ -196,6 +196,11 @@ std::atomic<int> g_ball_extras{0};       // bits of kBallExtras
 std::atomic<int> g_show{0};              // index into kShows
 std::atomic<bool> g_show_on{true};
 std::atomic<bool> g_no_reflections{false};
+// The ticked one-shots (bursts, the ball's) go off by themselves this often; 0: only by hand.
+constexpr int kRepeats = 5;
+const int kRepeatMs[kRepeats] = {0, 500, 1000, 2000, 5000};
+const char* kRepeatNames[kRepeats] = {"Off (Go buttons)", "Every 0.5 s", "Every second", "Every 2 s", "Every 5 s"};
+std::atomic<int> g_repeat{2};            // index into kRepeatMs
 // The game's own, live.
 std::atomic<int> g_ball{0};              // 0 normal, 1 flaming, 2 blue flames, 3 turbo glow
 std::atomic<bool> g_shoes[kPlayers];     // shoe fire (and the name bar's)
@@ -632,6 +637,20 @@ void NbaFxPump(PPCRegister& r3) {
   }
   for (const auto& [h, index] : shots) Fire(ctx, fx, h, index);
 
+  // The ticked one-shots, again and again (those in this match and still ticked).
+  if (const int every = kRepeatMs[std::clamp(g_repeat.load(), 0, kRepeats - 1)]) {
+    static uint64_t last_repeat = 0;
+    if (NbaNowMs() - last_repeat >= uint64_t(every)) {
+      last_repeat = NbaNowMs();
+      for (int p = 0; p < kPlayers; ++p)
+        for (int i = 0; i < kBurstCount; ++i)
+          if ((l.bursts[p] >> i) & (g_bursts[p] >> i) & 1) Fire(ctx, fx, Fnv1(BurstEvent(p, i)), 0);
+      for (int i = 0; i < kBallExtraCount; ++i)
+        if (!kBallExtras[i].continuous && ((l.ball >> i) & (g_ball_extras >> i) & 1))
+          Fire(ctx, fx, Fnv1(BallEvent(i)), 0);
+    }
+  }
+
   static uint64_t last = 0;
   if (NbaNowMs() - last < 100 && !resend) return;
   last = NbaNowMs();
@@ -666,6 +685,9 @@ void NbaFxSettings(bool save) {
   NbaSettingI(save, "fx.show", show);
   NbaSettingI(save, "fx.show_on", show_on);
   NbaSettingI(save, "fx.no_reflections", norefl);
+  int repeat = g_repeat;
+  NbaSettingI(save, "fx.repeat", repeat);
+  if (!save) g_repeat = std::clamp(repeat, 0, kRepeats - 1);
   for (int p = 0; p < kPlayers; ++p) {
     const std::string k = "fx.p" + std::to_string(p + 1) + ".";
     int looks = g_looks[p], bursts = g_bursts[p], shoes = g_shoes[p] ? 1 : 0, trail = g_trail[p];
@@ -757,6 +779,12 @@ void NbaFxUi() {
         first = false;
         if (ImGui::Button((std::string(kBallExtras[i].label) + "##bgo" + std::to_string(i)).c_str())) shot(BallEvent(i), 0);
       }
+  }
+
+  {
+    int r = g_repeat;
+    ImGui::SetNextItemWidth(w);
+    if (ImGui::Combo("Ticked one-shots go off##fxrepeat", &r, kRepeatNames, kRepeats)) g_repeat = r;
   }
 
   ImGui::SeparatorText("PLAYERS");
