@@ -5,11 +5,19 @@
 - OpenJam TE (Tournament Edition) is a fork of GTTeancum's [OpenJam](https://github.com/GTTeancum/OpenJam).
 - OpenJam is the native PC port of the 2011 Xbox 360 game.
 - Underneath, TE is OpenJam: the same install, the same mods, the same game.
-- On top, TE adds:
-  - an in-game tweaks panel (F10)
+- **In the game**, TE adds:
+  - an in-game tweaks panel (F10): cameras, body sizes, rim height, ball size, fire effects and more
   - more match options in the game's own Settings menu
   - player swaps during a match
-  - a companion editor for new teams, your own music, and the classic 1993 arcade heads and announcer
+- **The [OpenJam TE Editor](https://github.com/openjamte/OpenJam-TE-Editor)** (Windows, one exe) changes the game itself:
+  - **Players:** looks, ratings, height, dunk packages, every roster field
+  - **Teams:** names and colours; new teams from a logo and two colours
+  - **Team packs:** export a whole team and import it into any game or mod
+  - **Music:** your own song on the title screen; choose the soundtrack
+  - **Classic arcade:** the 1993 pixel heads for 31 legends, and Tournament Edition's announcer
+  - **Rules and gameplay:** match rules, speed, dunk range, shot chance, and 382,000 more values
+  - **Saves:** unlock all players, teams and Jam Store items
+  - **Patches:** share your changes as small `.jampatch` files
 
 > [!WARNING]
 > **TE is buggy, and some of it can break the game. That is part of the fun.**
