@@ -1,20 +1,34 @@
 # OpenJam TE
 
-**NBA JAM: On Fire Edition on PC, remodded.** OpenJam TE (Tournament Edition) is a fork of
-GTTeancum's [OpenJam](https://github.com/GTTeancum/OpenJam), the native PC port of the 2011 Xbox 360
-game. Underneath it is OpenJam: same install, same mods, same game. On top it adds the extras below:
-an in-game tweaks panel, more match options in the game's own menus, swapping players in the middle
-of a match, and a companion editor for new teams, your own music and the classic 1993 arcade heads
-and announcer.
+**NBA JAM: On Fire Edition on PC, remodded.**
+
+- OpenJam TE (Tournament Edition) is a fork of GTTeancum's [OpenJam](https://github.com/GTTeancum/OpenJam).
+- OpenJam is the native PC port of the 2011 Xbox 360 game.
+- Underneath, TE is OpenJam: the same install, the same mods, the same game.
+- On top, TE adds:
+  - an in-game tweaks panel (F10)
+  - more match options in the game's own Settings menu
+  - player swaps during a match
+  - a companion editor for new teams, your own music, and the classic 1993 arcade heads and announcer
 
 > [!WARNING]
-> **TE is buggy, and some of it can break the game. That's part of the fun.** It changes a running
-> game it was never designed for: players can glitch, a match can crash, and some combinations of
-> settings do strange things. Save often. If something goes badly wrong, use **Reset everything** on
-> the F10 panel's Fun page, or delete `live_tweaks.ini` beside the game to start afresh.
+> **TE is buggy, and some of it can break the game. That is part of the fun.**
+> - TE changes a running game that was not designed for it.
+> - Players can glitch. A match can crash. Some combinations of settings do strange things.
+> - Save often.
+> - If something goes badly wrong:
+>   - Select **Reset everything** on the F10 panel's Fun page, or
+>   - Delete `live_tweaks.ini` beside the game.
 
-You need your own copy of the game. Installing, mods, video settings, saves and Linux are all as in
-OpenJam: see the **[OpenJam README](README_OPENJAM.md)**.
+## Before you start
+
+- You need your own copy of the game.
+- Install TE the same way as OpenJam. See the **[OpenJam README](README_OPENJAM.md)** for:
+  - installing and unpacking the game
+  - mods
+  - video settings
+  - saves
+  - Linux and Steam Deck
 
 ![In-game: Heat vs Mavericks](screenshots/ingame_heat_vs_mavs.png)
 
@@ -22,81 +36,132 @@ OpenJam: see the **[OpenJam README](README_OPENJAM.md)**.
 
 ### The F10 panel
 
-Open it with **F10**, the **touchpad** (PlayStation pads), **Guide** (Xbox), or by **holding BACK**.
-It is drawn in the game's own style and works with the pad: **LB / RB** change page, **A** chooses,
-**B** goes back. Everything you set is saved in `live_tweaks.ini` beside the game and is still there
-next time.
+- **To open or close it**, do one of these:
+  - Press **F10**.
+  - Click the **touchpad** (PlayStation pads).
+  - Press **Guide** (Xbox pads).
+  - Hold **BACK**.
+- **To use it with a pad:**
+  - **LB / RB**: change page
+  - **A**: choose
+  - **B**: go back
+- **Your settings stay.** The panel saves them in `live_tweaks.ini` beside the game.
 
-| Page | What's on it |
-|---|---|
-| **Camera** | The game's camera, a free camera you fly with the sticks, behind your player, first person from the player's eyes, and 12 set views (rims, overhead, sidelines, isometric, baselines). A dunk cam that cuts in for dunks, in 4 styles. Field of view, vibration, pause while in camera mode. First person and behind-the-player aren't perfect yet: expect odd angles and the camera passing through players. |
-| **Body** | Body parts scaled per player or for everyone: feet, hands, forearms, arms, legs, neck, chest, the whole player. Head size per player or for everyone. |
-| **Player** | The live player swap (below), and each player's ten ratings and height, live. |
-| **Game** | Rim height (8-12 ft, from the next start), ball size, unlimited turbo per side, comeback assist (off, the game's, stronger) and the match's rules changed live, such as how many baskets in a row set a player on fire. |
-| **Effects** | The game's fire effects whenever you like: flaming ball, players on fire, turbo and fire trails, bursts, burning nets, shattered glass. And extras it doesn't normally show in a match: power-up orbs, floor trails, chalk, the boss courts' light shows. |
-| **Fun** | Next / previous music track, the classic or original announcer, animated head and ball sizes, the Big Head cheat's size, and Reset everything. |
+**The pages:**
 
-### A Match tab in the game's Settings
+- **Camera**
+  - The game's camera
+  - Free camera: fly it with the sticks
+  - Behind your player
+  - First person, from the player's eyes
+  - 12 set views: rims, overhead, sidelines, isometric, baselines
+  - Dunk cam: cuts in for dunks, 4 styles
+  - Field of view, vibration, pause while in camera mode
+  - ⚠️ First person and behind-the-player are not perfect yet. Expect odd angles and the camera passing through players.
+- **Body**
+  - Scale body parts for one player or for all players: feet, hands, forearms, arms, legs, neck, chest, the whole player
+  - Head size for one player or for all players
+- **Player**
+  - The live player swap (see below)
+  - Each player's ten ratings and height, live
+- **Game**
+  - Rim height, 8-12 ft (from the next start of the game)
+  - Ball size
+  - Unlimited turbo, per side
+  - Comeback assist: off, the game's own, or stronger
+  - Live rule changes, for example how many baskets in a row set a player on fire
+- **Effects**
+  - The game's fire effects, at any time: flaming ball, players on fire, turbo and fire trails, bursts, burning nets, shattered glass
+  - Extra effects that a match does not usually show: power-up orbs, floor trails, chalk, the boss courts' light shows
+- **Fun**
+  - Next / previous music track
+  - Classic or original announcer
+  - Animated head and ball sizes
+  - The Big Head cheat's size
+  - **Reset everything**
 
-The main options from the panel are also in the game's own **Options › Settings**, as a **MATCH** tab
-next to **VIDEO**, from the main menu and from the pause menu during a match (**LT / RT** switch tabs):
-camera, dunk camera, rim height, ball size, head size, unlimited turbo, comeback assist, baskets in a
-row to catch fire, vibration. It and the panel share the same settings, so they always agree.
+### Match tab in the game's Settings
+
+- **Where:** **Options › Settings › MATCH**, next to **VIDEO**.
+  - From the main menu.
+  - From the pause menu during a match.
+- **LT / RT** change tab.
+- **Options:**
+  - Camera
+  - Dunk camera
+  - Rim height
+  - Ball size
+  - Head size
+  - Unlimited turbo
+  - Comeback assist
+  - Baskets in a row to catch fire
+  - Vibration
+- The Match tab and the F10 panel use the same settings. A change in one shows in the other.
 
 ### Live player swap
 
-Swap any player on court for any player in the game, mid-play. The face, skin, shoes, uniform,
-jersey number and name on the back, HUD name and picture, ratings and height all change with them.
-
-- **Hold RB + d-pad up / down**: the next / previous player for the chosen spot.
-- **Hold RB + d-pad left / right**: choose which of the four players on court to change.
-- The faces of the previous, current and next player show under the HUD's name bars while you pick.
-
-The swap works from an index of the game's players that the
-[OpenJam TE Editor](https://github.com/openjamte/OpenJam-TE-Editor) writes beside the game.
+- Swap a player on court for any player in the game, during play.
+- These change with the player:
+  - face, skin, shoes, uniform
+  - jersey number and the name on the back
+  - HUD name and picture
+  - ratings and height
+- **Controls:**
+  - **Hold RB + d-pad left / right**: choose which of the four players to change.
+  - **Hold RB + d-pad up / down**: the next / previous player for that spot.
+- While you choose, the previous, current and next faces show under the HUD's name bars.
+- The swap needs an index of the game's players. The [OpenJam TE Editor](https://github.com/openjamte/OpenJam-TE-Editor) writes it beside the game.
 
 ### Camera mode and pad shortcuts
 
-| Press | Does |
-|---|---|
-| Tap **Share / BACK** | Camera mode: left stick moves, right stick turns, LT / RT down / up, R3 resets, Share or B returns to the game |
-| **Share + R3** | Back to the game's own camera |
-| **BACK + d-pad left / right** | Previous / next music track |
-| **BACK + d-pad up / down**, **BACK + LB / RB** | The player swap, as with RB |
+- **Tap Share / BACK**: camera mode.
+  - Left stick: move
+  - Right stick: turn
+  - LT / RT: down / up
+  - R3: reset
+  - Share or B: back to the game
+- **Share + R3**: the game's own camera again.
+- **BACK + d-pad left / right**: previous / next music track.
+- **BACK + d-pad up / down** and **BACK + LB / RB**: the player swap (same as RB).
 
 ### Sound
 
-- **Classic announcer**: with the arcade calls added by the editor, the panel switches between them
-  and the game's own announcer at any time, mid-match included.
-- **Music**: change track during play; your own song as the title music or in the soundtrack (editor).
+- **Classic announcer**
+  - Add the arcade calls with the editor.
+  - Then switch between them and the game's own announcer at any time, also during a match.
+- **Music**
+  - Change track during play.
+  - Use the editor to put your own song in as the title music or in the soundtrack.
 
 ## OpenJam TE Editor
 
-The companion **[OpenJam TE Editor](https://github.com/openjamte/OpenJam-TE-Editor)** (Windows, one
-exe) edits the game or any installed mod:
-
-- players, teams, rules, saves and textures;
-- **team packs**: export a whole team (players, looks, uniforms, team art) to a folder and import it
-  into any game or mod; make a new team from a logo and two colours;
-- **music**: your own songs as the title music or in the soundtrack;
-- **classic arcade**: the 1993 game's pixel heads for 31 legends, and Tournament Edition's
-  announcer ("He's on fire!"), made from your own MAME romsets (nothing of the arcade game is
-  included);
-- **patches**: share your changes as small `.jampatch` files.
+- **[OpenJam TE Editor](https://github.com/openjamte/OpenJam-TE-Editor)**: Windows, one exe.
+- It edits the base game or any installed mod:
+  - players, teams, rules, saves and textures
+  - **team packs**: export a whole team (players, looks, uniforms, team art) and import it into any game or mod
+  - **new teams** from a logo and two colours
+  - **music**: your own songs as the title music or in the soundtrack
+  - **classic arcade**: the 1993 game's pixel heads for 31 legends, and Tournament Edition's announcer ("He's on fire!")
+    - Made from your own MAME romsets. Nothing from the arcade game is included.
+  - **patches**: share your changes as small `.jampatch` files
 
 ## For developers
 
-Building is as in OpenJam: see [BUILDING.md](BUILDING.md). TE's code is in `src/` (`live_tweaks`,
-`camera`, `body_scale`, `game_tweaks`, `effects`, `player_swap`, `jersey`, `music`, `sound_packs`,
-`match_settings`, `settings`), with notes at the top of each file. A number of `NBAJAM_*`
-environment switches log what the game is doing, for research; each is described where it is read.
+- Build TE the same way as OpenJam. See [BUILDING.md](BUILDING.md).
+- TE's code is in `src/`:
+  - `live_tweaks`, `camera`, `body_scale`, `game_tweaks`, `effects`
+  - `player_swap`, `jersey`, `music`, `sound_packs`
+  - `match_settings`, `settings`
+- Each file starts with notes on how it works.
+- `NBAJAM_*` environment switches log what the game does, for research. Each switch is described where the code reads it.
 
 ## Credits
 
-All the port work (recompilation, kernel, graphics, the Mod Manager, PS3 mod support) is
-**OpenJam**'s, by GTTeancum and GTRemyLebeau, built with
-[ReXGlue](https://github.com/rexglue/rexglue-sdk). The mods are johnz1's and the PS3 modding
-scene's.
+- **OpenJam**, by GTTeancum and GTRemyLebeau: all the port work (recompilation, kernel, graphics, the Mod Manager, PS3 mod support).
+- **[ReXGlue](https://github.com/rexglue/rexglue-sdk)**: the recompiler OpenJam is built with.
+- **johnz1** and the PS3 modding scene: the mods.
 
-Not affiliated with or endorsed by OpenJam's authors, EA, Midway, the NBA or Microsoft. No game
-content is included.
+---
+
+- Not affiliated with or endorsed by OpenJam's authors, EA, Midway, the NBA or Microsoft.
+- No game content is included.
