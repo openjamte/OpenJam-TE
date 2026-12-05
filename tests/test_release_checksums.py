@@ -35,7 +35,7 @@ class ReleaseChecksums(unittest.TestCase):
                                 SHIPPED=[("game.exe", exe, "fixture"),
                                          ("TracyClientrd.dll", dll, "fixture")]):
                 self.assertEqual(release.windows("checksum-test"), 0)
-                name = "OpenJam-vchecksum-test-win64"
+                name = "OpenJamTE-vchecksum-test-win64"
                 folder = output / name
                 manifest = (folder / "SHA256SUMS.txt").read_bytes()
                 self.assertEqual(manifest, (output / (name + ".files.sha256")).read_bytes())

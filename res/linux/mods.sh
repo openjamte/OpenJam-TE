@@ -1,5 +1,5 @@
 #!/bin/sh
-# NBA JAM: On Fire Edition (OpenJam) - install, list and remove mods.
+# NBA JAM: On Fire Edition (OpenJam TE) - install, list and remove mods.
 #
 #   ./mods.sh install <path to the mod's .pkg> [name]
 #   ./mods.sh list

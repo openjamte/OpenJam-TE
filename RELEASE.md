@@ -16,7 +16,7 @@ player from wherever they are published and installed through the manager.
 Two archives, one per system, each unpacking to a folder the player chooses.
 Each is a complete download, not an update to an earlier one.
 
-**Windows**, `OpenJam-v<version>-win64.zip`, 55 MB, about 105 MB unpacked:
+**Windows**, `OpenJamTE-v<version>-win64.zip`, 55 MB, about 105 MB unpacked:
 
 | File | Size | What it is |
 | --- | --- | --- |
@@ -30,7 +30,7 @@ Each is a complete download, not an update to an earlier one.
 | `README.txt` | — | Installing, mods, Steam Deck, where things go. |
 | `SHA256SUMS.txt` | — | SHA-256 of each shipped file, including the DLLs. |
 
-**Linux**, `OpenJam-v<version>-linux-x86_64.tar.gz`, 24 MB, about 80 MB
+**Linux**, `OpenJamTE-v<version>-linux-x86_64.tar.gz`, 24 MB, about 80 MB
 unpacked. The programs are stripped of debugging information, and the
 graphics plugin is the one rebuilt from the patched SDK (BUILDING.md):
 
@@ -127,7 +127,7 @@ Windows:
 ```
 cmake --build out/build/local-relwithdebinfo    # the game
 python tools/build_manager.py                  # the manager, one file
-python tools/build_release.py --version 1.2    # out/release/OpenJam-v1.2-win64.zip
+python tools/build_release.py --version 1.2    # out/release/OpenJamTE-v1.2-win64.zip
 ```
 
 Linux, in WSL or a native shell, after building the patched SDK as BUILDING.md says:

@@ -45,7 +45,7 @@
 
 namespace {
 
-const std::string kTitle = "NBA JAM: On Fire Edition PC";
+const std::string kTitle = "NBA JAM: On Fire Edition PC - OpenJam TE";
 
 constexpr float kRewriteEvery = 0.5f;   // seconds
 

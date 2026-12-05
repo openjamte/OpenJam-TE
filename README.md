@@ -1,7 +1,37 @@
-# OpenJam
+# OpenJam Tournament Edition (OpenJam TE)
 
-> [!IMPORTANT]
-> OpenJam will not receive any further updates.
+A fork of [OpenJam](https://github.com/GTTeancum/OpenJam) by GTTeancum, the
+native PC port of NBA JAM: On Fire Edition. OpenJam itself is no longer being
+updated; TE carries on from its last release and adds the features below. All
+the port work underneath (recompilation, kernel, graphics, mods, the Mod
+Manager) is OpenJam's, described in the rest of this README.
+
+## What TE adds
+
+- **F10 panel**: a live-tweaks panel in the game's own style, which you can
+  drive with a controller. Its pages:
+  - **Camera:** a free camera, first person, behind your player, 12 set
+    views, and a dunk cam.
+  - **Body:** body part sizes (big shoes, hands, arms, head size).
+  - **Game:** rim height, ball size, unlimited turbo, comeback assist,
+    live rules.
+  - **Effects:** a flaming ball, player flames, trails and burning nets.
+  - **Fun:** animated ball and head sizes.
+  - **Sound:** the classic or the original announcer, and next or previous
+    music track.
+
+  Settings are kept between runs in `live_tweaks.ini`.
+- **Match tab**: the main match options in the game's own Options >
+  Settings, beside Video, and in the pause menu during a match.
+- **Live player swap**: swap any player into a match while it's playing.
+  The face, body, uniform, jersey number and name, HUD name, ratings and
+  height all change with them.
+- Classic arcade heads and the Tournament Edition announcer can be added
+  from your own MAME romsets, using the companion editor.
+
+Not affiliated with OpenJam's authors, EA, Midway, the NBA or Microsoft.
+
+---
 
 A native PC port of **NBA JAM: On Fire Edition** (Xbox 360, XBLA, 2011), built
 with [ReXGlue](https://github.com/rexglue/rexglue-sdk). Not an emulator: the

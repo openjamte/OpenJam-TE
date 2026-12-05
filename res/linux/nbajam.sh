@@ -1,5 +1,5 @@
 #!/bin/sh
-# NBA JAM: On Fire Edition (OpenJam) - start the game, setting it up first if
+# NBA JAM: On Fire Edition (OpenJam TE) - start the game, setting it up first if
 # this is the first run. Everything stays in this folder.
 
 here="$(cd "$(dirname "$0")" && pwd)" || exit 1

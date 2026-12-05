@@ -42,7 +42,7 @@ std::filesystem::path File() {
 }
 
 std::string Serialise() {
-  std::string out = "# OpenJam F10 panel settings - written by the game; delete to start afresh\n";
+  std::string out = "# OpenJam TE F10 panel settings - written by the game; delete to start afresh\n";
   for (const auto& [k, v] : g_values) out += k + "=" + v + "\n";
   return out;
 }

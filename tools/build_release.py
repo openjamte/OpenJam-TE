@@ -4,8 +4,8 @@
     python tools/build_release.py --version 1.2                    (Windows)
     python3 tools/build_release.py --version 1.2 --platform linux  (in WSL)
 
-Leaves `out/release/OpenJam-v<version>-win64.zip` (or
-`OpenJam-v<version>-linux-x86_64.tar.gz`) and the folder it was made from, so
+Leaves `out/release/OpenJamTE-v<version>-win64.zip` (or
+`OpenJamTE-v<version>-linux-x86_64.tar.gz`) and the folder it was made from, so
 the folder can be looked at before the archive goes anywhere.
 
 What goes in is listed in RELEASE.md and enforced here: the game, the three
@@ -81,8 +81,8 @@ LINUX_SETUP = ["mods_cli.py", "modkit.py", "ps3_pkg_extract.py", "dlc.py",
                "frontend.py", "apt.py", "apt_movie.py", "locdb.py",
                "roster_update.py", "verify_assets.py"]
 
-README = """NBA JAM: On Fire Edition - PC port (OpenJam) v{version}
-=========================================================
+README = """NBA JAM: On Fire Edition - PC port (OpenJam TE) v{version}
+============================================================
 
 This is the game recompiled to run natively on Windows. It is not an
 emulator, and it does not include the game. This is a complete download: if
@@ -221,8 +221,8 @@ leaves your machine.
 {repo}
 """
 
-LINUX_README = """NBA JAM: On Fire Edition - PC port (OpenJam) v{version} for Linux
-=====================================================================
+LINUX_README = """NBA JAM: On Fire Edition - PC port (OpenJam TE) v{version} for Linux
+========================================================================
 
 This is the game recompiled to run natively on Linux. It is not an emulator,
 and it does not include the game. This is a complete download.
@@ -246,10 +246,10 @@ INSTALLING
 
 1. Unpack this download where you want the game to live:
 
-       tar -xzf OpenJam-v{version}-linux-x86_64.tar.gz
+       tar -xzf OpenJamTE-v{version}-linux-x86_64.tar.gz
 
 2. Copy your game file (the 850 MB one with no extension) into the new
-   OpenJam-v{version}-linux-x86_64 folder, next to nbajam.sh.
+   OpenJamTE-v{version}-linux-x86_64 folder, next to nbajam.sh.
 3. Run nbajam.sh, from a terminal in that folder:
 
        ./nbajam.sh
@@ -362,7 +362,7 @@ leaves your machine.
 {repo}
 """
 
-REPO = "https://github.com/GTTeancum/OpenJam"
+REPO = "https://github.com/GTTeancum/OpenJam"   # TODO: the OpenJam TE repo
 
 
 def show(folder, target, what):
@@ -436,7 +436,7 @@ def missing_from(shipped, hint):
 def windows(version):
     if missing_from(SHIPPED, "run the build and tools/build_manager.py first"):
         return 1
-    name = "OpenJam-v%s-win64" % version
+    name = "OpenJamTE-v%s-win64" % version
     folder = fresh(name)
     for target, src, what in SHIPPED:
         shutil.copy2(src, folder / target)
@@ -481,7 +481,7 @@ def linux(version):
             if required and max(required) > ceiling:
                 raise RuntimeError(f"{target} requires {family}_{'.'.join(map(str, max(required)))}; "
                                    "rebuild against the release baseline (see BUILDING.md)")
-    name = "OpenJam-v%s-linux-x86_64" % version
+    name = "OpenJamTE-v%s-linux-x86_64" % version
     folder = fresh(name)
     for target, src, what in LINUX_SHIPPED:
         dst = folder / target
