@@ -151,6 +151,8 @@ const BurstDef kBursts[] = {
     {"CH", "Chalk (LeBron)", {"fx_lebron_chalk", "Trajectory"}},
     {"SP", "Splash", {"fx_shove_splash_01", "Hips"}},
     {"GL", "Shatter", {"fx_glassbreak", "Head"}},
+    {"GF", "Shatter at feet", {"fx_glassbreak", "Trajectory"}},
+    {"GH", "Shatter in hand", {"fx_glassbreak", "RightHand"}},
 };
 constexpr int kBurstCount = int(sizeof(kBursts) / sizeof(kBursts[0]));
 
@@ -165,6 +167,11 @@ const BallDef kBallExtras[] = {
     {"EM", "Embers", {"fx_embers", "Ball"}, true},
     {"PO", "Power orb", {"fx_powerup_power", "Ball"}, true},
     {"MT", "Meteor", {"fx_meteor_impact", "Ball"}, false},
+    {"FI", "Fire", {"fx_fire_shoe", "Ball"}, true},
+    {"GL", "Shatter", {"fx_glassbreak", "Ball"}, false},
+    {"NV", "Fire ring", {"fx_nova_fire", "Ball"}, false},
+    {"SP", "Splash", {"fx_shove_splash_01", "Ball"}, false},
+    {"TP", "Teleport", {"fx_magic_teleport_1", "Ball"}, false},
 };
 constexpr int kBallExtraCount = int(sizeof(kBallExtras) / sizeof(kBallExtras[0]));
 
@@ -523,6 +530,8 @@ void TestStep(PPCContext& ctx, uint32_t fx) {
     const int v = std::atoi(kv.c_str() + eq + 1);
     const int p = (k.size() > 1 ? k.back() - '1' : 0) & 3;
     if (k == "ball") g_ball = v;
+    if (k == "ball_extras") g_ball_extras = v;
+    if (k.rfind("bursts", 0) == 0) g_bursts[p] = v;
     if (k == "show_on") g_show_on = v != 0;
     if (k.rfind("looks", 0) == 0) g_looks[p] = v;
     if (k.rfind("shoes", 0) == 0) g_shoes[p] = v != 0;
@@ -735,14 +744,18 @@ void NbaFxUi() {
     if (ImGui::Combo("Ball##fxball", &ball, modes, 4)) g_ball = ball;
     for (int i = 0; i < kBallExtraCount; ++i) {
       bool on = (g_ball_extras >> i) & 1;
-      ImGui::SameLine();
+      if (i % 5 != 0) ImGui::SameLine();
       if (ImGui::Checkbox((std::string(kBallExtras[i].label) + "##bx" + std::to_string(i)).c_str(), &on))
         Toggle(g_ball_extras, i, on);
       pending(on, (l.ball >> i) & 1);
     }
+    bool first = true;
     for (int i = 0; i < kBallExtraCount; ++i)
       if (!kBallExtras[i].continuous && match && ((l.ball >> i) & 1)) {
-        if (ImGui::Button((std::string(kBallExtras[i].label) + " on the ball").c_str())) shot(BallEvent(i), 0);
+        if (first) ImGui::TextUnformatted("On the ball now:");
+        ImGui::SameLine();
+        first = false;
+        if (ImGui::Button((std::string(kBallExtras[i].label) + "##bgo" + std::to_string(i)).c_str())) shot(BallEvent(i), 0);
       }
   }
 
