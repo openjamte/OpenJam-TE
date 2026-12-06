@@ -531,9 +531,9 @@ void TrackYours(uint8_t* base) {   // with g_lock held, on the render thread
 // Right stick: look around / orbit, springing back when let go.
 float g_look_yaw = 0.0f, g_look_pitch = 0.0f;   // g_lock
 bool g_fp_eyes = true;                           // g_lock: first person from the eyes, not over the shoulder
-// g_lock: where the back-of-head picture sits on the neck, as a part of the head picture: right and up.
-// The game places its head pictures for its own camera, in front; from behind they sit low and to the left.
-constexpr float kBackDx = 0.10f, kBackDy = 0.10f;
+// g_lock: a nudge for the back-of-head picture, as a part of the head picture: right and up. The
+// card itself is put on the neck by PlaceHead; this is only for a sheet whose back drawing is off.
+constexpr float kBackDx = 0.0f, kBackDy = 0.0f;
 float g_back_dx = kBackDx, g_back_dy = kBackDy;
 void UpdateLook() {   // with g_lock held, every pass
   static uint64_t last = 0;
@@ -1593,7 +1593,42 @@ void NbaCameraSetView(PPCRegister& r27) {
   WriteParams(base, Shown().ToView());
 }
 
-bool NbaHeadCell(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5) {
+// The head card's place: the caller (sub_82818060) has just written the card's matrix at r30 -
+// rows of 4 floats, the place in the rows' 4th floats - as the head's place (state +0xB0) moved
+// a little towards a camera, so the card is in front of the body. That camera is the game's own
+// (its sideline), not ours: from behind a player the head was pushed off to the side of the neck.
+// Here the same distance is used, towards our camera. NBAJAM_HEAD_PLACE=0 leaves it (tests).
+void PlaceHead(uint8_t* base, uint32_t obj, uint32_t mat, const Cam& cam) {   // with g_lock held
+  static const bool off = NbaEnv("NBAJAM_HEAD_PLACE") == "0";
+  if (!Readable(base + obj + 0x84, 4) || !Readable(base + mat, 64)) return;
+  const uint32_t st = GetU(base + obj + 0x84);
+  if (st < 0x40000000u || !Readable(base + st + 0xB0, 12)) return;
+  float p[3], t[3], d[3];
+  for (int i = 0; i < 3; ++i) {
+    p[i] = GetF(base + st + 0xB0 + 4 * i);
+    t[i] = GetF(base + mat + 16 * i + 12);
+    d[i] = cam.eye[i] - p[i];
+  }
+  const float k = std::sqrt((t[0] - p[0]) * (t[0] - p[0]) + (t[1] - p[1]) * (t[1] - p[1]) + (t[2] - p[2]) * (t[2] - p[2]));
+  const float dn = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+  static const bool trace = NbaEnvOn("NBAJAM_HEAD_TRACE");
+  static std::unordered_map<uint32_t, uint64_t> said;
+  if (trace && NbaNowMs() - said[obj] > 500) {
+    said[obj] = NbaNowMs();
+    float ge[3];
+    g_game.Eye(ge);
+    REXLOG_INFO("heads place: head ({:.2f} {:.2f} {:.2f}) card ({:.2f} {:.2f} {:.2f}) k {:.2f} ours ({:.1f} {:.1f} {:.1f}) "
+                "game ({:.1f} {:.1f} {:.1f}) rows ({:.2f} {:.2f} {:.2f}) ({:.2f} {:.2f} {:.2f}) ({:.2f} {:.2f} {:.2f})",
+                p[0], p[1], p[2], t[0], t[1], t[2], k, cam.eye[0], cam.eye[1], cam.eye[2], ge[0], ge[1], ge[2],
+                GetF(base + mat), GetF(base + mat + 4), GetF(base + mat + 8), GetF(base + mat + 16),
+                GetF(base + mat + 20), GetF(base + mat + 24), GetF(base + mat + 32), GetF(base + mat + 36),
+                GetF(base + mat + 40));
+  }
+  if (off || k > 3.0f || dn < 0.5f) return;   // not the small step we know, or our camera is in the head
+  for (int i = 0; i < 3; ++i) PutF(base + mat + 16 * i + 12, p[i] + d[i] / dn * k);
+}
+
+bool NbaHeadCell(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPCRegister& r30) {
   static const bool off = NbaEnv("NBAJAM_HEAD_ANGLES") == "0";
   if (off) return false;
   uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
@@ -1602,7 +1637,9 @@ bool NbaHeadCell(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5) {
   {
     std::lock_guard<std::mutex> g(g_lock);
     if ((g_mode.load() == kGame && !g_orbiting) || !g_have_game) return false;   // the game's camera: its own pictures
-    want = FixHead(base, r3.u32, "player", Shown());
+    const Cam cam = Shown();
+    PlaceHead(base, r3.u32, r30.u32, cam);
+    want = FixHead(base, r3.u32, "player", cam);
     dx = g_back_dx;
     dy = g_back_dy;
   }

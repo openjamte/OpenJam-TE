@@ -357,8 +357,9 @@ registers = ["r29"]
 # Its outputs are two vectors, u = r4.x * u + r4.w and v = r5.y * v + r5.w (a 4 x 2 grid of 256
 # cells); the small 128 cells on the sheet (the back of the head among them) can't be reached by a
 # number, so for those the hook writes the vectors itself and the function is skipped.
+# r30 is the card's matrix the caller has just written: its place is moved towards our camera.
 [[midasm_hook]]
 address = 0x82812B40
 name = "NbaHeadCell"
-registers = ["r3", "r4", "r5"]
+registers = ["r3", "r4", "r5", "r30"]
 return_on_true = true

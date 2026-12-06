@@ -50,7 +50,7 @@ void NbaCameraSetView(PPCRegister& r27);
 
 // Mid-asm hook at the start of sub_82812B40 (r3 = a player): which picture of the head sheet is
 // drawn, worked out from our camera when it's ours.
-bool NbaHeadCell(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5);
+bool NbaHeadCell(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPCRegister& r30);
 
 // From the pad hook: turn a left stick (x right, y up, -1..1) so it is relative to our camera
 // rather than the game's. False (unchanged) when the game's camera is in use.

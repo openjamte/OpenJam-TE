@@ -67,7 +67,7 @@
   - 12 set views: rims, overhead, sidelines, isometric, baselines
   - Dunk cam: cuts in for dunks, 4 styles
   - The heads turn with our camera: from behind a player you see the back of the head, from the side the side
-    - **Back of the head on the neck** (Camera page): move the back-of-head picture right / up if it doesn't sit on the neck
+    - The head stays on the neck from any angle. If a head sheet's back drawing is off, nudge it with **Back of the head on the neck** (Camera page)
   - Field of view, vibration, pause while in camera mode
   - ⚠️ First person and behind-the-player are not perfect yet. Expect odd angles and the camera passing through players.
 - **Body**
