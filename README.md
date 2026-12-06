@@ -63,9 +63,11 @@
   - The game's camera
   - Free camera: fly it with the sticks
   - Behind your player
-  - First person, from the player's eyes
+  - First person, from the player's eyes (or close behind the shoulder)
   - 12 set views: rims, overhead, sidelines, isometric, baselines
   - Dunk cam: cuts in for dunks, 4 styles
+  - The heads turn with our camera: from behind a player you see the back of the head, from the side the side
+    - **Back of the head on the neck** (Camera page): move the back-of-head picture right / up if it doesn't sit on the neck
   - Field of view, vibration, pause while in camera mode
   - ⚠️ First person and behind-the-player are not perfect yet. Expect odd angles and the camera passing through players.
 - **Body**
@@ -88,7 +90,8 @@
 - **Fun**
   - Next / previous music track
   - Classic or original announcer
-  - Animated head and ball sizes
+  - Animated head, ball and body sizes
+  - **The computer plays your players too**: sit back and watch
   - The Big Head cheat's size
   - **Reset everything**
 
@@ -137,7 +140,8 @@
 - Every feature in turn, with a caption for each: made for showing TE off in a video.
 - **F8** starts and stops it (or **Start the demo** on the F10 panel's Fun page).
   - Start it before a match. Then start a match: the demo begins when the match does.
-- It runs about 3 minutes. When it ends, or you press F8, your own settings come back.
+- It runs about 4½ minutes. When it ends, or you press F8, your own settings come back.
+- The computer plays all four players. Each caption says where the setting is on the F10 panel, and the panel opens on that page.
 - **Change it:** `demo_script.txt` beside the game (written the first time the demo runs) has its order, timings and captions.
 - **Record it:** set `NBAJAM_AUDIO_RECORD=<file>` and the game writes its sound to that file. Record the window at the same time, and `tools/cut_demo.py` makes the full video, a clip per caption, and YouTube chapters.
 

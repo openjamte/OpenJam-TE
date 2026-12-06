@@ -13,6 +13,7 @@
 #include <dbghelp.h>
 
 #include <atomic>
+#include <cstring>
 #include <chrono>
 #include <cstdio>
 #include <map>
@@ -225,7 +226,11 @@ void NbaMemWatchStart() {
   std::string player;
   unsigned int player_off = 0;
   char who[96] = {};
-  if (std::sscanf(spec.c_str(), "%llu|player:%95[a-z_]+%x|%llu|%llu", &ms, who, &player_off, &len, &secs) == 5) {
+  unsigned int deref_off = 0xFFFFFFFFu;   // player:name+off>off2: the pointer at obj+off, then +off2
+  if (std::sscanf(spec.c_str(), "%llu|player:%95[a-z_]+%x>%x|%llu|%llu", &ms, who, &player_off, &deref_off, &len,
+                  &secs) == 6) {
+    player = who;
+  } else if (std::sscanf(spec.c_str(), "%llu|player:%95[a-z_]+%x|%llu|%llu", &ms, who, &player_off, &len, &secs) == 5) {
     player = who;
   } else if (std::sscanf(spec.c_str(), "%llu|%x|%llu|%llu", &ms, &guest, &len, &secs) != 4) {
     REXLOG_WARN("mem watch: bad NBAJAM_MEM_WATCH '{}'", spec);
@@ -240,6 +245,11 @@ void NbaMemWatchStart() {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
       if (!obj) { REXLOG_WARN("mem watch: no player {}", player); return; }
       guest = obj + player_off;
+      if (deref_off != 0xFFFFFFFFu) {
+        uint32_t ptr = 0;
+        std::memcpy(&ptr, reinterpret_cast<uint8_t*>(NbaGuestBase()) + guest, 4);
+        guest = __builtin_bswap32(ptr) + deref_off;
+      }
       REXLOG_INFO("mem watch: {} is at 0x{:08X}", player, obj);
     }
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);

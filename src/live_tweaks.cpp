@@ -65,6 +65,7 @@ constexpr uint32_t kReflectionClass = 0x8214e1c0;  // and of its reflection
 constexpr uint32_t kRecord = 0xd8;     // -> ATTRIBDB ge_gen3player record
 constexpr uint32_t kHead = 0x104;      // float, read every frame
 constexpr uint32_t kBigHeadOn = 0x108; // byte
+constexpr uint32_t kPad = 0x23c;       // the pad that controls the player: 0-3, -1 = the computer
 constexpr uint32_t kRecordName = 0x3c; // record: -> player name string
 constexpr uint32_t kRecordId = 0x40;   // record: PlayerId
 constexpr uint32_t kBigHeadMultiplier = 0x8214cd70;
@@ -154,6 +155,7 @@ struct Player {
   bool selected = false;
   uint64_t seen = 0;      // when the panel first saw it
   bool sized = false;     // the kept head size has been put on it
+  int pad = -1;           // the pad it had, while the computer plays it (game.cpu_only)
 };
 
 std::mutex g_lock;
@@ -199,6 +201,7 @@ const char* kStyleNames[kStyles] = {"Pulse (together)", "Wave (one after another
 
 std::atomic<bool> g_overlay_open{false};
 std::atomic<int> g_show_page{-2};   // asked for by the demo: a page, -1 closed, -2 nothing
+std::atomic<float> g_show_scroll{-1.0f};   // and how far down it (0-1), -1 = leave it
 
 // The front end's look (the mod picker's palette): dark navy plates, orange for what's chosen.
 constexpr ImU32 kOrange = IM_COL32(255, 162, 60, 255);
@@ -230,6 +233,8 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
   // Kept between runs (src/settings.cpp): the head size when it was set for everyone, the
   // animation, and the Big Head cheat's multiplier.
   void Settings(bool save) {
+    const bool was_all = heads_all_, was_animating = animating_;
+    const float was_head = head_;
     NbaSettingB(save, "heads.size_everyone", heads_all_);
     NbaSettingF(save, "heads.size", head_);
     NbaSettingI(save, "animate.style", style_);
@@ -239,6 +244,11 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     NbaSettingF(save, "animate.speed", speed_);
     NbaSettingB(save, "animate.on", animating_);
     if (style_ < 0 || style_ >= kStyles) style_ = kPulse;
+    if (!save && animating_ && !was_animating) t_ = 0;
+    // a size or the animation changed from outside (the game's Settings screen, the demo):
+    // every head gets its size again, and what the animation grew goes back
+    if (!save && (was_all != heads_all_ || was_head != head_ || was_animating != animating_))
+      resize_heads_ = true;
     if (target_ < 0 || target_ >= kTargets) target_ = kHeads;
     float m = kStockMultiplier;
     LoadF32(kBigHeadMultiplier, &m);
@@ -251,6 +261,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     NbaSettingF(save, "panel.w", panel_w_);
     NbaSettingF(save, "panel.h", panel_h_);
     NbaSettingI(save, "panel.text", text_size_);
+    NbaSettingB(save, "game.cpu_only", cpu_only_);
     if (!save) {
       text_size_ = std::clamp(text_size_, 0, kTextSizes - 1);
       place_panel_ = true;
@@ -263,6 +274,8 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     if (const int want = g_show_page.exchange(-2); want != -2) {
       open_ = want >= 0;
       if (want >= 0) page_ = want % kPages;
+      scroll_to_ = g_show_scroll.exchange(-1.0f);
+      scroll_frames_ = 3;   // the page's height is known once it has been drawn
     }
     {   // NBAJAM_OVERLAY_PAGE=n (tests): open on that page at start-up
       static const std::string want = NbaEnv("NBAJAM_OVERLAY_PAGE");
@@ -285,6 +298,16 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     NbaDemoTick(io);
     NbaPlayerSwapStart();
     NbaMemWatchStart();
+    CpuOnly();
+    if (resize_heads_ && !animating_) {
+      resize_heads_ = false;
+      NbaBodyAnimate(1.0f, 1.0f);
+      NbaBallAnimate(0.0f);
+      for (Player& p : players_) {
+        StoreF32(p.obj + kHead, heads_all_ ? head_ : p.stock);
+        p.sized = true;
+      }
+    }
     if (heads_all_ && head_ != 1.0f && !animating_) {
       const uint64_t now = NbaNowMs();
       for (Player& p : players_)
@@ -344,7 +367,15 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
       ImGui::SetNextWindowSize(ImVec2(panel_w_ * layout, panel_h_ * layout), ImGuiCond_Always);
       place_panel_ = false;
     }
-    ImGui::SetNextWindowSizeConstraints(ImVec2(260 * layout, 160 * layout), io.DisplaySize);
+    // the PLAYER and EFFECTS pages have wide rows: the panel is at least wide enough for them
+    const float min_w = (page_ == kPlayerPage || page_ == kFxPage) ? 640.0f : page_ == kBodyPage ? 520.0f : 260.0f;
+    if (panel_w_ < min_w && min_w * layout <= io.DisplaySize.x) {
+      ImGui::SetNextWindowSize(ImVec2(min_w * layout, panel_h_ * layout), ImGuiCond_Always);
+      if ((panel_x_ + min_w) * layout > io.DisplaySize.x)
+        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - min_w * layout, panel_y_ * layout), ImGuiCond_Always);
+    }
+    ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(min_w * layout, io.DisplaySize.x), 160 * layout),
+                                        io.DisplaySize);
     if (focus_) { ImGui::SetNextWindowFocus(); focus_ = false; }
     const bool shown = ImGui::Begin("##livetweaks", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse);
     {   // dragged or resized with the mouse: kept
@@ -355,6 +386,10 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
       panel_h_ = size.y / layout;
     }
     if (shown) {
+      if (scroll_to_ >= 0 && scroll_frames_ > 0) {   // the demo: show this part of the page
+        ImGui::SetScrollY(scroll_to_ * ImGui::GetScrollMaxY());
+        if (--scroll_frames_ == 0) scroll_to_ = -1.0f;
+      }
       Header(s);
       switch (page_) {
         case kCameraPage: NbaCameraUi(); break;
@@ -714,11 +749,35 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     }
   }
 
+  // Every player the computer's (the demo): each player's pad number at +0x23c to -1, and back.
+  void CpuOnly() {
+    static const bool env = NbaEnvOn("NBAJAM_CPU_ONLY");
+    const bool on = cpu_only_ || env;
+    for (Player& p : players_) {
+      if (p.reflection) continue;
+      uint32_t pad = 0;
+      if (!LoadU32(p.obj + kPad, &pad)) continue;
+      if (on && pad < 4) {
+        p.pad = int(pad);
+        uint32_t none = 0xFFFFFFFFu;
+        Write(At(p.obj + kPad), &none, 4);
+        REXLOG_INFO("live tweaks: {} (pad {}) handed to the computer", p.name, pad);
+      } else if (!on && p.pad >= 0) {
+        const uint32_t be = __builtin_bswap32(uint32_t(p.pad));
+        Write(At(p.obj + kPad), &be, 4);
+        REXLOG_INFO("live tweaks: {} back to pad {}", p.name, p.pad);
+        p.pad = -1;
+      }
+    }
+  }
+
   // The panel itself: text size, and back to where it starts.
   void Panel() {
     ImGui::SeparatorText("DEMO");
     if (ImGui::Button(NbaDemoRunning() ? "Stop the demo (F8)" : "Start the demo (F8)")) NbaDemoToggle();
     ImGui::TextDisabled("Every feature in turn, with captions (demo_script.txt beside the game).");
+    ImGui::Checkbox("The computer plays your players too", &cpu_only_);
+    ImGui::TextDisabled("Sit back and watch: no one on court is yours (also in the demo).");
     ImGui::SeparatorText("THIS PANEL");
     static const char* sizes[kTextSizes] = {"Small", "Normal", "Large", "Huge"};
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7);
@@ -785,6 +844,10 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
 
   bool open_ = false;
   bool focus_ = false;
+  bool resize_heads_ = false;
+  bool cpu_only_ = false;
+  float scroll_to_ = -1.0f;
+  int scroll_frames_ = 0;
   bool nav_on_ = false;
   int page_ = kCameraPage;
   int pushed_colours_ = 0;
@@ -833,7 +896,10 @@ void NbaLiveTweaksCreate(rex::ui::ImGuiDrawer* drawer) {
 }
 
 bool NbaOverlayWantsPad() { return g_overlay_open.load(); }
-void NbaOverlayShow(int page) { g_show_page = page; }
+void NbaOverlayShow(int page, float scroll) {
+  g_show_scroll = scroll;
+  g_show_page = page;
+}
 
 void NbaOverlayResetAll() { g_reset_asked = true; }
 

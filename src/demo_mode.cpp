@@ -5,8 +5,8 @@
 // demo_script.txt beside the game, written out with the built-in one the first time, so the
 // order, timings and captions can be changed without a rebuild. A line is one command:
 //
-//   title Big text | small text     a card in the middle of the screen (until the next one)
-//   caption Title | small text      a lower third (until the next caption, or `clear`)
+//   title Big text | small text     a big band along the bottom of the screen (until the next one)
+//   caption Title | small text      a band along the bottom (until the next caption, or `clear`)
 //   clear                           no card, no caption
 //   wait 4.5                        seconds before the next line
 //   match                           wait until a match is being played (then a moment more)
@@ -14,7 +14,8 @@
 //   fire EVENT [index]              an effect event (the game's, e.g. GLASS_BREAK 1, or the panel's)
 //   swap SLOT STEP                  the live player swap: slot 0-3 on court, step +1 / -1, 0 = back
 //   music next | previous
-//   panel camera|body|player|game|effects|fun|close
+//   panel camera|body|player|game|effects|fun|close [0-1]   (how far down the page)
+//   glide X Y Z YAW PITCH SECONDS   the free camera, flown there (degrees)
 //   # anything                      a comment
 //
 // Settings go in exactly as the game's Settings screen puts them in (src/settings.cpp), and
@@ -58,100 +59,159 @@ const char* kDefaultScript = R"(# OpenJam TE demo - F8 starts and stops it. Edit
 
 set fx.no_reflections=1 fx.p1.looks=1 fx.p2.looks=4 fx.p3.looks=2304 fx.p4.looks=72
 set fx.ball_extras=368 fx.p1.bursts=128 fx.p2.bursts=2 fx.p3.bursts=1 fx.p4.bursts=64
-set fx.show=1 fx.show_on=0 fx.repeat=0
+set fx.show=1 fx.show_on=0 fx.repeat=0 camera.dunk_cam=0 sound.announcer=1
 title OpenJam TE | Start a match: the demo begins when it does
 match
 # in the match: everything loaded off again until its turn
 set fx.p1.looks=0 fx.p2.looks=0 fx.p3.looks=0 fx.p4.looks=0 fx.ball_extras=0
 set fx.p1.bursts=0 fx.p2.bursts=0 fx.p3.bursts=0 fx.p4.bursts=0
+# the F10 panel on the right, clear of the captions at the bottom
+set panel.x=660 panel.y=16 panel.w=600 panel.h=540 panel.text=1
+# the computer plays everyone, so there is always something going on
+set game.cpu_only=1
 
 title OpenJam TE | NBA JAM: On Fire Edition on PC, remodded
 wait 5
-clear
 
-caption Cameras | 12 set views, first person, behind the player
-set camera.mode=4 camera.view=2
+caption Camera | F10 > CAMERA: 12 set views, free camera, behind the player, first person
+panel camera 0
 wait 4
-set camera.view=4
+panel close
+caption Behind the rim | F10 > CAMERA > Set views
+set camera.mode=4 camera.view=0
 wait 4
+set camera.view=1
+wait 4
+caption Overhead and isometric | F10 > CAMERA > Set views
+set camera.view=2
+wait 3.5
 set camera.view=6
-wait 4
+wait 3.5
+caption Baseline | F10 > CAMERA > Set views
 set camera.view=10
+wait 3.5
+caption Free camera | F10 > CAMERA > Free camera: fly it with the sticks, or mouse and keys
+glide 0 40 75 180 -30 2.5
+wait 2.5
+glide -46 14 32 125 -14 3.5
+wait 3.5
+glide -22 5 -30 60 -4 3.5
+wait 3.5
+glide 34 34 0 -90 -42 3.5
 wait 4
-set camera.mode=3
-caption Behind the player | Follows your player round the court
-wait 6
-set camera.mode=2
-caption First person | From the player's eyes
-wait 6
-set camera.mode=0
-caption Dunk cam | Cuts in for the dunks
-set camera.dunk_cam=1 camera.dunk_style=0
-wait 5
+caption Behind the player | F10 > CAMERA > Behind player
+set camera.mode=3 camera.follow=-1
+wait 7
+caption First person | F10 > CAMERA > First person, from the player's eyes
+set camera.mode=2 camera.first_person_eyes=1
+wait 7
+set camera.mode=0 camera.follow=-1
 
-caption Ball size | Small to huge, live
+caption Ball size | F10 > GAME > Ball size
+panel game 0
+wait 3
+panel close
 set game.ball_size=2.5
-wait 5
+wait 3
 set game.ball_size=0.6
 wait 3
-set game.ball_size=1.5
+set game.ball_size=1.8
 wait 3
 set game.ball_size=1
-caption Ball looks | The game's own fire, any time
+caption Ball looks | F10 > EFFECTS > The ball: the game's own fire, any time
+panel effects 0
+wait 3
+panel close
 set fx.ball=1
-wait 4
+wait 3
 set fx.ball=2
 wait 3
 set fx.ball=3
 wait 3
 set fx.ball=0
 
-caption Big heads | Any size, for everyone
-set heads.size_everyone=1 heads.size=2.2
-wait 4
-set heads.size=0.6
+caption Head size | F10 > BODY > Head size: one player or everyone
+panel body 1
 wait 3
-caption Animated heads and ball | Pulsing, all together
-set heads.size=1 animate.target=6 animate.style=0 animate.low=0.5 animate.high=3 animate.speed=1 animate.on=1
+panel close
+set heads.size_everyone=1 heads.size=2.4
+wait 3
+set heads.size=0.5
+wait 3
+set heads.size=1.6
+wait 3
+caption Animated heads | F10 > FUN > Animate: pulse, wave, wobble, grow and pop
+panel fun 0.35
+wait 3
+panel close
+set heads.size=1 animate.target=0 animate.style=1 animate.low=0.6 animate.high=2.6 animate.speed=0.8 animate.on=1
+wait 6
+set animate.style=2 animate.low=0.5 animate.high=3
+wait 6
+caption Heads and ball together | F10 > FUN > Animate
+set animate.target=6 animate.style=0 animate.low=0.6 animate.high=2.8 animate.speed=0.7
 wait 7
-set animate.on=0 heads.size_everyone=0
+set animate.on=0 heads.size_everyone=0 heads.size=1
 
-caption Body parts | Feet, hands, arms, the whole player
+caption Body parts | F10 > BODY: feet, hands, arms, legs, neck, chest
+panel body 0
+wait 3
+panel close
 set body.big_feet=3
-wait 4
-set body.hands=2.5
-wait 4
-set body.upper_arms=1.8 body.forearms=1.8
-wait 4
-set body.big_feet=1 body.hands=1 body.upper_arms=1 body.forearms=1 body.whole_player=1.5
-caption Giants | The whole player, live
-wait 4
+wait 3
+set body.big_feet=1 body.hands=2.6
+wait 3
+set body.hands=1 body.upper_arms=1.9 body.forearms=1.9
+wait 3
+set body.upper_arms=1 body.forearms=1 body.thighs=1.7 body.shins=1.7
+wait 3
+set body.thighs=1 body.shins=1 body.neck=2.5 body.chest=1.5
+wait 3
+set body.neck=1 body.chest=1
+caption Giants and minis | F10 > BODY > Whole player
+set body.whole_player=1.5
+wait 3
+set body.whole_player=0.7
+wait 3
 set body.whole_player=1
+caption Bodies, animated | F10 > FUN > Animate > Bodies
+set animate.target=2 animate.style=0 animate.low=0.6 animate.high=1.7 animate.speed=0.6 animate.on=1
+wait 6
+set animate.on=0
 
-caption Players on fire | Flames, burning bodies, orbs, trails
+caption Stats editor | F10 > PLAYER > Stats: each player's ten ratings and height, live
+panel player 1
+wait 7
+panel close
+
+caption Players on fire | F10 > EFFECTS > Each player: flames, burning bodies, orbs, trails
+panel effects 0.3
+wait 3
+panel close
 set fx.p1.looks=1 fx.p2.looks=4 fx.p3.looks=2304 fx.p4.looks=72
 set fx.p1.shoes=1 fx.p2.shoes=1 fx.p3.shoes=1 fx.p4.shoes=1
-wait 6
+wait 5
 set fx.p1.trail=1 fx.p2.trail=2 fx.p3.trail=1 fx.p4.trail=2
 wait 5
 set fx.p1.looks=0 fx.p2.looks=0 fx.p3.looks=0 fx.p4.looks=0
 set fx.p1.shoes=0 fx.p2.shoes=0 fx.p3.shoes=0 fx.p4.shoes=0
 set fx.p1.trail=0 fx.p2.trail=0 fx.p3.trail=0 fx.p4.trail=0
 
-caption Effects on the ball | Shatter, fire ring, teleport
+caption Effects on the ball | F10 > EFFECTS > On the ball now: shatter, fire ring, teleport
+panel effects 0.7
+wait 3
+panel close
 fire JBGL
 wait 2
 fire JBNV
 wait 2
 fire JBTP
 wait 2
-fire JBGL
-wait 2
-caption Ball on fire | And the effects going off every second
+caption Ball on fire | F10 > EFFECTS: ticked effects go off every second
 set fx.ball_extras=368 fx.repeat=2
 wait 6
 set fx.ball_extras=0 fx.repeat=0
-caption Player bursts | Meteor, fire ring, shatter
+caption Player bursts | F10 > EFFECTS > Bursts: meteor, fire ring, shatter
 fire J3XMT
 wait 2
 fire J2XNV
@@ -161,7 +221,7 @@ wait 2
 fire J4XGL
 wait 2
 
-caption The hoops | Burning nets, shattered glass
+caption The hoops | F10 > EFFECTS > The hoops: burning nets, shattered glass
 fire NET_BURN 0
 fire NET_BURN 1
 wait 4
@@ -175,12 +235,15 @@ wait 3
 fire NET_BURN_OFF 0
 fire NET_BURN_OFF 1
 
-caption Boss light show | A boss court's lasers and lights, on any court
+caption Boss light show | F10 > EFFECTS > Light show: a boss court's lasers, on any court
 set fx.show_on=1
 wait 7
 set fx.show_on=0
 
-caption Live player swap | Anyone in the game, mid-play: face, kit, number, ratings
+caption Live player swap | F10 > PLAYER > Swap players, or hold RB + d-pad
+panel player 0
+wait 3
+panel close
 swap 0 1
 wait 3
 swap 2 1
@@ -195,16 +258,20 @@ swap 2 0
 swap 3 0
 wait 2
 
-caption Classic announcer | The 1993 arcade calls, switched live
-set sound.announcer=1
-wait 6
-caption Music | Next track, any time
-music next
-wait 6
-
-caption Rules, live | Unlimited turbo; on fire after one basket
+caption Classic announcer | F10 > FUN > Sound: the 1993 arcade calls, switched live
+panel fun 0.15
+wait 3
+panel close
+set sound.announcer=0
+caption Rules, live | F10 > GAME: unlimited turbo, on fire after one basket
 set game.turbo_unlimited=15 game.rule.OnFire_BasketsToGoOnFire=1
-wait 8
+wait 14
+caption Music | F10 > FUN > Music: next track, any time
+panel fun 0
+music next
+wait 3
+panel close
+wait 4
 set game.turbo_unlimited=0 game.rule.OnFire_BasketsToGoOnFire=
 
 caption The F10 panel | Everything here, by pad, mouse or keyboard
@@ -403,7 +470,19 @@ void Step() {
     } else if (l.cmd == "music") {
       if (l.rest == "previous") NbaMusicPrevious(); else NbaMusicNext();
     } else if (l.cmd == "panel") {
-      NbaOverlayShow(l.rest == "close" ? -1 : PageOf(l.rest));
+      std::istringstream in(l.rest);
+      std::string page;
+      float scroll = -1.0f;
+      in >> page >> scroll;
+      NbaOverlayShow(page == "close" ? -1 : PageOf(page), scroll);
+    } else if (l.cmd == "glide") {
+      float v[6] = {0, 26, 89, 180, -13, 2};
+      std::istringstream in(l.rest);
+      for (float& x : v) in >> x;
+      for (const char* k : {"camera.mode", "camera.free_x", "camera.free_y", "camera.free_z", "camera.free_yaw",
+                            "camera.free_pitch"})
+        g_touched.insert(k);   // put back at the end like a setting
+      NbaCameraGlide(v[0], v[1], v[2], v[3], v[4], v[5]);
     } else if (l.cmd == "end") {
       g_at = g_lines.size();
     } else {
@@ -423,37 +502,30 @@ ImU32 Fade(ImU32 c, float a) {
   return (c & ~IM_COL32_A_MASK) | (ImU32(alpha) << IM_COL32_A_SHIFT);
 }
 
-void Draw(ImGuiIO& io) {
+// Both along the bottom of the screen, centred: the title (bigger) or the caption, with where
+// the setting is underneath.
+void Band(ImGuiIO& io, const std::string& top, const std::string& sub, double at, float top_px, float sub_px) {
   ImDrawList* dl = ImGui::GetForegroundDrawList();
   const float s = std::max(1.0f, io.DisplaySize.y / 720.0f);
   ImFont* big = NbaDisplayFont();
   ImFont* small = NbaTextFont();
   if (!big || !small) return;
-  if (!g_title.empty()) {
-    const float a = float(std::min(1.0, (Now() - g_title_at) / 0.4));
-    const float bs = 64 * s, ss = 24 * s;
-    const ImVec2 t = big->CalcTextSizeA(bs, FLT_MAX, 0, g_title.c_str());
-    const ImVec2 u = small->CalcTextSizeA(ss, FLT_MAX, 0, g_title_sub.c_str());
-    const float y = io.DisplaySize.y * 0.38f;
-    dl->AddRectFilled(ImVec2(0, y - 24 * s), ImVec2(io.DisplaySize.x, y + t.y + u.y + 34 * s), Fade(kPlate, a));
-    dl->AddLine(ImVec2(0, y - 24 * s), ImVec2(io.DisplaySize.x, y - 24 * s), Fade(kOrange, a), 3 * s);
-    dl->AddLine(ImVec2(0, y + t.y + u.y + 34 * s), ImVec2(io.DisplaySize.x, y + t.y + u.y + 34 * s), Fade(kOrange, a), 3 * s);
-    dl->AddText(big, bs, ImVec2((io.DisplaySize.x - t.x) / 2, y), Fade(kOrange, a), g_title.c_str());
-    dl->AddText(small, ss, ImVec2((io.DisplaySize.x - u.x) / 2, y + t.y + 8 * s), Fade(kWhite, a), g_title_sub.c_str());
-  }
-  if (!g_caption.empty()) {
-    const float a = float(std::min(1.0, (Now() - g_caption_at) / 0.3));
-    const float slide = (1.0f - a) * 40 * s;
-    const float bs = 38 * s, ss = 21 * s;
-    const ImVec2 t = big->CalcTextSizeA(bs, FLT_MAX, 0, g_caption.c_str());
-    const ImVec2 u = small->CalcTextSizeA(ss, FLT_MAX, 0, g_caption_sub.c_str());
-    const float w = std::max(t.x, u.x) + 40 * s, h = t.y + u.y + 26 * s;
-    const ImVec2 p(48 * s - slide, io.DisplaySize.y - h - 70 * s);
-    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), Fade(kPlate, a), 6 * s);
-    dl->AddRectFilled(p, ImVec2(p.x + 6 * s, p.y + h), Fade(kOrange, a), 6 * s, ImDrawFlags_RoundCornersLeft);
-    dl->AddText(big, bs, ImVec2(p.x + 22 * s, p.y + 8 * s), Fade(kOrange, a), g_caption.c_str());
-    dl->AddText(small, ss, ImVec2(p.x + 22 * s, p.y + 12 * s + t.y), Fade(kWhite, a), g_caption_sub.c_str());
-  }
+  const float a = float(std::min(1.0, (Now() - at) / 0.3));
+  const float bs = top_px * s, ss = sub_px * s;
+  const ImVec2 t = big->CalcTextSizeA(bs, FLT_MAX, 0, top.c_str());
+  const ImVec2 u = small->CalcTextSizeA(ss, FLT_MAX, 0, sub.c_str());
+  const float h = t.y + (sub.empty() ? 0 : u.y + 6 * s) + 22 * s;
+  const float y0 = io.DisplaySize.y - h - 10 * s + (1.0f - a) * 20 * s;
+  dl->AddRectFilled(ImVec2(0, y0), ImVec2(io.DisplaySize.x, y0 + h), Fade(kPlate, a));
+  dl->AddLine(ImVec2(0, y0), ImVec2(io.DisplaySize.x, y0), Fade(kOrange, a), 3 * s);
+  dl->AddText(big, bs, ImVec2((io.DisplaySize.x - t.x) / 2, y0 + 10 * s), Fade(kOrange, a), top.c_str());
+  if (!sub.empty())
+    dl->AddText(small, ss, ImVec2((io.DisplaySize.x - u.x) / 2, y0 + 14 * s + t.y), Fade(kWhite, a), sub.c_str());
+}
+
+void Draw(ImGuiIO& io) {
+  if (!g_title.empty()) Band(io, g_title, g_title_sub, g_title_at, 54, 24);
+  else if (!g_caption.empty()) Band(io, g_caption, g_caption_sub, g_caption_at, 36, 21);
 }
 
 }  // namespace

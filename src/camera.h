@@ -34,6 +34,9 @@ void NbaCameraResetOffset();
 // Back to the game's own camera: out of camera mode, the game's camera, this view's offset
 // gone (Share + R3; the CAMERA page's "Game camera"). Other camera settings are kept.
 void NbaCameraDefault();
+// The demo's fly-through: switch to the free camera and glide it to eye (x, y, z), yaw and
+// pitch in degrees, over secs.
+void NbaCameraGlide(float x, float y, float z, float yaw_deg, float pitch_deg, float secs);
 // A match is being played: the match camera was seen in the last moment (not the menus).
 bool NbaCameraInMatch();
 // Everything on the CAMERA page back to how it starts (leaving camera mode first).
@@ -44,6 +47,10 @@ void NbaCameraUi();
 // gCameraPos, tViewProjection): ours goes in straight away, so what the game builds later in
 // the frame (camera-facing head cards and sprites) is built for our camera too.
 void NbaCameraSetView(PPCRegister& r27);
+
+// Mid-asm hook at the start of sub_82812B40 (r3 = a player): which picture of the head sheet is
+// drawn, worked out from our camera when it's ours.
+bool NbaHeadCell(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5);
 
 // From the pad hook: turn a left stick (x right, y up, -1..1) so it is relative to our camera
 // rather than the game's. False (unchanged) when the game's camera is in use.

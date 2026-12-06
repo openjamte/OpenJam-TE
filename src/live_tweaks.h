@@ -24,8 +24,9 @@ void NbaLiveTweaksCreate(rex::ui::ImGuiDrawer* drawer);
 
 // While the F10 panel is open it has the controller: the game is handed an untouched pad.
 bool NbaOverlayWantsPad();
-// Open the panel on a page (0 camera ... 5 fun), or close it (-1), on its next frame (the demo).
-void NbaOverlayShow(int page);
+// Open the panel on a page (0 camera ... 5 fun), or close it (-1), on its next frame (the demo);
+// scroll 0-1 shows that far down the page (-1 leaves it).
+void NbaOverlayShow(int page, float scroll = -1.0f);
 // Reset everything in the panel (as its button does), on its next frame.
 void NbaOverlayResetAll();
 // A player object on court by record name ("jason_kidd"), from the panel's list; 0 if none.

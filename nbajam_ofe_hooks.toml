@@ -349,3 +349,16 @@ registers = ["r3", "r12"]
 address = 0x82281F1C
 name = "NbaFrameStepSeen"
 registers = ["r29"]
+
+# The heads' pictures: the start of sub_82812B40 (r3 = the player), which turns the head state's
+# picture number ([player+0x84]+0x90) into where on the head sheet to draw from. The number comes
+# from the animations, made for the game's own sideline camera; with our camera elsewhere it is
+# worked out again here, from where our camera is, just before the head is drawn.
+# Its outputs are two vectors, u = r4.x * u + r4.w and v = r5.y * v + r5.w (a 4 x 2 grid of 256
+# cells); the small 128 cells on the sheet (the back of the head among them) can't be reached by a
+# number, so for those the hook writes the vectors itself and the function is skipped.
+[[midasm_hook]]
+address = 0x82812B40
+name = "NbaHeadCell"
+registers = ["r3", "r4", "r5"]
+return_on_true = true

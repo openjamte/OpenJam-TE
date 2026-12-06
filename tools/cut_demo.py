@@ -69,5 +69,13 @@ for i, (t, label) in enumerate(captions):
     if i:
         marks.append((a, title))
     print("  %s  %.1f-%.1f s" % (name, a, b))
+# YouTube chapters: each at least 10 s, so short sections join the one before ("A / B")
+merged = []
+for t, title in marks:
+    if merged and t - merged[-1][0] < 10.0:
+        merged[-1][1].append(title)
+    else:
+        merged.append([t, [title]])
+chapters = ["%d:%02d %s" % (int(t) // 60, int(t) % 60, " / ".join(names)) for t, names in merged]
 open(os.path.join(out, "chapters.txt"), "w", encoding="utf-8").write("\n".join(chapters) + "\n")
 print("chapters:", os.path.join(out, "chapters.txt"))

@@ -207,6 +207,11 @@ uint32_t GetU(const uint8_t* p) {
   return __builtin_bswap32(w);
 }
 
+void PutU(uint8_t* p, uint32_t v) {
+  v = __builtin_bswap32(v);
+  std::memcpy(p, &v, 4);
+}
+
 uint8_t* Param(uint8_t* base, uint32_t table, uint32_t off) {
   if (!Readable(base + table + off, 4)) return nullptr;
   const uint32_t param = GetU(base + table + off);
@@ -357,24 +362,34 @@ void FindBodies(uint8_t* base, std::vector<uint32_t> named) {   // from the over
         ok_hi = lo + mbi.RegionSize;
         return p + n <= ok_hi;
       };
-      for (uint32_t a = lowest - 16; a > lowest - 0x40000; a -= 16) {
+      // Bodies are objects of the same class cands the named players: usually all just below them,
+      // in some matches all just above, and in some split round them. Every one within reach
+      // either side, the nearest ones taken.
+      const uint32_t highest = named.back();
+      std::vector<std::pair<uint32_t, uint32_t>> cands;   // (distance to the named block, address)
+      for (uint32_t a = lowest - 0x40000; a < highest + 0x40000; a += 16) {
         if (!readable(base + a, 0x900)) continue;
         if (GetU(base + a) != vtable) continue;
         if (std::find(named.begin(), named.end(), a) != named.end()) continue;
-        bodies.push_back(a);
-        if (bodies.size() == named.size()) break;
+        const uint32_t d = a < lowest ? lowest - a : a > highest ? a - highest : 0;
+        cands.emplace_back(d, a);
       }
-      // Some matches (another roster) put them just above the named players instead.
-      if (bodies.size() < named.size()) {
-        bodies.clear();
-        const uint32_t highest = named.back();
-        for (uint32_t a = highest + 16; a < highest + 0x40000; a += 16) {
-          if (!readable(base + a, 0x900)) continue;
-          if (GetU(base + a) != vtable) continue;
-          bodies.push_back(a);
-          if (bodies.size() == named.size()) break;
-        }
-        if (bodies.size() < named.size()) bodies.clear();
+      // as before when they're all on one side (below first); else the nearest
+      std::vector<uint32_t> below, above;
+      for (const auto& [d, at] : cands) (at < lowest ? below : above).push_back(at);
+      auto nearest_first = [](std::vector<uint32_t>& v, bool down) {
+        std::sort(v.begin(), v.end());
+        if (down) std::reverse(v.begin(), v.end());
+      };
+      nearest_first(below, true);
+      nearest_first(above, false);
+      if (below.size() >= named.size()) {
+        bodies.assign(below.begin(), below.begin() + long(named.size()));
+      } else if (above.size() >= named.size()) {
+        bodies.assign(above.begin(), above.begin() + long(named.size()));
+      } else if (cands.size() >= named.size()) {
+        std::sort(cands.begin(), cands.end());
+        for (size_t i = 0; i < named.size(); ++i) bodies.push_back(cands[i].second);
       }
     }
   }
@@ -515,7 +530,11 @@ void TrackYours(uint8_t* base) {   // with g_lock held, on the render thread
 
 // Right stick: look around / orbit, springing back when let go.
 float g_look_yaw = 0.0f, g_look_pitch = 0.0f;   // g_lock
-bool g_fp_eyes = false;                          // g_lock: first person from the eyes, not over the shoulder
+bool g_fp_eyes = true;                           // g_lock: first person from the eyes, not over the shoulder
+// g_lock: where the back-of-head picture sits on the neck, as a part of the head picture: right and up.
+// The game places its head pictures for its own camera, in front; from behind they sit low and to the left.
+constexpr float kBackDx = 0.10f, kBackDy = 0.10f;
+float g_back_dx = kBackDx, g_back_dy = kBackDy;
 void UpdateLook() {   // with g_lock held, every pass
   static uint64_t last = 0;
   const uint64_t now = NbaNowMs();
@@ -668,9 +687,11 @@ void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
   const float rx = -dz, rz = dx;   // the player's right as we look
   c.yaw = std::atan2(dx, dz);
   if (mode == kFirst && g_fp_eyes) {
-    c.eye[0] = hips[0] + dx * 0.8f;
-    c.eye[1] = hips[1] + 8.2f;
-    c.eye[2] = hips[2] + dz * 0.8f;
+    // ahead of the head: the head is a picture card turned to the camera, so from inside it
+    // the player's own face would fill the view
+    c.eye[0] = hips[0] + dx * 2.2f;
+    c.eye[1] = hips[1] + 8.0f;
+    c.eye[2] = hips[2] + dz * 2.2f;
     c.pitch = -0.08f + g_look_pitch;
   } else if (mode == kFirst) {   // close, just behind the right shoulder: you see yourself and the ball
     c.eye[0] = hips[0] - dx * 7.0f + rx * 2.5f;
@@ -782,6 +803,21 @@ Cam Blend(const Cam& a, const Cam& b, float t) {
   c.yaw = a.yaw + dy * t;
   c.pitch = a.pitch + (b.pitch - a.pitch) * t;
   return c;
+}
+
+// A glide of the free camera (the demo's fly-through): from where it is to `to` over a time.
+struct Glide {
+  bool on = false;
+  Cam from, to;
+  uint64_t t0 = 0;
+  float secs = 1;
+} g_glide;   // g_lock
+void GlideStep() {   // with g_lock held, every pass
+  if (!g_glide.on || g_mode.load() != kFree) return;
+  float t = float(NbaNowMs() - g_glide.t0) / 1000.0f / g_glide.secs;
+  if (t >= 1.0f) { t = 1.0f; g_glide.on = false; }
+  t = t * t * (3.0f - 2.0f * t);   // ease in and out
+  g_free = Blend(g_glide.from, g_glide.to, t);
 }
 
 // The dunk cam: when a player is high in the air near a hoop, circle them at their height, then
@@ -1117,10 +1153,38 @@ void NbaCameraPass(PPCRegister& r28, PPCRegister& r30) {
   if (!g_bodies.empty()) {
     FindHips(base);
     TrackYours(base);
+    // NBAJAM_OBJ_DUMP=path (research): 30 s into the match, the bodies and the named players,
+    // 16 KB each, to path (name, address, bytes) - for finding per-player state by diffing runs
+    static const std::string dump = NbaEnv("NBAJAM_OBJ_DUMP");
+    static uint64_t first = 0;
+    static bool dumped = false;
+    if (!dump.empty() && !dumped) {
+      if (!first) first = NbaNowMs();
+      if (NbaNowMs() - first > 30000) {
+        dumped = true;
+        if (FILE* f = std::fopen(dump.c_str(), "wb")) {
+          auto put = [&](const std::string& name, uint32_t obj) {
+            if (!Readable(base + obj, 0x4000)) return;
+            char head[64]{};
+            std::snprintf(head, sizeof(head), "%s", name.c_str());
+            std::fwrite(head, 1, 60, f);
+            const uint32_t be = __builtin_bswap32(obj);
+            std::fwrite(&be, 4, 1, f);
+            std::fwrite(base + obj, 1, 0x4000, f);
+          };
+          for (size_t i = 0; i < g_bodies.size(); ++i) put("body" + std::to_string(i), g_bodies[i]);
+          for (const auto& [n, o] : g_players) put(n, o);
+          put("hud", kP1Slot & ~0xFFFu);
+          std::fclose(f);
+          REXLOG_INFO("camera: objects dumped to {} (hud slot byte {}, yours body {})", dump, base[kP1Slot], g_auto);
+        }
+      }
+    }
   }
   CheckPaused(base);
   UpdateLook();
   DunkCam(base);
+  GlideStep();
   FollowPlayer(base);
   ViewCamera(base);
   GameOrbit();
@@ -1215,7 +1279,9 @@ void NbaCameraResetAll() {
   g_mode = kGame;
   g_dk.phase = 0;
   g_view = 0;
-  g_fp_eyes = false;
+  g_fp_eyes = true;
+  g_back_dx = kBackDx;
+  g_back_dy = kBackDy;
   g_fov = 0.0f;
   g_free = Cam();
   g_dunk_cam = false;
@@ -1238,6 +1304,12 @@ void NbaCameraSettings(bool save) {
   NbaSettingI(save, "camera.view", g_view);
   if (g_view < 0 || g_view >= kViewCount) g_view = 0;
   NbaSettingB(save, "camera.first_person_eyes", g_fp_eyes);
+  NbaSettingI(save, "camera.follow", g_follow);   // which player first person / behind follow; -1 yours
+  if (g_follow < -1 || g_follow > 9) g_follow = -1;
+  NbaSettingF(save, "camera.head_back_x", g_back_dx);
+  NbaSettingF(save, "camera.head_back_y", g_back_dy);
+  g_back_dx = std::clamp(g_back_dx, -0.3f, 0.3f);
+  g_back_dy = std::clamp(g_back_dy, -0.3f, 0.3f);
   NbaSettingF(save, "camera.free_fov", g_fov);
   // the free camera's place: only while it's the one in use (the other views move it every frame)
   if (!save || mode == kFree) {
@@ -1268,6 +1340,21 @@ void NbaCameraSettings(bool save) {
       NbaSettingF(save, k + "yaw", a.yaw);
       NbaSettingF(save, k + "pitch", a.pitch);
     }
+}
+
+void NbaCameraGlide(float x, float y, float z, float yaw_deg, float pitch_deg, float secs) {
+  std::lock_guard<std::mutex> g(g_lock);
+  if (g_mode.load() != kFree) {   // start from where the camera is now
+    if (g_have_game && g_mode.load() == kGame) g_free = Cam::FromView(g_game);
+    g_mode = kFree;
+  }
+  g_glide.from = g_free;
+  g_glide.to.eye[0] = x; g_glide.to.eye[1] = y; g_glide.to.eye[2] = z;
+  g_glide.to.yaw = yaw_deg / 57.2958f;
+  g_glide.to.pitch = pitch_deg / 57.2958f;
+  g_glide.t0 = NbaNowMs();
+  g_glide.secs = std::fmax(0.05f, secs);
+  g_glide.on = true;
 }
 
 bool NbaCameraInMatch() { return NbaNowMs() - g_game_seen_at.load() < 1500; }
@@ -1425,6 +1512,13 @@ void NbaCameraUi() {
   } else {
     ImGui::TextDisabled("(no gameplay camera seen yet - start a match)");
   }
+  if (mode != kGame && ImGui::TreeNode("Back of the head on the neck")) {
+    ImGui::SliderFloat("right##back", &g_back_dx, -0.3f, 0.3f, "%.2f");
+    ImGui::SliderFloat("up##back", &g_back_dy, -0.3f, 0.3f, "%.2f");
+    if (ImGui::Button("Back to the default##back")) { g_back_dx = kBackDx; g_back_dy = kBackDy; }
+    ImGui::TextDisabled("moves the picture seen from behind a player");
+    ImGui::TreePop();
+  }
 }
 
 void NbaCameraSceneDone(PPCRegister& r1) {
@@ -1435,6 +1529,50 @@ void NbaCameraSceneDone(PPCRegister& r1) {
   std::memcpy(g_saved_at[1], g_saved[1], 16);
   std::memcpy(g_saved_at[2], g_saved[2], 64);
   g_borrowed = false;
+}
+
+// The heads: a player's head is a picture card, and which picture (front, side, back three-
+// quarter, from a sheet) is in the head state ([player+0x84]+0x90): n > 0 is cell n-1, n < 0 the
+// same cell mirrored; 1-5 are front views (expressions), 6 the side, 7 the back three-quarter;
+// the small ones 8 back three-quarter, 9 side, 10 front three-quarter, 11 the back. The game doesn't work it out from the camera - its animations carry it, made
+// for the game's own sideline camera - so with ours somewhere else (behind the player, say) the
+// face was always towards us. Here it's worked out again from where our camera is, every frame
+// before the heads are drawn. The head's place is the state's +0xB0.
+// Returns the picture wanted (0 = leave it); a small cell (|n| 8-11) isn't written to the state.
+int FixHead(uint8_t* base, uint32_t obj, const std::string& name, const Cam& cam) {   // with g_lock held
+  if (!Readable(base + obj + 0x84, 4)) return 0;
+  const uint32_t st = GetU(base + obj + 0x84);
+  if (st < 0x40000000u || !Readable(base + st + 0x90, 0x30)) return 0;
+  const int32_t n = int32_t(GetU(base + st + 0x90));
+  if (n == 0 || n > 11 || n < -11) return 0;
+  const float hx = GetF(base + st + 0xB0), hz = GetF(base + st + 0xB8);
+  float fx, fz;
+  if (!NbaBodyFacing(hx, hz, &fx, &fz)) return 0;
+  float cx = cam.eye[0] - hx, cz = cam.eye[2] - hz;
+  const float cn = std::sqrt(cx * cx + cz * cz);
+  if (cn < 0.5f) return 0;   // the camera is in the head (first person)
+  cx /= cn;
+  cz /= cn;
+  const float facing_us = fx * cx + fz * cz;   // 1: facing the camera
+  const float right = fx * cz - fz * cx;       // > 0: the nose points right on screen
+  int want;
+  if (facing_us > 0.5f) want = std::abs(n) <= 5 ? std::abs(n) : 5;   // keep the expression
+  else if (facing_us > -0.35f) want = right > 0 ? 6 : -6;
+  else if (facing_us > -0.85f) want = right > 0 ? 7 : -7;
+  else want = 11;   // straight from behind: the back of the head
+  static const bool flip = NbaEnvOn("NBAJAM_HEAD_FLIP");   // tests: the other mirror
+  if (flip && (std::abs(want) == 6 || std::abs(want) == 7)) want = -want;
+  static const int force = std::atoi(NbaEnv("NBAJAM_HEAD_FORCE").c_str());   // research: one cell for all
+  if (force) want = force;
+  if (want != n && std::abs(want) <= 7) PutU(base + st + 0x90, uint32_t(want));
+  static const bool trace = NbaEnvOn("NBAJAM_HEAD_TRACE");
+  static std::unordered_map<uint32_t, uint64_t> said;
+  if (trace && NbaNowMs() - said[obj] > 500) {
+    said[obj] = NbaNowMs();
+    REXLOG_INFO("heads: {} at ({:.1f} {:.1f}) facing ({:.2f} {:.2f}) cam ({:.1f} {:.1f}) us {:.2f} right {:.2f}: {} -> {}",
+                name, hx, hz, fx, fz, cam.eye[0], cam.eye[2], facing_us, right, n, want);
+  }
+  return want;
 }
 
 void NbaCameraSetView(PPCRegister& r27) {
@@ -1453,6 +1591,35 @@ void NbaCameraSetView(PPCRegister& r27) {
   cur.Eye(ce);
   if (!(ce[1] > 8.0f && std::abs(cur.R(1, 0)) < 1e-3f)) return;   // the gameplay camera only
   WriteParams(base, Shown().ToView());
+}
+
+bool NbaHeadCell(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5) {
+  static const bool off = NbaEnv("NBAJAM_HEAD_ANGLES") == "0";
+  if (off) return false;
+  uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+  int want = 0;
+  float dx = 0.0f, dy = 0.0f;
+  {
+    std::lock_guard<std::mutex> g(g_lock);
+    if ((g_mode.load() == kGame && !g_orbiting) || !g_have_game) return false;   // the game's camera: its own pictures
+    want = FixHead(base, r3.u32, "player", Shown());
+    dx = g_back_dx;
+    dy = g_back_dy;
+  }
+  if (std::abs(want) < 8 || !Readable(base + r4.u32, 16) || !Readable(base + r5.u32, 16)) return false;
+  // a small cell: 128 x 128 at (768 + 128 (k % 2), 256 + 128 (k / 2)) on the 1024 x 512 sheet
+  const int k = std::abs(want) - 8;
+  const float x = (768.0f + 128.0f * float(k % 2)) / 1024.0f, y = (256.0f + 128.0f * float(k / 2)) / 512.0f;
+  const bool mirror = want < 0;
+  // the back (k 3): moved to sit on the neck; the picture moves right as the window on the sheet moves left
+  const float sx = k == 3 ? (mirror ? dx : -dx) * 0.125f : 0.0f, sy = k == 3 ? dy * 0.25f : 0.0f;
+  const float u[4] = {mirror ? -0.125f : 0.125f, 0, 0, (mirror ? x + 0.125f : x) + sx};
+  const float v[4] = {0, 0.25f, 0, y + sy};
+  for (int i = 0; i < 4; ++i) {
+    PutF(base + r4.u32 + 4 * i, u[i]);
+    PutF(base + r5.u32 + 4 * i, v[i]);
+  }
+  return true;   // the function's own work is done
 }
 
 bool NbaCameraStick(float* x, float* y) {
