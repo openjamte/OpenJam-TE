@@ -328,8 +328,8 @@ void Record(uint32_t state, uint32_t out, uint32_t field) {
 }  // namespace
 
 // ----------------------------------------------------------------- replace
-// NBAJAM_ANIM_REPLACE=1: clips listed in anim_replace.bin (next to the exe; made by
-// nbajam-ofe-tools ant/scripts/bvh_to_anim.py) play our frames instead of their own.
+// Clips listed in anim_replace.bin (next to the exe; made by the editor's Animations tab or
+// ant/scripts/bvh_to_anim.py) play those frames instead of their own.
 // Same place as the recorder: right after the game evaluates a block, before it
 // reads it, overwrite the block's frames in place. Records: 'REPL', AnimId, keys,
 // bytes per frame (all little-endian u32), then keys frames in the game's layout
@@ -344,11 +344,13 @@ struct Replacement {
 const std::unordered_map<uint32_t, Replacement>& Replacements() {
   static const std::unordered_map<uint32_t, Replacement> table = [] {
     std::unordered_map<uint32_t, Replacement> t;
-    if (!NbaEnvOn("NBAJAM_ANIM_REPLACE")) return t;
+    // on when anim_replace.bin is there (the editor's Animations tab writes it), or
+    // NBAJAM_ANIM_REPLACE=1; NBAJAM_ANIM_REPLACE=0 turns it off
+    if (NbaEnv("NBAJAM_ANIM_REPLACE") == "0") return t;
     const std::string path = (NbaExeDir() / "anim_replace.bin").string();
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) {
-      REXLOG_WARN("anim replace: {} not found", path);
+      if (NbaEnvOn("NBAJAM_ANIM_REPLACE")) REXLOG_WARN("anim replace: {} not found", path);
       return t;
     }
     uint32_t head[4];

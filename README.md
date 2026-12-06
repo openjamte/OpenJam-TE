@@ -14,6 +14,7 @@
   - **Teams:** names and colours; new teams from a logo and two colours
   - **Team packs:** export a whole team and import it into any game or mod
   - **Music:** your own song on the title screen; choose the soundtrack
+  - **Animations:** any player doing any of the game's 587 animations in 3D; edit them in Blender and put them back in the game
   - **Classic arcade:** the 1993 pixel heads for 31 legends, and Tournament Edition's announcer
   - **Rules and gameplay:** match rules, speed, dunk range, shot chance, and 382,000 more values
   - **Saves:** unlock all players, teams and Jam Store items
@@ -164,6 +165,8 @@
   - **music**: your own songs as the title music or in the soundtrack
   - **classic arcade**: the 1993 game's pixel heads for 31 legends, and Tournament Edition's announcer ("He's on fire!")
     - Made from your own MAME romsets. Nothing from the arcade game is included.
+  - **animations**: view them in 3D, open them in Blender, and put edited ones back in the game (TE plays `anim_replace.bin` beside the exe)
+  - **new mods**: a copy of the base game to change, in seconds
   - **patches**: share your changes as small `.jampatch` files
 
 ## For developers
