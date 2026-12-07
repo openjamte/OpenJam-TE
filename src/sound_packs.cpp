@@ -15,6 +15,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -129,10 +130,19 @@ void EachRegion(F&& f) {
 }
 
 // Which version is in memory at `at`, or -1.
+// The game maps and frees memory as it loads, so a region seen a moment ago can be gone by the
+// time it is read. ReadProcessMemory on ourselves says so instead of faulting (this project is
+// built without asynchronous exceptions, so __try would not catch it).
+bool Copy(uint64_t at, void* out, size_t n) {
+  SIZE_T got = 0;
+  return ReadProcessMemory(GetCurrentProcess(), Base() + at, out, n, &got) && got == n;
+}
+
 int Which(const Pack& p, uint32_t at) {
-  const uint8_t* m = Base() + at;
+  std::vector<uint8_t> m(p.hi - p.lo);
+  if (!Copy(uint64_t(at) + p.lo, m.data(), m.size())) return -1;
   for (size_t v = 0; v < p.versions.size(); ++v)
-    if (std::memcmp(m + p.lo, p.versions[v].bytes.data() + p.lo, p.hi - p.lo) == 0) return int(v);
+    if (std::memcmp(m.data(), p.versions[v].bytes.data() + p.lo, m.size()) == 0) return int(v);
   return -1;
 }
 
@@ -142,11 +152,17 @@ uint32_t Find(const Pack& p) {
   const auto& first = p.versions[0].bytes;
   if (first.size() < 64) return 0;
   uint32_t found = 0;
+  constexpr uint64_t kChunk = 1 << 20;
+  std::vector<uint8_t> buf(kChunk + 48);
   EachRegion([&](uint64_t start, uint64_t end) {
-    const uint8_t* m = Base();
-    for (uint64_t a = start; a + first.size() <= end; a += 4) {
-      if (m[a] != first[0] || std::memcmp(m + a, first.data(), 48) != 0) continue;
-      if (Which(p, uint32_t(a)) >= 0) { found = uint32_t(a); return false; }
+    for (uint64_t c = start; c + first.size() <= end; c += kChunk) {
+      const uint64_t n = std::min<uint64_t>(kChunk + 48, end - c);   // + 48: a match across chunks
+      if (!Copy(c, buf.data(), size_t(n))) continue;                  // gone meanwhile: skip it
+      for (uint64_t a = c; a < c + kChunk && a + first.size() <= end; a += 4) {
+        const uint8_t* m = buf.data() + (a - c);
+        if (m[0] != first[0] || std::memcmp(m, first.data(), 48) != 0) continue;
+        if (Which(p, uint32_t(a)) >= 0) { found = uint32_t(a); return false; }
+      }
     }
     return true;
   });
@@ -162,7 +178,8 @@ void Apply(Pack& p) {   // g_lock
     const auto& have = p.versions[size_t(now)].bytes;
     // only the bytes that differ, so nothing else the game holds there is touched
     for (size_t i = p.lo; i < p.hi; ++i)
-      if (want[i] != have[i]) Base()[p.at + i] = want[i];
+      if (want[i] != have[i])
+        WriteProcessMemory(GetCurrentProcess(), Base() + p.at + i, &want[i], 1, nullptr);
     REXLOG_INFO("sound: {} -> {}", p.label, p.versions[size_t(p.want)].label);
   }
   p.shown = p.want;
