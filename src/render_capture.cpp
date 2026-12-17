@@ -1,6 +1,7 @@
 #include "render_capture.h"
 
 #include "host.h"
+#include "pose_probe.h"
 
 #include <charconv>
 #include <fstream>
@@ -53,6 +54,9 @@ class RenderCapture final : public rex::ui::ImGuiDialog {
       }
     }
     out.close();
+    // the players' poses and the camera of the last few frames, beside the picture
+    // (NBAJAM_POSE_DUMP=1; tools/pose_research in the editor repo reads it)
+    NbaPoseDumpWrite(std::filesystem::path(path_) += ".poses");
     if (out) {
       REXLOG_INFO("render capture: {} x {} -> {}", image.width, image.height,
                   path_.string());

@@ -2,7 +2,13 @@
 
 #pragma once
 
+#include <filesystem>
+
 #include <rex/ppc/context.h>
+
+// NBAJAM_POSE_DUMP=1: write the last few frames' world-space poses and camera (kept by the
+// hooks below) to a file - called by the render capture beside its picture.
+void NbaPoseDumpWrite(const std::filesystem::path& path);
 
 // Entry of sub_82653AC0 (blend two stored poses into a world-space skeleton).
 void NbaPoseBlendEntry(PPCRegister& r3);
