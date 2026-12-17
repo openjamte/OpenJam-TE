@@ -22,6 +22,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -51,6 +53,21 @@ std::vector<Part> g_parts;
 bool g_loaded = false, g_load_failed = false;
 std::atomic<bool> g_on{false};
 std::atomic<bool> g_cull{true};
+std::atomic<bool> g_hide_game{true};
+// Game updates back to show: the picture trails the newest pose by one (measured with
+// NBAJAM_LIVE_RENDER_COMPARE - the game's running players sit under the pose one update old)
+constexpr int kDelay = 1;
+
+// What the last few draws saw - the skeletons and the camera - so one a few draws old can be shown
+struct Seen {
+  bool ok = false;
+  float V[16], P[16];
+  int n = 0;
+  NbaLiveSkeleton skels[8];
+};
+constexpr int kSeen = 10;
+Seen g_seen[kSeen];
+int g_seen_at = 0;
 
 template <typename T>
 bool Get(std::ifstream& f, T* v, size_t n = 1) {
@@ -147,19 +164,88 @@ float Clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 
 }  // namespace
 
-void NbaLiveRenderSet(bool on) { g_on = on; }
+void NbaLiveRenderSet(bool on) {
+  g_on = on;
+  if (!on) NbaLivePoseHide(false);
+}
+void NbaLiveRenderHideGame(bool hide) { g_hide_game = hide; }
+bool NbaLiveRenderHidesGame() { return g_hide_game; }
 bool NbaLiveRenderOn() { return g_on; }
+
+static void DrawPoses(const Seen& seen, ImU32 tint);
+static const Seen& Back(int draws) { return g_seen[(g_seen_at - std::clamp(draws, 0, kSeen - 1) + kSeen) % kSeen]; }
 
 void NbaLiveRenderDraw() {
   static const bool env = NbaEnvOn("NBAJAM_LIVE_RENDER");
   static bool env_done = false;
   if (env && !env_done) { env_done = true; g_on = true; }
-  if (!g_on || !Load()) return;
-  float V[16], P[16];
-  if (!NbaLiveCamera(V, P)) return;
-  static NbaLiveSkeleton skels[8];
-  const int n = NbaLiveSkeletons(skels, 8);
-  if (!n) return;
+  if (!g_on || !Load()) {
+    NbaLivePoseHide(false);
+    return;
+  }
+  // NBAJAM_LIVE_RENDER_SHOW_GAME=1 (tests): both, ours over the game's
+  static const bool show_game = NbaEnvOn("NBAJAM_LIVE_RENDER_SHOW_GAME");
+  NbaLivePoseHide(g_hide_game && !show_game);
+  {   // the game as it is now - a new entry only when it has moved on (we draw far more often
+      // than it updates), so "back" counts the game's updates
+    static Seen now;
+    now.ok = NbaLiveCamera(now.V, now.P);
+    now.n = now.ok ? NbaLiveSkeletons(now.skels, 8) : 0;
+    const Seen& last = g_seen[g_seen_at];
+    bool moved = now.ok != last.ok || now.n != last.n || std::memcmp(now.V, last.V, sizeof(now.V)) != 0;
+    for (int k = 0; k < now.n && !moved; ++k)
+      moved = now.skels[k].skeleton != last.skels[k].skeleton ||
+              std::memcmp(now.skels[k].p, last.skels[k].p, sizeof(float) * 3 * size_t(now.skels[k].joints)) != 0 ||
+              std::memcmp(now.skels[k].q, last.skels[k].q, sizeof(float) * 4 * size_t(now.skels[k].joints)) != 0;
+    if (moved) {
+      g_seen_at = (g_seen_at + 1) % kSeen;
+      g_seen[g_seen_at] = now;
+    }
+  }
+  // NBAJAM_LIVE_RENDER_TRACE=1 (tests): how often a skeleton is torn (a joint further from its
+  // hips than any body reaches), by how many draws back
+  static const bool trace = NbaEnvOn("NBAJAM_LIVE_RENDER_TRACE");
+  if (trace) {
+    static uint64_t draws = 0, torn[kSeen] = {}, logged = 0;
+    ++draws;
+    for (int d = 0; d < kSeen; ++d) {
+      const Seen& s = Back(d);
+      bool bad = false;
+      for (int k = 0; k < s.n && !bad; ++k)
+        for (int j = 0; j < s.skels[k].joints && !bad; ++j) {
+          const float *p = s.skels[k].p[j], *h = s.skels[k].p[0];
+          const float dx = p[0] - h[0], dy = p[1] - h[1], dz = p[2] - h[2];
+          bad = dx * dx + dy * dy + dz * dz > 10.0f * 10.0f;
+        }
+      if (bad) ++torn[d];
+    }
+    if (NbaNowMs() - logged > 5000) {
+      logged = NbaNowMs();
+      REXLOG_INFO("live render torn: {} draws; by draws back 0..9: {} {} {} {} {} {} {} {} {} {}", draws, torn[0], torn[1],
+                  torn[2], torn[3], torn[4], torn[5], torn[6], torn[7], torn[8], torn[9]);
+    }
+  }
+  // NBAJAM_LIVE_RENDER_COMPARE=1 (tests, with SHOW_GAME): several delays at once, see-through
+  // tints - updates back 0 red, 1 orange, 2 green, 3 cyan; the one on the game's players is right
+  static const bool compare = NbaEnvOn("NBAJAM_LIVE_RENDER_COMPARE");
+  if (compare) {
+    static const ImU32 kTint[4] = {IM_COL32(255, 40, 40, 100), IM_COL32(255, 150, 0, 100), IM_COL32(40, 255, 60, 100),
+                                   IM_COL32(40, 220, 255, 100)};
+    for (int i = 0; i < 4; ++i) DrawPoses(Back(i), kTint[i]);
+    return;
+  }
+  // NBAJAM_LIVE_RENDER_DELAY=n (tests): game updates back to show, to line up with the picture
+  static const std::string delay = NbaEnv("NBAJAM_LIVE_RENDER_DELAY");
+  DrawPoses(Back(delay.empty() ? kDelay : std::atoi(delay.c_str())), 0);
+}
+
+// The players as one draw saw them; tint (not 0): one flat colour instead
+static void DrawPoses(const Seen& seen, ImU32 tint) {
+  if (!seen.ok || !seen.n) return;
+  const float* V = seen.V;
+  const float* P = seen.P;
+  const NbaLiveSkeleton* skels = seen.skels;
+  const int n = seen.n;
   // the camera's position: view = [R 0; t 1] (row-vector), eye = -t R^T
   float eye[3];
   for (int k = 0; k < 3; ++k) eye[k] = -(V[12] * V[k * 4] + V[13] * V[k * 4 + 1] + V[14] * V[k * 4 + 2]);
@@ -232,7 +318,7 @@ void NbaLiveRenderDraw() {
           rgb[c] = albedo[c] * (1.15f * ndl + fill) + spec + 0.35f * rim * (c == 2 ? 1.0f : 0.85f);
           rgb[c] = std::pow(Clamp01(rgb[c]), 1.0f / 1.1f);
         }
-        o.colour = IM_COL32(int(rgb[0] * 255), int(rgb[1] * 255), int(rgb[2] * 255), 255);
+        o.colour = tint ? tint : IM_COL32(int(rgb[0] * 255), int(rgb[1] * 255), int(rgb[2] * 255), 255);
         g_out.push_back(o);
       }
       for (size_t t = 0; t + 2 < part.tris.size(); t += 3) {
@@ -248,17 +334,23 @@ void NbaLiveRenderDraw() {
     }
   }
   std::sort(g_tris.begin(), g_tris.end(), [](const Tri& x, const Tri& y) { return x.depth > y.depth; });
+  // Every vertex once, the sorted triangles as indices into them. ImGui's indices are 16-bit and
+  // the renderer here doesn't take a vertex offset: past 65535 vertices in the list, triangles
+  // land on the wrong vertices (giant smears from player to player) - so never go past it.
   ImDrawList* dl = ImGui::GetBackgroundDrawList();
+  if (sizeof(ImDrawIdx) == 2 && size_t(dl->_VtxCurrentIdx) + g_out.size() >= 65536) {
+    static bool warned = false;
+    if (!warned) { warned = true; REXLOG_WARN("live render: too many vertices for one list - not drawn"); }
+    return;
+  }
   const ImVec2 white = ImGui::GetFontTexUvWhitePixel();
+  dl->PrimReserve(int(g_tris.size() * 3), int(g_out.size()));
+  const uint32_t base = dl->_VtxCurrentIdx;
+  for (const Out& o : g_out) dl->PrimWriteVtx(o.at, white, o.colour);
   for (const Tri& t : g_tris) {
-    dl->PrimReserve(3, 3);
-    const ImDrawIdx base = ImDrawIdx(dl->_VtxCurrentIdx);
-    dl->PrimWriteVtx(g_out[t.a].at, white, g_out[t.a].colour);
-    dl->PrimWriteVtx(g_out[t.b].at, white, g_out[t.b].colour);
-    dl->PrimWriteVtx(g_out[t.c].at, white, g_out[t.c].colour);
-    dl->PrimWriteIdx(base);
-    dl->PrimWriteIdx(ImDrawIdx(base + 1));
-    dl->PrimWriteIdx(ImDrawIdx(base + 2));
+    dl->PrimWriteIdx(ImDrawIdx(base + t.a));
+    dl->PrimWriteIdx(ImDrawIdx(base + t.b));
+    dl->PrimWriteIdx(ImDrawIdx(base + t.c));
   }
   static uint64_t logged = 0;
   if (NbaNowMs() - logged > 5000) {

@@ -1563,6 +1563,10 @@ void NbaCameraUi() {
   {   // the prototype renderer (src/live_render.cpp): it draws the players from the cameras' skeletons
     bool live = NbaLiveRenderOn();
     if (ImGui::Checkbox("Our own player renderer (experimental)", &live)) NbaLiveRenderSet(live);
+    if (live) {
+      bool hide = NbaLiveRenderHidesGame();
+      if (ImGui::Checkbox("  ...instead of the game's players", &hide)) NbaLiveRenderHideGame(hide);
+    }
   }
   std::lock_guard<std::mutex> g(g_lock);
   ImGui::Separator();

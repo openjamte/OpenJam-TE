@@ -7,6 +7,12 @@
 
 // From the pose hook (src/pose_probe.cpp, every frame): a skeleton object and its joint count.
 void NbaLivePoseSeen(uint32_t skeleton, uint32_t joints);
+// ...and once the pose is written: kept for the renderer, then hidden from the game if asked.
+void NbaLivePoseDone(uint32_t skeleton);
+
+// Hide the game's own players (their poses lose all size once we've kept them).
+void NbaLivePoseHide(bool hide);
+
 
 // One player's pose as the game draws it this frame (court units; y up).
 struct NbaLivePose {

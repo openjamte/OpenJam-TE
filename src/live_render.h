@@ -9,3 +9,5 @@ void NbaLiveRenderDraw();
 void NbaLiveRenderSet(bool on);
 bool NbaLiveRenderOn();
 void NbaLiveRenderCullFlip();
+void NbaLiveRenderHideGame(bool hide);
+bool NbaLiveRenderHidesGame();

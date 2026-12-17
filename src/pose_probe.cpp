@@ -168,6 +168,7 @@ void NbaPoseBlend(PPCRegister& r1, PPCRegister& r29, PPCRegister& r30) {
 
 // After the blend loop: the written pose, joint 0's position, for the summary.
 void NbaPoseBlendDone(PPCRegister& r30) {
+  NbaLivePoseDone(r30.u32);   // always: kept for our renderer, hidden if asked (src/live_pose.cpp)
   if (!On()) return;
   const uint32_t out = Load32(r30.u32 + 104);
   if (out < 0x40000000u) return;

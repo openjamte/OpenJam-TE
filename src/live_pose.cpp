@@ -16,9 +16,11 @@
 #include "guest_base.h"
 #include "host.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
 namespace {
 
@@ -33,6 +35,28 @@ struct Slot {
   std::atomic<uint64_t> seen{0};   // NbaNowMs when last posed
 };
 Slot g_slots[64];
+
+// Each skeleton's joint sizes as the blend wrote them (NbaLivePoseDone), kept before hiding zeroes
+// them in the game's copy. Indexed like g_slots. Only the sizes: copies of whole poses taken
+// there caught hands and fingers before a later pass of the frame set them.
+struct Snapshot {
+  uint32_t skeleton = 0, joints = 0;
+  float scale[61][3];
+};
+Snapshot g_snap[64];
+std::mutex g_snap_lock;
+std::atomic<bool> g_hide{false};
+
+int SlotOf(uint32_t skeleton) {
+  const uint32_t h = (skeleton >> 4) * 2654435761u;
+  for (uint32_t i = 0; i < 64; ++i) {
+    const uint32_t k = (h + i) & 63;
+    const uint32_t at = g_slots[k].skeleton.load(std::memory_order_acquire);
+    if (at == skeleton) return int(k);
+    if (at == 0) return -1;
+  }
+  return -1;
+}
 
 uint32_t JointsOf(uint32_t skeleton) {
   const uint32_t h = (skeleton >> 4) * 2654435761u;
@@ -143,35 +167,7 @@ bool NbaLivePoseNear(const std::vector<uint32_t>& players, float x, float y, flo
   return best && Fill(best, best_buf, out);
 }
 
-int NbaLiveSkeletons(NbaLiveSkeleton* out, int max) {
-  const uint64_t now = NbaNowMs();
-  int n = 0;
-  for (Slot& s : g_slots) {
-    if (n >= max) break;
-    const uint32_t skel = s.skeleton.load(std::memory_order_acquire);
-    const uint32_t joints = s.joints.load(std::memory_order_relaxed);
-    if (!skel || (joints != 59 && joints != 61)) continue;
-    if (now - s.seen.load(std::memory_order_relaxed) > 250) continue;   // not posed lately: gone
-    if (!Plausible(skel + kPoseBuffer, 4)) continue;
-    const uint32_t buf = U32(skel + kPoseBuffer);
-    if (!Plausible(buf, joints * kJointSize)) continue;
-    NbaLiveSkeleton& k = out[n];
-    k.skeleton = skel;
-    k.joints = int(joints);
-    bool ok = true;
-    for (uint32_t j = 0; j < joints && ok; ++j) {
-      const uint32_t r = buf + j * kJointSize;
-      k.s[j] = F32(r);
-      for (int c = 0; c < 4; ++c) k.q[j][c] = F32(r + 16 + 4 * c);
-      for (int c = 0; c < 3; ++c) k.p[j][c] = F32(r + 32 + 4 * c);
-      ok = std::isfinite(k.s[j]) && std::isfinite(k.p[j][0]) && std::isfinite(k.q[j][3]);
-    }
-    if (ok) ++n;
-  }
-  return n;
-}
-
-bool NbaLiveCamera(float view[16], float proj[16]) {
+static bool ReadCamera(float view[16], float proj[16]) {
   // the camera parameters: table at *(0x82BCFBF0), entries -> parameter, value at +76
   if (!Plausible(0x82BCFBF0, 4)) return false;
   const uint32_t table = U32(0x82BCFBF0);
@@ -187,3 +183,62 @@ bool NbaLiveCamera(float view[16], float proj[16]) {
   }
   return std::isfinite(view[15]) && std::isfinite(proj[15]) && proj[11] != 0;
 }
+
+void NbaLivePoseDone(uint32_t skeleton) {
+  const int k = SlotOf(skeleton);
+  if (k < 0) return;
+  const uint32_t joints = g_slots[k].joints.load(std::memory_order_relaxed);
+  if (joints != 59 && joints != 61) return;
+  if (!Plausible(skeleton + kPoseBuffer, 4)) return;
+  const uint32_t buf = U32(skeleton + kPoseBuffer);
+  if (!Plausible(buf, joints * kJointSize)) return;
+  {
+    std::lock_guard<std::mutex> g(g_snap_lock);
+    Snapshot& s = g_snap[k];
+    s.skeleton = skeleton;
+    s.joints = joints;
+    for (uint32_t j = 0; j < joints; ++j)
+      for (int c = 0; c < 3; ++c) s.scale[j][c] = F32(buf + j * kJointSize + 4 * c);
+  }
+  // Hiding: no size, so whatever the game draws with this pose shrinks to points; where the
+  // joints are and which way they turn stay as they were (the cameras, and the game, use those)
+  if (g_hide.load(std::memory_order_relaxed))
+    for (uint32_t j = 0; j < joints; ++j) std::memset(Base() + buf + j * kJointSize, 0, 12);
+}
+void NbaLivePoseHide(bool hide) { g_hide = hide; }
+
+int NbaLiveSkeletons(NbaLiveSkeleton* out, int max) {
+  // read as they are now: once a frame is drawn every pass has written its joints (copies taken
+  // inside the game's frame caught hands and fingers before a later pass set them)
+  const uint64_t now = NbaNowMs();
+  int n = 0;
+  std::lock_guard<std::mutex> g(g_snap_lock);
+  for (int i = 0; i < 64 && n < max; ++i) {
+    const Slot& slot = g_slots[i];
+    const uint32_t skel = slot.skeleton.load(std::memory_order_acquire);
+    const uint32_t joints = slot.joints.load(std::memory_order_relaxed);
+    if (!skel || (joints != 59 && joints != 61)) continue;
+    if (now - slot.seen.load(std::memory_order_relaxed) > 250) continue;   // not posed lately: gone
+    if (!Plausible(skel + kPoseBuffer, 4)) continue;
+    const uint32_t buf = U32(skel + kPoseBuffer);
+    if (!Plausible(buf, joints * kJointSize)) continue;
+    const Snapshot& s = g_snap[i];
+    const bool sizes = s.skeleton == skel && s.joints == joints;   // the sizes the blend wrote
+    NbaLiveSkeleton& k = out[n];
+    k.skeleton = skel;
+    k.joints = int(joints);
+    bool ok = true;
+    for (uint32_t j = 0; j < joints && ok; ++j) {
+      const uint32_t r = buf + j * kJointSize;
+      k.s[j] = F32(r);
+      if (!(k.s[j] > 0.01f) && sizes) k.s[j] = s.scale[j][0];   // zeroed by hiding
+      for (int c = 0; c < 4; ++c) k.q[j][c] = F32(r + 16 + 4 * c);
+      for (int c = 0; c < 3; ++c) k.p[j][c] = F32(r + 32 + 4 * c);
+      ok = std::isfinite(k.s[j]) && std::isfinite(k.p[j][0]) && std::isfinite(k.q[j][3]);
+    }
+    if (ok) ++n;
+  }
+  return n;
+}
+
+bool NbaLiveCamera(float view[16], float proj[16]) { return ReadCamera(view, proj); }
