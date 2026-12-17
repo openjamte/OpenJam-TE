@@ -51,6 +51,7 @@ set(NBAJAMOFE_SOURCES
     src/autosave_notice.cpp
     src/anim_probe.cpp
     src/pose_probe.cpp
+    src/live_pose.cpp
     src/camera.cpp
     src/body_scale.cpp
     src/host_pad.cpp

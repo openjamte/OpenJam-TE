@@ -22,6 +22,7 @@
 #include "scripted_input.h"
 #include "guest_base.h"
 #include "host.h"
+#include "live_pose.h"
 
 #include <imgui.h>
 #include <rex/logging.h>
@@ -626,6 +627,20 @@ void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
                 g_players.size(), names, which, BodyName(which), obj, hips[0], hips[1], hips[2]);
   }
   if (!(hips[1] > 0.5f && hips[1] < 60.0f)) return;
+  NbaLivePose pose;
+  bool have_pose = false;
+  {
+    std::vector<uint32_t> named;
+    for (const auto& pr : g_players) named.push_back(pr.second);
+    have_pose = NbaLivePoseNear(named, hips[0], hips[2], 3.0f, &pose);
+  }
+  if (trace) {
+    if (have_pose)
+      REXLOG_INFO("camera follow: skeleton of 0x{:08X}: facing ({:.2f} {:.2f}) head ({:.2f} {:.2f} {:.2f})",
+                  pose.player, pose.facing[0], pose.facing[1], pose.head[0], pose.head[1], pose.head[2]);
+    else
+      REXLOG_INFO("camera follow: no live skeleton near the hips");
+  }
   // facing: where the player is going, measured every 100 ms; standing still, keep the last
   // direction. The lean (hips -> chest; players stand bent forward) is only used until the
   // player has moved: ball handlers lean back, so it points the wrong way with the ball.
@@ -642,8 +657,15 @@ void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
       std::memcpy(from, hips, sizeof(from));
     }
     float tx = 0, tz = 0;
-    float px, pz;
-    const bool from_pose = NbaBodyFacing(hips[0], hips[2], &px, &pz);
+    float px = 0, pz = 0;
+    // the live skeleton (src/live_pose.cpp): the hips' facing, exactly as drawn this frame
+    bool from_pose = have_pose && (pose.facing[0] != 0 || pose.facing[1] != 0);
+    if (from_pose) {
+      px = pose.facing[0];
+      pz = pose.facing[1];
+    } else {
+      from_pose = NbaBodyFacing(hips[0], hips[2], &px, &pz);
+    }
     if (from_pose) {   // the pose knows: no guessing
       tx = px;
       tz = pz;
@@ -686,9 +708,24 @@ void FollowPlayer(uint8_t* base) {   // with g_lock held, on the render thread
   const float dx = g_face[0] * cy + g_face[1] * sy, dz = -g_face[0] * sy + g_face[1] * cy;
   const float rx = -dz, rz = dx;   // the player's right as we look
   c.yaw = std::atan2(dx, dz);
-  if (mode == kFirst && g_fp_eyes) {
-    // ahead of the head: the head is a picture card turned to the camera, so from inside it
-    // the player's own face would fill the view
+  if (mode == kFirst && g_fp_eyes && have_pose) {
+    // from the real head: the Head joint is the base of the skull, eyes ~0.9 up it. Still a
+    // little ahead of the face: the head is a picture card turned to the camera, so from inside
+    // it the player's own face would fill the view. Head nods tilt the view (damped).
+    static float eye[3] = {0, 0, 0}, nod = 0;
+    static uint32_t eye_of = 0;
+    float target[3];
+    for (int k = 0; k < 3; ++k) target[k] = pose.head[k] + pose.head_up[k] * 0.9f;
+    target[0] += dx * 1.6f;
+    target[2] += dz * 1.6f;
+    const float k = pose.player == eye_of ? 0.5f : 1.0f;   // smooth out animation jitter
+    eye_of = pose.player;
+    for (int i = 0; i < 3; ++i) eye[i] += (target[i] - eye[i]) * k;
+    nod += (std::fmax(-0.5f, std::fmin(0.5f, pose.head_fwd[1])) - nod) * 0.2f;
+    std::memcpy(c.eye, eye, sizeof(eye));
+    c.pitch = -0.08f + 0.5f * nod + g_look_pitch;
+  } else if (mode == kFirst && g_fp_eyes) {
+    // no skeleton (yet): ahead of where the head usually is
     c.eye[0] = hips[0] + dx * 2.2f;
     c.eye[1] = hips[1] + 8.0f;
     c.eye[2] = hips[2] + dz * 2.2f;

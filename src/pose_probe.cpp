@@ -14,6 +14,7 @@
 
 #include "guest_base.h"
 #include "host.h"
+#include "live_pose.h"
 
 #include <rex/logging.h>
 
@@ -140,6 +141,7 @@ void NbaPoseBlendEntry(PPCRegister& r3) {
 }
 
 void NbaPoseBlend(PPCRegister& r1, PPCRegister& r29, PPCRegister& r30) {
+  NbaLivePoseSeen(r30.u32, r29.u32);   // always: the camera reads skeletons (src/live_pose.cpp)
   if (!On()) return;
   const uint64_t n = g_blends.fetch_add(1);
   const uint32_t obj = r30.u32, joints = r29.u32;

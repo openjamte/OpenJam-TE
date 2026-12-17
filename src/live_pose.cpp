@@ -1,0 +1,146 @@
+// NBA JAM: On Fire Edition - the players' live world-space skeletons
+//
+// Every frame sub_82653AC0 poses each player: it blends the last two animation updates and
+// writes a world-space skeleton to *(skeleton + 104) - 59 or 61 joints of 48 bytes: scale
+// (x y z), rotation quaternion (x y z w), position (x y z), big-endian. A named player object
+// points at its skeleton object at +0x84. The joint order is fixed per model (59: ...; 61 adds
+// LeftFootEnd and RightFootEnd); Hips is joint 0 and Head joint 16 in both. The pose hook
+// (src/pose_probe.cpp) tells us each skeleton's joint count.
+//
+// Bone axes, measured on upright players: the Head's and the Hips' local +y points the way the
+// player faces, local +x up. See docs/RUNTIME_FINDINGS.md in the editor repo ("World-space
+// poses and facing") and its tools/pose_research.
+
+#include "live_pose.h"
+
+#include "guest_base.h"
+#include "host.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstring>
+
+namespace {
+
+constexpr uint32_t kSkeletonPtr = 0x84;   // in the named player object
+constexpr uint32_t kPoseBuffer = 104;     // in the skeleton object
+constexpr uint32_t kJointSize = 48;
+constexpr int kHips = 0, kHead = 16;
+
+// skeleton object -> joint count; a small open table, written by the game's thread
+struct Slot {
+  std::atomic<uint32_t> skeleton{0}, joints{0};
+};
+Slot g_slots[64];
+
+uint32_t JointsOf(uint32_t skeleton) {
+  const uint32_t h = (skeleton >> 4) * 2654435761u;
+  for (uint32_t i = 0; i < 64; ++i) {
+    Slot& s = g_slots[(h + i) & 63];
+    const uint32_t at = s.skeleton.load(std::memory_order_acquire);
+    if (at == skeleton) return s.joints.load(std::memory_order_relaxed);
+    if (at == 0) return 0;
+  }
+  return 0;
+}
+
+uint8_t* Base() { return reinterpret_cast<uint8_t*>(NbaGuestBase()); }
+
+bool Plausible(uint32_t at, uint32_t n) {   // in guest memory and mapped (objects get freed)
+  return at >= 0x40000000u && uint64_t(at) + n <= 0x100000000ull &&
+         NbaReadable(reinterpret_cast<const void*>(Base() + at), n);
+}
+
+uint32_t U32(uint32_t at) {
+  uint32_t v;
+  std::memcpy(&v, Base() + at, 4);
+  return __builtin_bswap32(v);
+}
+
+float F32(uint32_t at) {
+  const uint32_t u = U32(at);
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+// The pose buffer of a named player, or 0.
+uint32_t Buffer(uint32_t player) {
+  if (!Plausible(player + kSkeletonPtr, 4)) return 0;
+  const uint32_t skel = U32(player + kSkeletonPtr);
+  if (!Plausible(skel + kPoseBuffer, 4)) return 0;
+  const uint32_t joints = JointsOf(skel);
+  if (joints != 59 && joints != 61) return 0;
+  const uint32_t buf = U32(skel + kPoseBuffer);
+  return Plausible(buf, joints * kJointSize) ? buf : 0;
+}
+
+void Position(uint32_t buf, int joint, float out[3]) {
+  for (int k = 0; k < 3; ++k) out[k] = F32(buf + joint * kJointSize + 32 + 4 * k);
+}
+
+// The joint's local axis `axis` (0 x, 1 y, 2 z) in world space: that column of R(q).
+void Axis(uint32_t buf, int joint, int axis, float out[3]) {
+  const uint32_t q = buf + joint * kJointSize + 16;
+  float x = F32(q), y = F32(q + 4), z = F32(q + 8), w = F32(q + 12);
+  const float n = std::sqrt(x * x + y * y + z * z + w * w);
+  if (n > 0) { x /= n; y /= n; z /= n; w /= n; }
+  if (axis == 0) {
+    out[0] = 1 - 2 * (y * y + z * z); out[1] = 2 * (x * y + z * w); out[2] = 2 * (x * z - y * w);
+  } else if (axis == 1) {
+    out[0] = 2 * (x * y - z * w); out[1] = 1 - 2 * (x * x + z * z); out[2] = 2 * (y * z + x * w);
+  } else {
+    out[0] = 2 * (x * z + y * w); out[1] = 2 * (y * z - x * w); out[2] = 1 - 2 * (x * x + y * y);
+  }
+}
+
+bool Fill(uint32_t player, uint32_t buf, NbaLivePose* out) {
+  out->player = player;
+  Position(buf, kHips, out->hips);
+  Position(buf, kHead, out->head);
+  Axis(buf, kHead, 1, out->head_fwd);
+  Axis(buf, kHead, 0, out->head_up);
+  float f[3];
+  Axis(buf, kHips, 1, f);
+  const float n = std::sqrt(f[0] * f[0] + f[2] * f[2]);
+  out->facing[0] = n > 0.3f ? f[0] / n : 0.0f;   // hips tipped over (lying, flipping): no facing
+  out->facing[1] = n > 0.3f ? f[2] / n : 0.0f;
+  return std::isfinite(out->hips[0]) && std::isfinite(out->head[1]);
+}
+
+}  // namespace
+
+void NbaLivePoseSeen(uint32_t skeleton, uint32_t joints) {
+  const uint32_t h = (skeleton >> 4) * 2654435761u;
+  for (uint32_t i = 0; i < 64; ++i) {
+    Slot& s = g_slots[(h + i) & 63];
+    uint32_t at = s.skeleton.load(std::memory_order_acquire);
+    if (at == skeleton) {
+      s.joints.store(joints, std::memory_order_relaxed);
+      return;
+    }
+    if (at == 0 && s.skeleton.compare_exchange_strong(at, skeleton)) {
+      s.joints.store(joints, std::memory_order_relaxed);
+      return;
+    }
+  }
+}
+
+bool NbaLivePoseOf(uint32_t player, NbaLivePose* out) {
+  const uint32_t buf = Buffer(player);
+  return buf && Fill(player, buf, out);
+}
+
+bool NbaLivePoseNear(const std::vector<uint32_t>& players, float x, float z, float within,
+                     NbaLivePose* out) {
+  uint32_t best = 0, best_buf = 0;
+  float best_d = within * within;
+  for (const uint32_t p : players) {
+    const uint32_t buf = Buffer(p);
+    if (!buf) continue;
+    const float dx = F32(buf + 32) - x, dz = F32(buf + 40) - z;
+    const float d = dx * dx + dz * dz;
+    if (d < best_d) { best_d = d; best = p; best_buf = buf; }
+  }
+  return best && Fill(best, best_buf, out);
+}
