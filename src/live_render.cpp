@@ -392,6 +392,9 @@ void NbaLiveRenderDraw() {
     return;
   }
   // NBAJAM_LIVE_RENDER_DELAY=n (tests): game updates back to show, to line up with the picture
+  // NBAJAM_LIVE_RENDER_NONE=1 (tests): the game's players hidden, ours not drawn - what's left
+  static const bool none = NbaEnvOn("NBAJAM_LIVE_RENDER_NONE");
+  if (none) return;
   static const std::string delay = NbaEnv("NBAJAM_LIVE_RENDER_DELAY");
   DrawPoses(Back(delay.empty() ? kDelay : std::atoi(delay.c_str())), 0);
 }
@@ -491,7 +494,9 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
           rgb[c] = albedo[c] * (1.15f * ndl + fill) + spec + 0.35f * rim * (c == 2 ? 1.0f : 0.85f);
           rgb[c] = std::pow(Clamp01(rgb[c]), 1.0f / 1.1f);
         }
-        o.colour = tint ? tint : IM_COL32(int(rgb[0] * 255), int(rgb[1] * 255), int(rgb[2] * 255), 255);
+        // NBAJAM_LIVE_RENDER_ALPHA=0..255 (tests, with SHOW_GAME): ours see-through over the game's
+        static const int alpha = [] { const std::string a = NbaEnv("NBAJAM_LIVE_RENDER_ALPHA"); return a.empty() ? 255 : std::clamp(std::atoi(a.c_str()), 0, 255); }();
+        o.colour = tint ? tint : IM_COL32(int(rgb[0] * 255), int(rgb[1] * 255), int(rgb[2] * 255), alpha);
         g_out.push_back(o);
       }
       for (size_t t = 0; t + 2 < part.tris.size(); t += 3) {
