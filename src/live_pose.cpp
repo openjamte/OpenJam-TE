@@ -131,15 +131,15 @@ bool NbaLivePoseOf(uint32_t player, NbaLivePose* out) {
   return buf && Fill(player, buf, out);
 }
 
-bool NbaLivePoseNear(const std::vector<uint32_t>& players, float x, float z, float within,
+bool NbaLivePoseNear(const std::vector<uint32_t>& players, float x, float y, float z, float within,
                      NbaLivePose* out) {
   uint32_t best = 0, best_buf = 0;
   float best_d = within * within;
   for (const uint32_t p : players) {
     const uint32_t buf = Buffer(p);
     if (!buf) continue;
-    const float dx = F32(buf + 32) - x, dz = F32(buf + 40) - z;
-    const float d = dx * dx + dz * dz;
+    const float dx = F32(buf + 32) - x, dy = F32(buf + 36) - y, dz = F32(buf + 40) - z;
+    const float d = dx * dx + dy * dy + dz * dz;   // height too: a dunker is right over a defender
     if (d < best_d) { best_d = d; best = p; best_buf = buf; }
   }
   return best && Fill(best, best_buf, out);

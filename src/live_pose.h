@@ -19,8 +19,8 @@ struct NbaLivePose {
 };
 
 // The named player (of `players`, the non-reflection player objects) whose hips are nearest
-// (x, z), within `within` court units. False when none has a skeleton there.
-bool NbaLivePoseNear(const std::vector<uint32_t>& players, float x, float z, float within,
+// (x, y, z), within `within` court units. False when none has a skeleton there.
+bool NbaLivePoseNear(const std::vector<uint32_t>& players, float x, float y, float z, float within,
                      NbaLivePose* out);
 
 // That player's pose, by named player object.
