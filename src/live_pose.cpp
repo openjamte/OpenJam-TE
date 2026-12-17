@@ -41,6 +41,7 @@ Slot g_slots[64];
 // there caught hands and fingers before a later pass of the frame set them.
 struct Snapshot {
   uint32_t skeleton = 0, joints = 0;
+  uint32_t zeroed = 0;   // the buffer whose sizes hiding zeroed (0 = none): put back before the next blend
   float scale[61][3];
 };
 Snapshot g_snap[64];
@@ -143,6 +144,19 @@ void NbaLivePoseSeen(uint32_t skeleton, uint32_t joints) {
     if (at == skeleton || (at == 0 && s.skeleton.compare_exchange_strong(at, skeleton))) {
       s.joints.store(joints, std::memory_order_relaxed);
       s.seen.store(NbaNowMs(), std::memory_order_relaxed);
+      // Before the game blends: the sizes hiding took away go back. Some moves blend from the
+      // pose already there (out of a dunk) - from zeroed sizes that left bodies in shards.
+      std::lock_guard<std::mutex> g(g_snap_lock);
+      Snapshot& snap = g_snap[(h + i) & 63];
+      if (snap.zeroed && snap.skeleton == skeleton && Plausible(snap.zeroed, snap.joints * kJointSize))
+        for (uint32_t j = 0; j < snap.joints; ++j)
+          for (int c = 0; c < 3; ++c) {
+            uint32_t u;
+            std::memcpy(&u, &snap.scale[j][c], 4);
+            u = __builtin_bswap32(u);
+            std::memcpy(Base() + snap.zeroed + j * kJointSize + 4 * c, &u, 4);
+          }
+      snap.zeroed = 0;
       return;
     }
   }
@@ -195,15 +209,25 @@ void NbaLivePoseDone(uint32_t skeleton) {
   {
     std::lock_guard<std::mutex> g(g_snap_lock);
     Snapshot& s = g_snap[k];
+    // still zeroed by us (the game came here without the blend's start, where they go back):
+    // the zeros are ours, not sizes - keep the ones we have
+    const bool ours = s.zeroed == buf && s.skeleton == skeleton && s.joints == joints;
     s.skeleton = skeleton;
     s.joints = joints;
     for (uint32_t j = 0; j < joints; ++j)
-      for (int c = 0; c < 3; ++c) s.scale[j][c] = F32(buf + j * kJointSize + 4 * c);
+      for (int c = 0; c < 3; ++c) {
+        const float v = F32(buf + j * kJointSize + 4 * c);
+        if (!ours || v != 0.0f) s.scale[j][c] = v;
+      }
   }
   // Hiding: no size, so whatever the game draws with this pose shrinks to points; where the
-  // joints are and which way they turn stay as they were (the cameras, and the game, use those)
-  if (g_hide.load(std::memory_order_relaxed))
+  // joints are and which way they turn stay as they were (the cameras, and the game, use those).
+  // The sizes go back before the next blend (NbaLivePoseSeen).
+  if (g_hide.load(std::memory_order_relaxed)) {
     for (uint32_t j = 0; j < joints; ++j) std::memset(Base() + buf + j * kJointSize, 0, 12);
+    std::lock_guard<std::mutex> g(g_snap_lock);
+    g_snap[k].zeroed = buf;
+  }
 }
 void NbaLivePoseHide(bool hide) { g_hide = hide; }
 
@@ -242,3 +266,7 @@ int NbaLiveSkeletons(NbaLiveSkeleton* out, int max) {
 }
 
 bool NbaLiveCamera(float view[16], float proj[16]) { return ReadCamera(view, proj); }
+
+uint32_t NbaLiveSkeletonOf(uint32_t player) {
+  return Plausible(player + kSkeletonPtr, 4) ? U32(player + kSkeletonPtr) : 0;
+}

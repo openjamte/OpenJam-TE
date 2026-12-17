@@ -21,6 +21,8 @@ void NbaCameraSceneDone(PPCRegister& r1);
 
 // From the live tweaks overlay: the players on court (name, guest object), every frame.
 void NbaCameraPlayers(const std::vector<std::pair<std::string, uint32_t>>& players);
+// The players on court as last given (name from the player's record, player object).
+std::vector<std::pair<std::string, uint32_t>> NbaCameraPlayerList();
 
 // From the live tweaks overlay: keyboard / mouse every frame, and the panel's controls.
 void NbaCameraInput(ImGuiIO& io);

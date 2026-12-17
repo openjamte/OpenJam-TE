@@ -1858,3 +1858,8 @@ void NbaInputFilter(uint32_t user, rex::input::X_INPUT_STATE* state) {
 }
 
 bool NbaVibrationFilter(uint32_t, rex::input::X_INPUT_VIBRATION*) { return g_vibration.load(); }
+
+std::vector<std::pair<std::string, uint32_t>> NbaCameraPlayerList() {
+  std::lock_guard<std::mutex> g(g_lock);
+  return g_players;
+}

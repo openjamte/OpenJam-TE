@@ -1060,8 +1060,8 @@ int Next(const Slot& s, int step) {
 constexpr int kPortrait = 96;   // pixels square
 std::map<std::string, std::vector<uint8_t>> g_portraits;   // face texture -> RGBA (empty = none)
 
-uint32_t TiledBlock(uint32_t x, uint32_t y, uint32_t blocks_wide) {   // Xenos 2D tiling, 16-byte blocks
-  const uint32_t lb = 4;
+// Xenos 2D tiling: block (x, y) -> its index in memory; lb = log2 of a block's bytes (4: DXT3/5, 3: DXT1)
+uint32_t TiledBlock(uint32_t x, uint32_t y, uint32_t blocks_wide, uint32_t lb = 4) {
   const uint32_t aw = (blocks_wide + 31) & ~31u;
   const uint32_t macro = ((x >> 5) + (y >> 5) * (aw >> 5)) << (lb + 7);
   const uint32_t micro = ((x & 7) + ((y & 6) << 2)) << lb;
@@ -1151,6 +1151,75 @@ std::vector<uint8_t> Portrait(const std::vector<uint8_t>& file) {
     for (int k = 0; k < 3; ++k) rgba[i * 4 + k] = uint8_t(o[3] ? o[k] / o[3] : 0);
     rgba[i * 4 + 3] = uint8_t(o[4] ? o[3] / o[4] : 0);
   }
+  return rgba;
+}
+
+// A DXT colour block (8 bytes, little-endian): DXT1's can have a see-through fourth colour.
+void DecodeColour(const uint8_t* b, uint8_t out[16][4], bool dxt1) {
+  const uint16_t c0 = uint16_t(b[0] | b[1] << 8), c1 = uint16_t(b[2] | b[3] << 8);
+  int col[4][4];
+  auto rgb = [](uint16_t c, int* o) {
+    o[0] = ((c >> 11) & 31) * 255 / 31;
+    o[1] = ((c >> 5) & 63) * 255 / 63;
+    o[2] = (c & 31) * 255 / 31;
+    o[3] = 255;
+  };
+  rgb(c0, col[0]);
+  rgb(c1, col[1]);
+  if (dxt1 && c0 <= c1) {
+    for (int k = 0; k < 3; ++k) col[2][k] = (col[0][k] + col[1][k]) / 2;
+    col[2][3] = 255;
+    col[3][0] = col[3][1] = col[3][2] = col[3][3] = 0;
+  } else {
+    for (int k = 0; k < 3; ++k) {
+      col[2][k] = (2 * col[0][k] + col[1][k]) / 3;
+      col[3][k] = (col[0][k] + 2 * col[1][k]) / 3;
+    }
+    col[2][3] = col[3][3] = 255;
+  }
+  const uint32_t bits = uint32_t(b[4] | b[5] << 8 | b[6] << 16 | uint32_t(b[7]) << 24);
+  for (int i = 0; i < 16; ++i)
+    for (int k = 0; k < 4; ++k) out[i][k] = uint8_t(col[(bits >> (2 * i)) & 3][k]);
+}
+
+// A texture file's full-size image as RGBA, w x h (DXT1 / DXT3 / DXT5, tiled or linear, 8-in-16
+// swapped or not), or empty.
+std::vector<uint8_t> Picture(const std::vector<uint8_t>& file, int* w_out, int* h_out) {
+  const Xpr x = Parse(file);
+  if (!x.ok) return {};
+  const uint32_t desc = BE32(file.data() + 0x14) + 40;
+  if (desc + 12 > file.size()) return {};
+  const bool tiled = BE32(file.data() + desc) & 0x80000000u;
+  const uint32_t d1 = BE32(file.data() + desc + 4);
+  const uint32_t endian = (d1 >> 6) & 3, fmt = d1 & 0x3F;   // 18 DXT1, 19 DXT3, 20 DXT5
+  const uint32_t bytes = fmt == 18 ? 8 : fmt == 19 || fmt == 20 ? 16 : 0;
+  const uint32_t w = (x.shape & 0x1FFF) + 1, h = ((x.shape >> 13) & 0x1FFF) + 1;
+  if (!bytes || w < 4 || h < 4 || w > 4096 || h > 4096 || (w & 3) || (h & 3)) return {};
+  const uint32_t bw = w / 4, bh = h / 4;
+  std::vector<uint8_t> rgba(size_t(w) * h * 4, 0);
+  for (uint32_t by = 0; by < bh; ++by)
+    for (uint32_t bx = 0; bx < bw; ++bx) {
+      const size_t at = size_t(x.data) + size_t(tiled ? TiledBlock(bx, by, bw, bytes == 8 ? 3 : 4) : by * bw + bx) * bytes;
+      if (at + bytes > file.size()) continue;
+      uint8_t blk[16];
+      for (uint32_t i = 0; i < bytes; i += 2) {
+        blk[i] = file[at + i + (endian == 1 ? 1 : 0)];
+        blk[i + 1] = file[at + i + (endian == 1 ? 0 : 1)];
+      }
+      uint8_t px[16][4];
+      if (fmt == 20) {
+        DecodeDxt5(blk, px);
+      } else if (fmt == 18) {
+        DecodeColour(blk, px, true);
+      } else {
+        DecodeColour(blk + 8, px, false);
+        for (int i = 0; i < 16; ++i) px[i][3] = uint8_t(((blk[i / 2] >> (4 * (i & 1))) & 15) * 17);
+      }
+      for (int i = 0; i < 16; ++i)
+        std::memcpy(&rgba[(size_t(by * 4 + (i >> 2)) * w + bx * 4 + (i & 3)) * 4], px[i], 4);
+    }
+  *w_out = int(w);
+  *h_out = int(h);
   return rgba;
 }
 
@@ -1686,4 +1755,44 @@ void NbaPlayerStatsUi() {
     ImGui::PopID();
   }
   ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)); ImGui::TextWrapped("%s", "Ratings 1-10 as in the editor; they last until the match ends (or a swap)."); ImGui::PopStyleColor();
+}
+
+namespace {
+std::string Squashed(const std::string& s) {   // "Lebron James", "lebron_james" -> "lebronjames"
+  std::string o;
+  for (const char c : s)
+    if (std::isalnum(static_cast<unsigned char>(c))) o += char(std::tolower(static_cast<unsigned char>(c)));
+  return o;
+}
+}  // namespace
+
+bool NbaPlayerSwapKitOf(const std::string& who, NbaPlayerKit* out) {
+  std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
+  if (!g.owns_lock() || !g_ready) return false;
+  const std::string want = Squashed(who);
+  if (want.empty()) return false;
+  for (const Slot& s : g_slots) {
+    if (s.original < 0 || s.shown < 0) continue;
+    const Player& o = g_index[size_t(s.original)];
+    if (Squashed(o.key) != want && Squashed(o.Label()) != want) continue;
+    const Player& p = g_index[size_t(s.shown)];
+    // the uniform for his side (packs: away, home) when the match says - the face, which found
+    // him, is the same in both
+    int pack = s.pack;
+    const int home = s.stat_id >= 0 ? NbaJerseyHomeOf(s.stat_id) : -1;
+    if (home >= 0 && p.packs.size() > 1) pack = home ? 1 : 0;
+    out->face = TexOf(p, pack, kHead);
+    out->body = TexOf(p, pack, kBody);
+    out->shoes = TexOf(p, pack, kShoes);
+    // the kit is the match team's (as loaded), not the one in his own pack
+    out->jersey = !s.kit_own.empty() ? s.kit_own : TexOf(p, pack, kJersey);
+    return true;
+  }
+  return false;
+}
+
+std::vector<uint8_t> NbaPlayerSwapPicture(const std::string& name, int* w, int* h) {
+  std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
+  if (!g.owns_lock() || !g_ready || name.empty()) return {};
+  return Picture(g_players_ast.Read(name), w, h);
 }

@@ -2,7 +2,9 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace rex::ui { class ImmediateDrawer; }
 
@@ -21,3 +23,13 @@ void NbaPlayerSwapSettings(bool save);    // load / save the setting
 void NbaPlayerStatsUi();                 // the PLAYER page's STATS: live ratings and height
 // The name of the player in match slot stat_id (the HUD's order), "" if not known.
 std::string NbaPlayerSwapNameOf(int stat_id);
+
+// For the live renderer: what a player on court wears now (after a swap, the one shown), found by
+// his ATTRIBDB key or name as the player object's record has it. false: not one of this match's
+// players, or not known yet (the index not loaded, or busy - ask again later).
+struct NbaPlayerKit {
+  std::string face, body, shoes, jersey;   // texture names in ge_player_big.ast
+};
+bool NbaPlayerSwapKitOf(const std::string& who, NbaPlayerKit* out);
+// A texture of ge_player_big.ast as RGBA (its full-size image); empty if not there, not DXT, or busy.
+std::vector<uint8_t> NbaPlayerSwapPicture(const std::string& name, int* w, int* h);

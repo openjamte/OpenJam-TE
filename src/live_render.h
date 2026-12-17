@@ -3,8 +3,12 @@
 
 #pragma once
 
+namespace rex::ui { class ImmediateDrawer; }
+
 // Every frame, from the overlay's draw (the UI thread).
 void NbaLiveRenderDraw();
+// For the players' kit pictures (the atlas texture).
+void NbaLiveRenderSetDrawer(rex::ui::ImmediateDrawer* drawer);
 
 void NbaLiveRenderSet(bool on);
 bool NbaLiveRenderOn();

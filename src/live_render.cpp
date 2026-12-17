@@ -12,11 +12,14 @@
 
 #include "live_render.h"
 
+#include "camera.h"
 #include "host.h"
 #include "live_pose.h"
+#include "player_swap.h"
 
 #include <imgui.h>
 #include <rex/logging.h>
+#include <rex/ui/immediate_drawer.h>
 
 #include <algorithm>
 #include <atomic>
@@ -27,6 +30,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -147,7 +152,7 @@ Mat Mul(const Mat& a, const float b[16]) {   // a (3x4, last row 0001) * b (4x4)
 }
 
 struct Out {
-  ImVec2 at;
+  ImVec2 at, uv;
   float depth;   // clip w
   ImU32 colour;
   bool front;
@@ -162,7 +167,158 @@ std::vector<Tri> g_tris;
 
 float Clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 
+// ------------------------------------------------------------------ what they wear
+//
+// Each player's own kit: the match team's jersey, his shoes, and his skin tone (from his face
+// photo; the body texture is a mask the game tints). The pictures come out of ge_player_big.ast
+// (player_swap reads and decodes them) into one atlas, so all players stay one sorted draw:
+// a 512 x 1024 column per player - jersey on top, shoes under it - and a white patch for skin.
+constexpr int kAtlasW = 2048, kAtlasH = 1024, kDressed = 4;
+constexpr float kWhiteU = 2044.0f / kAtlasW, kWhiteV = 1020.0f / kAtlasH;   // (2040-2047, 1016-1023)
+
+rex::ui::ImmediateDrawer* g_drawer = nullptr;
+std::unique_ptr<rex::ui::ImmediateTexture> g_atlas;
+std::vector<std::pair<uint64_t, std::unique_ptr<rex::ui::ImmediateTexture>>> g_retired;   // (in flight a while)
+bool g_atlas_dirty = false;
+
+struct Pic {
+  int w = 0, h = 0;
+  std::vector<uint8_t> rgba;   // empty: not there
+};
+std::map<std::string, Pic> g_pics;
+
+struct Dressed {
+  uint32_t skeleton = 0;
+  std::string who;
+  bool have = false;   // the kit is known
+  NbaPlayerKit kit;
+  float skin[3] = {0.55f, 0.38f, 0.28f};
+  bool skin_done = false;
+};
+Dressed g_dressed[kDressed];
+
+// The face photo's skin: the median of its front cell's (column 2 of 4, top row) skin-ish pixels
+// - opaque, not white, not dark.
+bool SkinTone(const Pic& face, float out[3]) {
+  if (face.rgba.empty()) return false;
+  const int cw = face.w / 4, ch = face.h / 2;
+  std::vector<uint8_t> ch3[3];
+  for (int y = 0; y < ch; ++y)
+    for (int x = 2 * cw; x < 3 * cw; ++x) {
+      const uint8_t* p = &face.rgba[(size_t(y) * face.w + x) * 4];
+      const int sum = p[0] + p[1] + p[2];
+      if (p[3] > 200 && sum < 600 && sum > 120)
+        for (int k = 0; k < 3; ++k) ch3[k].push_back(p[k]);
+    }
+  if (ch3[0].size() < 50) return false;
+  for (int k = 0; k < 3; ++k) {
+    std::nth_element(ch3[k].begin(), ch3[k].begin() + ch3[k].size() / 2, ch3[k].end());
+    out[k] = ch3[k][ch3[k].size() / 2] / 255.0f;
+  }
+  return true;
+}
+
+// A picture into the atlas's (x, y, size x size) square, resampled nearest
+void Blit(std::vector<uint8_t>& atlas, const Pic& p, int x0, int y0, int size) {
+  if (p.rgba.empty()) return;
+  for (int y = 0; y < size; ++y)
+    for (int x = 0; x < size; ++x) {
+      const int sx = x * p.w / size, sy = y * p.h / size;
+      uint8_t* o = &atlas[(size_t(y0 + y) * kAtlasW + x0 + x) * 4];
+      std::memcpy(o, &p.rgba[(size_t(sy) * p.w + sx) * 4], 4);
+      o[3] = 255;
+    }
+}
+
+// Who each skeleton is and what he wears; a picture at most per call (they take a moment to
+// read), and the atlas made again when they're all in.
+void Dress() {
+  static uint64_t looked = 0;
+  const uint64_t now = NbaNowMs();
+  if (now - looked > 500) {
+    looked = now;
+    const auto players = NbaCameraPlayerList();
+    std::vector<uint32_t> skels;
+    for (const auto& pl : players) skels.push_back(NbaLiveSkeletonOf(pl.second));
+    for (size_t pi = 0; pi < players.size(); ++pi) {
+      const uint32_t skel = skels[pi];
+      const std::string& name = players[pi].first;
+      if (!skel) continue;
+      int at = -1;
+      for (int i = 0; i < kDressed; ++i)
+        if (g_dressed[i].skeleton == skel) at = i;
+      if (at >= 0 && g_dressed[at].who == name) continue;
+      for (int i = 0; i < kDressed && at < 0; ++i)   // a free place: one no player on court has now
+        if (!g_dressed[i].skeleton || std::find(skels.begin(), skels.end(), g_dressed[i].skeleton) == skels.end())
+          at = i;
+      if (at < 0) continue;
+      g_dressed[at] = Dressed();
+      g_dressed[at].skeleton = skel;
+      g_dressed[at].who = name;
+      g_atlas_dirty = true;
+    }
+  }
+  static uint64_t asked = 0;
+  for (Dressed& d : g_dressed) {
+    if (!d.skeleton || d.have) continue;
+    if (now - asked < 250) break;
+    asked = now;
+    if (NbaPlayerSwapKitOf(d.who, &d.kit)) {
+      d.have = true;
+      REXLOG_INFO("live render: {} (skeleton {:08X}) wears {}, {}; face {}", d.who, d.skeleton, d.kit.jersey, d.kit.shoes,
+                  d.kit.face);
+    }
+  }
+  for (Dressed& d : g_dressed) {
+    if (!d.have) continue;
+    for (const std::string* name : {&d.kit.jersey, &d.kit.shoes, &d.kit.face}) {
+      if (name->empty() || g_pics.count(*name)) continue;
+      Pic p;
+      p.rgba = NbaPlayerSwapPicture(*name, &p.w, &p.h);
+      if (p.rgba.empty()) {   // busy, or not there: try a few times, then go without
+        static std::map<std::string, int> tries;
+        if (++tries[*name] < 20) return;
+        REXLOG_WARN("live render: no picture {}", *name);
+      }
+      g_pics[*name] = std::move(p);
+      g_atlas_dirty = true;
+      return;   // one a call
+    }
+    if (!d.skin_done) {
+      d.skin_done = true;
+      auto it = g_pics.find(d.kit.face);
+      if (it != g_pics.end() && SkinTone(it->second, d.skin))
+        REXLOG_INFO("live render: {}'s skin {:.2f} {:.2f} {:.2f}", d.who, d.skin[0], d.skin[1], d.skin[2]);
+    }
+  }
+  if (!g_atlas_dirty || !g_drawer) return;
+  g_atlas_dirty = false;
+  std::vector<uint8_t> atlas(size_t(kAtlasW) * kAtlasH * 4, 0);
+  for (int y = kAtlasH - 8; y < kAtlasH; ++y)
+    std::memset(&atlas[(size_t(y) * kAtlasW + kAtlasW - 8) * 4], 255, 8 * 4);
+  for (int i = 0; i < kDressed; ++i) {
+    const Dressed& d = g_dressed[i];
+    if (!d.have) continue;
+    auto jersey = g_pics.find(d.kit.jersey), shoes = g_pics.find(d.kit.shoes);
+    if (jersey != g_pics.end()) Blit(atlas, jersey->second, i * 512, 0, 512);
+    if (shoes != g_pics.end()) Blit(atlas, shoes->second, i * 512, 512, 256);
+  }
+  if (g_atlas) g_retired.emplace_back(now, std::move(g_atlas));
+  g_atlas = g_drawer->CreateTexture(kAtlasW, kAtlasH, rex::ui::ImmediateTextureFilter::kLinear, false, atlas.data());
+  g_retired.erase(std::remove_if(g_retired.begin(), g_retired.end(),
+                                 [&](const auto& r) { return now - r.first > 3000; }),
+                  g_retired.end());
+}
+
+int DressedAt(uint32_t skeleton) {   // its place in the atlas, -1 = no kit (yet)
+  for (int i = 0; i < kDressed; ++i)
+    if (g_dressed[i].skeleton == skeleton && g_dressed[i].have) return i;
+  return -1;
+}
+
 }  // namespace
+
+void NbaLiveRenderSetDrawer(rex::ui::ImmediateDrawer* drawer) { g_drawer = drawer; }
 
 void NbaLiveRenderSet(bool on) {
   g_on = on;
@@ -186,6 +342,7 @@ void NbaLiveRenderDraw() {
   // NBAJAM_LIVE_RENDER_SHOW_GAME=1 (tests): both, ours over the game's
   static const bool show_game = NbaEnvOn("NBAJAM_LIVE_RENDER_SHOW_GAME");
   NbaLivePoseHide(g_hide_game && !show_game);
+  Dress();
   {   // the game as it is now - a new entry only when it has moved on (we draw far more often
       // than it updates), so "back" counts the game's updates
     static Seen now;
@@ -261,9 +418,13 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
   static const float kJersey[2][3] = {{0.12f, 0.35f, 0.85f}, {0.9f, 0.9f, 0.92f}};
   g_out.clear();
   g_tris.clear();
+  // textured from the atlas when it's there (vertex colours multiply it), else flat colours
+  const bool textured = g_atlas != nullptr;
+  const ImVec2 white = textured ? ImVec2(kWhiteU, kWhiteV) : ImGui::GetFontTexUvWhitePixel();
   for (int s = 0; s < n; ++s) {
     const NbaLiveSkeleton& k = skels[s];
     const int which = k.joints == 61 ? 1 : 0;
+    const int dressed = textured && !tint ? DressedAt(k.skeleton) : -1;
     Mat jm[61];
     for (int j = 0; j < k.joints; ++j) jm[j] = JointMatrix(k, j);
     for (const Part& part : g_parts) {
@@ -274,8 +435,19 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
       }
       float albedo[3];
       std::memcpy(albedo, kAlbedo[std::min<uint32_t>(part.role, 3)], sizeof(albedo));
-      if (part.role == 1) std::memcpy(albedo, kJersey[s & 1], sizeof(albedo));   // no team yet: alternate
-      const uint32_t first = uint32_t(g_out.size());
+      if (part.role == 1) std::memcpy(albedo, kJersey[s & 1], sizeof(albedo));   // no kit: alternate
+      // his kit: the jersey and shoes' pictures (lit a little under white: the lighting goes over 1),
+      // his skin tone on the white patch
+      const bool pictured = dressed >= 0 && (part.role == 1 || part.role == 2);
+      float u0 = 0, v0 = 0, us = 0;
+      if (pictured) {
+        for (float& a : albedo) a = 0.8f;
+        u0 = dressed * 512.0f / kAtlasW;
+        v0 = part.role == 1 ? 0.0f : 512.0f / kAtlasH;
+        us = (part.role == 1 ? 512.0f : 256.0f);
+      } else if (dressed >= 0 && part.role == 0) {
+        std::memcpy(albedo, g_dressed[dressed].skin, sizeof(albedo));
+      }      const uint32_t first = uint32_t(g_out.size());
       for (const Vertex& v : part.verts) {
         float p[3] = {0, 0, 0}, nr[3] = {0, 0, 0};
         for (int i = 0; i < 4; ++i) {
@@ -295,6 +467,7 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
         float cl[4];
         for (int c = 0; c < 4; ++c) cl[c] = vv[0] * P[c] + vv[1] * P[4 + c] + vv[2] * P[8 + c] + vv[3] * P[12 + c];
         Out o;
+        o.uv = pictured ? ImVec2(u0 + Clamp01(v.uv[0]) * us / kAtlasW, v0 + Clamp01(v.uv[1]) * us / kAtlasH) : white;
         o.depth = cl[3];
         o.front = cl[3] > 0.05f;
         const float iw = o.front ? 1.0f / cl[3] : 0.0f;
@@ -343,15 +516,16 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
     if (!warned) { warned = true; REXLOG_WARN("live render: too many vertices for one list - not drawn"); }
     return;
   }
-  const ImVec2 white = ImGui::GetFontTexUvWhitePixel();
+  if (textured) dl->PushTextureID(reinterpret_cast<ImTextureID>(g_atlas.get()));
   dl->PrimReserve(int(g_tris.size() * 3), int(g_out.size()));
   const uint32_t base = dl->_VtxCurrentIdx;
-  for (const Out& o : g_out) dl->PrimWriteVtx(o.at, white, o.colour);
+  for (const Out& o : g_out) dl->PrimWriteVtx(o.at, o.uv, o.colour);
   for (const Tri& t : g_tris) {
     dl->PrimWriteIdx(ImDrawIdx(base + t.a));
     dl->PrimWriteIdx(ImDrawIdx(base + t.b));
     dl->PrimWriteIdx(ImDrawIdx(base + t.c));
   }
+  if (textured) dl->PopTextureID();
   static uint64_t logged = 0;
   if (NbaNowMs() - logged > 5000) {
     logged = NbaNowMs();

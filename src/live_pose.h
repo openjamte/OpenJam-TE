@@ -41,6 +41,8 @@ struct NbaLiveSkeleton {
   float p[61][3];        // world position
 };
 int NbaLiveSkeletons(NbaLiveSkeleton* out, int max);
+// The skeleton object of a named player object (what NbaLiveSkeleton::skeleton holds), 0 if unreadable.
+uint32_t NbaLiveSkeletonOf(uint32_t player);
 
 // The game's camera as it renders: View and Projection, row-vector (clip = [p 1] * view * proj).
 bool NbaLiveCamera(float view[16], float proj[16]);
