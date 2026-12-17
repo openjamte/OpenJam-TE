@@ -9,8 +9,8 @@
 // this one was left.
 //
 // Two kinds of setting. Some the runtime reads every frame, and those are
-// applied on the spot: windowed or fullscreen, the picture's shape, and
-// vsync. Output resolution, render scale and refresh rate are read at
+// applied on the spot: windowed or fullscreen, texture filtering, the
+// picture's shape, and vsync. Output resolution, render scale and refresh rate are read at
 // startup. The tab remembers those choices for the next launch without
 // changing the running game's resolution, render targets or refresh rate.
 //
@@ -60,6 +60,14 @@ struct Size {
 constexpr Size kSizes[] = {{1280, 720}, {1280, 800}, {1600, 900},
                            {1920, 1080}, {2560, 1440}, {3840, 2160}};
 constexpr int kScales[] = {1, 2, 3};
+
+// Anisotropic filtering: keeps the court floor and the crowd sharp where they
+// slope away from the camera. The SDK's anisotropic_override values are
+// 0 = off, 2 = 2x, 3 = 4x (its default), 4 = 8x, 5 = 16x. Samplers are built
+// with the value of the moment, so a change shows on the next frame.
+constexpr auto kAniso = "anisotropic_override";
+constexpr int kAnisoLevels[] = {0, 2, 3, 4, 5};
+constexpr int kAnisoDefault = 2;   // index of 4x
 
 std::filesystem::path SettingsFile() {
   const auto dir = NbaExeDir();
@@ -218,7 +226,14 @@ void Take() {
       ScaleIndex(rex::cvar::Query<int32_t>("resolution_scale"));
 }
 
-enum Row { kDisplay, kWindow, kSharpness, kShape, kVsync, kRefreshRate, kRows };
+int AnisoIndex(int level) {
+  for (int i = 0; i < int(std::size(kAnisoLevels)); ++i) {
+    if (kAnisoLevels[i] == level) return i;
+  }
+  return level == 1 ? 0 : level < 0 ? kAnisoDefault : int(std::size(kAnisoLevels)) - 1;
+}
+
+enum Row { kDisplay, kWindow, kSharpness, kFiltering, kShape, kVsync, kRefreshRate, kRows };
 
 const char* Bool(bool b) { return b ? "true" : "false"; }
 
@@ -246,6 +261,10 @@ std::vector<NbaVideoRow> NbaVideoRows() {
   rows[kSharpness].choices = {"ORIGINAL (1X)", "HIGH (2X)", "ULTRA (3X)"};
   rows[kSharpness].at = g_scale_next;
   rows[kSharpness].restart = true;
+
+  rows[kFiltering].name = "TEXTURE FILTERING";
+  rows[kFiltering].choices = {"OFF", "2X", "4X", "8X", "16X"};
+  rows[kFiltering].at = AnisoIndex(rex::cvar::Query<int32_t>(kAniso));
 
   rows[kShape].name = "PICTURE";
   rows[kShape].choices = {"KEEP SHAPE", "STRETCH"};
@@ -310,6 +329,13 @@ void Set(int row, int at) {
                  {"draw_resolution_scale_y", scale}});
       break;
     }
+    case kFiltering: {
+      const std::string level =
+          std::to_string(kAnisoLevels[clamp(at, int(std::size(kAnisoLevels)))]);
+      rex::cvar::SetFlagByName(kAniso, level);
+      WriteKeys({{kAniso, level}});
+      break;
+    }
     case kShape: {
       const bool keep = at == 0;
       Live("present_letterbox", keep);
@@ -350,6 +376,7 @@ void NbaVideoReset() {
   Set(kDisplay, NbaRunningUnderWine() ? 1 : 0);
   Set(kWindow, NbaRunningOnSteamDeck() ? 1 : 0);   // 1280x800 on a Deck
   Set(kSharpness, 0);
+  Set(kFiltering, kAnisoDefault);
   Set(kShape, 0);
   Set(kVsync, 0);
   Set(kRefreshRate, 0);
