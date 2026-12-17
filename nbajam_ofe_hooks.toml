@@ -363,3 +363,20 @@ address = 0x82812B40
 name = "NbaHeadCell"
 registers = ["r3", "r4", "r5", "r30"]
 return_on_true = true
+
+# World-space pose probe (src/pose_probe.cpp, diagnostic; NBAJAM_POSE_PROBE=1): sub_82653AC0
+# blends two stored poses into a player's world-space skeleton at *(this + 104).
+[[midasm_hook]]
+address = 0x82653AC0
+name = "NbaPoseBlendEntry"
+registers = ["r3"]
+
+[[midasm_hook]]
+address = 0x82653BAC
+name = "NbaPoseBlend"
+registers = ["r1", "r29", "r30"]
+
+[[midasm_hook]]
+address = 0x82654114
+name = "NbaPoseBlendDone"
+registers = ["r30"]
