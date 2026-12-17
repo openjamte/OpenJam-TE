@@ -1,0 +1,270 @@
+// NBA JAM: On Fire Edition - a renderer of our own for the players (prototype)
+//
+// The players drawn by us, not by the game: the stock body, jersey and shoes (exported from
+// ge_player_big.ast by tools/pose_research/export_live_model.py in the editor repo) skinned on
+// the CPU with the live skeletons the game poses each frame (src/live_pose.cpp), seen through
+// the game's own camera, lit our way, and drawn as an overlay (ImGui's background list): no
+// depth buffer, so triangles go back to front. It shows the game's state is enough to draw the
+// players; it is not yet a replacement for the game's renderer.
+//
+// NBAJAM_LIVE_RENDER=1 (or the Camera page's switch) turns it on; the model comes from
+// NBAJAM_LIVE_MODEL or live_model.bin beside the executable.
+
+#include "live_render.h"
+
+#include "host.h"
+#include "live_pose.h"
+
+#include <imgui.h>
+#include <rex/logging.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+struct Bone {
+  int16_t joint[2];   // in 59- and 61-joint skeletons
+  float inv[16];      // inverse bind, column-vector, row-major
+};
+struct Vertex {
+  float pos[3], nrm[3], uv[2];
+  uint8_t bone[4];
+  float w[4];
+};
+struct Part {
+  std::string name;
+  uint32_t role = 3;   // 0 skin, 1 jersey, 2 shoes
+  std::vector<Bone> bones;
+  std::vector<Vertex> verts;
+  std::vector<uint16_t> tris;
+};
+
+std::vector<Part> g_parts;
+bool g_loaded = false, g_load_failed = false;
+std::atomic<bool> g_on{false};
+std::atomic<bool> g_cull{true};
+
+template <typename T>
+bool Get(std::ifstream& f, T* v, size_t n = 1) {
+  return bool(f.read(reinterpret_cast<char*>(v), std::streamsize(sizeof(T) * n)));
+}
+
+bool Load() {
+  if (g_loaded || g_load_failed) return g_loaded;
+  std::filesystem::path path = NbaPathFromUtf8(NbaEnv("NBAJAM_LIVE_MODEL"));
+  if (path.empty()) path = NbaExeDir() / "live_model.bin";
+  std::ifstream f(path, std::ios::binary);
+  char magic[4];
+  uint32_t version = 0, parts = 0;
+  if (!f || !Get(f, magic, 4) || std::memcmp(magic, "LMDL", 4) != 0 || !Get(f, &version) || version != 1 ||
+      !Get(f, &parts) || parts > 16) {
+    REXLOG_ERROR("live render: no model at {}", path.string());
+    g_load_failed = true;
+    return false;
+  }
+  for (uint32_t i = 0; i < parts; ++i) {
+    Part p;
+    char name[32];
+    uint32_t nb, nv, nt;
+    if (!Get(f, name, 32) || !Get(f, &p.role) || !Get(f, &nb) || !Get(f, &nv) || !Get(f, &nt) || nb > 255 ||
+        nv > 65535 || nt > 65535) {
+      g_load_failed = true;
+      return false;
+    }
+    p.name.assign(name, strnlen(name, 32));
+    p.bones.resize(nb);
+    for (Bone& b : p.bones)
+      if (!Get(f, b.joint, 2) || !Get(f, b.inv, 16)) { g_load_failed = true; return false; }
+    p.verts.resize(nv);
+    for (Vertex& v : p.verts)
+      if (!Get(f, v.pos, 3) || !Get(f, v.nrm, 3) || !Get(f, v.uv, 2) || !Get(f, v.bone, 4) || !Get(f, v.w, 4)) {
+        g_load_failed = true;
+        return false;
+      }
+    p.tris.resize(size_t(nt) * 3);
+    if (!Get(f, p.tris.data(), p.tris.size())) { g_load_failed = true; return false; }
+    for (uint16_t t : p.tris)
+      if (t >= nv) { g_load_failed = true; return false; }
+    for (const Vertex& v : p.verts)
+      for (int k = 0; k < 4; ++k)
+        if (v.bone[k] >= nb) { g_load_failed = true; return false; }
+    REXLOG_INFO("live render: {} - {} vertices, {} triangles, {} bones", p.name, nv, nt, nb);
+    g_parts.push_back(std::move(p));
+  }
+  g_loaded = true;
+  return true;
+}
+
+// 3x4 affine, column-vector: out = M * [v 1]
+struct Mat {
+  float m[3][4];
+};
+
+Mat JointMatrix(const NbaLiveSkeleton& k, int j) {
+  float x = k.q[j][0], y = k.q[j][1], z = k.q[j][2], w = k.q[j][3];
+  const float n = std::sqrt(x * x + y * y + z * z + w * w);
+  if (n > 0) { x /= n; y /= n; z /= n; w /= n; }
+  const float s = k.s[j];
+  Mat r;
+  r.m[0][0] = (1 - 2 * (y * y + z * z)) * s; r.m[0][1] = 2 * (x * y - z * w) * s; r.m[0][2] = 2 * (x * z + y * w) * s;
+  r.m[1][0] = 2 * (x * y + z * w) * s; r.m[1][1] = (1 - 2 * (x * x + z * z)) * s; r.m[1][2] = 2 * (y * z - x * w) * s;
+  r.m[2][0] = 2 * (x * z - y * w) * s; r.m[2][1] = 2 * (y * z + x * w) * s; r.m[2][2] = (1 - 2 * (x * x + y * y)) * s;
+  for (int i = 0; i < 3; ++i) r.m[i][3] = k.p[j][i];
+  return r;
+}
+
+Mat Mul(const Mat& a, const float b[16]) {   // a (3x4, last row 0001) * b (4x4)
+  Mat r;
+  for (int i = 0; i < 3; ++i)
+    for (int c = 0; c < 4; ++c)
+      r.m[i][c] = a.m[i][0] * b[c] + a.m[i][1] * b[4 + c] + a.m[i][2] * b[8 + c] + a.m[i][3] * b[12 + c];
+  return r;
+}
+
+struct Out {
+  ImVec2 at;
+  float depth;   // clip w
+  ImU32 colour;
+  bool front;
+};
+struct Tri {
+  uint32_t a, b, c;
+  float depth;
+};
+
+std::vector<Out> g_out;
+std::vector<Tri> g_tris;
+
+float Clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+}  // namespace
+
+void NbaLiveRenderSet(bool on) { g_on = on; }
+bool NbaLiveRenderOn() { return g_on; }
+
+void NbaLiveRenderDraw() {
+  static const bool env = NbaEnvOn("NBAJAM_LIVE_RENDER");
+  static bool env_done = false;
+  if (env && !env_done) { env_done = true; g_on = true; }
+  if (!g_on || !Load()) return;
+  float V[16], P[16];
+  if (!NbaLiveCamera(V, P)) return;
+  static NbaLiveSkeleton skels[8];
+  const int n = NbaLiveSkeletons(skels, 8);
+  if (!n) return;
+  // the camera's position: view = [R 0; t 1] (row-vector), eye = -t R^T
+  float eye[3];
+  for (int k = 0; k < 3; ++k) eye[k] = -(V[12] * V[k * 4] + V[13] * V[k * 4 + 1] + V[14] * V[k * 4 + 2]);
+  // the game's picture: 16:9, letterboxed in the window
+  const ImVec2 ds = ImGui::GetIO().DisplaySize;
+  float gw = ds.x, gh = ds.y, gx = 0, gy = 0;
+  if (gw / gh > 16.0f / 9.0f) { gw = gh * 16.0f / 9.0f; gx = (ds.x - gw) / 2; }
+  else { gh = gw * 9.0f / 16.0f; gy = (ds.y - gh) / 2; }
+  // light: a key from high on one side, a cool sky / warm floor fill, and a rim from behind
+  float key[3] = {0.45f, 0.8f, 0.4f};
+  { const float l = std::sqrt(key[0] * key[0] + key[1] * key[1] + key[2] * key[2]); for (float& c : key) c /= l; }
+  static const float kAlbedo[4][3] = {{0.55f, 0.38f, 0.28f}, {0.85f, 0.85f, 0.88f}, {0.15f, 0.15f, 0.17f}, {0.6f, 0.6f, 0.6f}};
+  static const float kJersey[2][3] = {{0.12f, 0.35f, 0.85f}, {0.9f, 0.9f, 0.92f}};
+  g_out.clear();
+  g_tris.clear();
+  for (int s = 0; s < n; ++s) {
+    const NbaLiveSkeleton& k = skels[s];
+    const int which = k.joints == 61 ? 1 : 0;
+    Mat jm[61];
+    for (int j = 0; j < k.joints; ++j) jm[j] = JointMatrix(k, j);
+    for (const Part& part : g_parts) {
+      std::vector<Mat> bm(part.bones.size());
+      for (size_t b = 0; b < part.bones.size(); ++b) {
+        const int j = part.bones[b].joint[which];
+        bm[b] = Mul(j >= 0 && j < k.joints ? jm[j] : jm[0], part.bones[b].inv);
+      }
+      float albedo[3];
+      std::memcpy(albedo, kAlbedo[std::min<uint32_t>(part.role, 3)], sizeof(albedo));
+      if (part.role == 1) std::memcpy(albedo, kJersey[s & 1], sizeof(albedo));   // no team yet: alternate
+      const uint32_t first = uint32_t(g_out.size());
+      for (const Vertex& v : part.verts) {
+        float p[3] = {0, 0, 0}, nr[3] = {0, 0, 0};
+        for (int i = 0; i < 4; ++i) {
+          const float w = v.w[i];
+          if (w <= 0) continue;
+          const Mat& m = bm[v.bone[i]];
+          for (int r = 0; r < 3; ++r) {
+            p[r] += w * (m.m[r][0] * v.pos[0] + m.m[r][1] * v.pos[1] + m.m[r][2] * v.pos[2] + m.m[r][3]);
+            nr[r] += w * (m.m[r][0] * v.nrm[0] + m.m[r][1] * v.nrm[1] + m.m[r][2] * v.nrm[2]);
+          }
+        }
+        const float nl = std::sqrt(nr[0] * nr[0] + nr[1] * nr[1] + nr[2] * nr[2]) + 1e-9f;
+        for (float& c : nr) c /= nl;
+        // clip = [p 1] * V * P
+        float vv[4];
+        for (int c = 0; c < 4; ++c) vv[c] = p[0] * V[c] + p[1] * V[4 + c] + p[2] * V[8 + c] + V[12 + c];
+        float cl[4];
+        for (int c = 0; c < 4; ++c) cl[c] = vv[0] * P[c] + vv[1] * P[4 + c] + vv[2] * P[8 + c] + vv[3] * P[12 + c];
+        Out o;
+        o.depth = cl[3];
+        o.front = cl[3] > 0.05f;
+        const float iw = o.front ? 1.0f / cl[3] : 0.0f;
+        o.at = ImVec2(gx + (cl[0] * iw + 1) * 0.5f * gw, gy + (1 - cl[1] * iw) * 0.5f * gh);
+        // lighting
+        float to_eye[3] = {eye[0] - p[0], eye[1] - p[1], eye[2] - p[2]};
+        const float te = std::sqrt(to_eye[0] * to_eye[0] + to_eye[1] * to_eye[1] + to_eye[2] * to_eye[2]) + 1e-9f;
+        for (float& c : to_eye) c /= te;
+        const float ndl = std::max(0.0f, nr[0] * key[0] + nr[1] * key[1] + nr[2] * key[2]);
+        const float sky = 0.5f + 0.5f * nr[1];
+        const float rim = std::pow(1.0f - Clamp01(nr[0] * to_eye[0] + nr[1] * to_eye[1] + nr[2] * to_eye[2]), 3.0f);
+        // a soft highlight (Blinn) from the key
+        float hv[3] = {key[0] + to_eye[0], key[1] + to_eye[1], key[2] + to_eye[2]};
+        const float hl = std::sqrt(hv[0] * hv[0] + hv[1] * hv[1] + hv[2] * hv[2]) + 1e-9f;
+        const float spec = std::pow(std::max(0.0f, (nr[0] * hv[0] + nr[1] * hv[1] + nr[2] * hv[2]) / hl), 24.0f) *
+                           (part.role == 2 ? 0.5f : 0.18f);
+        float rgb[3];
+        const float fill_sky[3] = {0.32f, 0.36f, 0.45f}, fill_floor[3] = {0.30f, 0.22f, 0.14f};
+        for (int c = 0; c < 3; ++c) {
+          const float fill = fill_sky[c] * sky + fill_floor[c] * (1 - sky);
+          rgb[c] = albedo[c] * (1.15f * ndl + fill) + spec + 0.35f * rim * (c == 2 ? 1.0f : 0.85f);
+          rgb[c] = std::pow(Clamp01(rgb[c]), 1.0f / 1.1f);
+        }
+        o.colour = IM_COL32(int(rgb[0] * 255), int(rgb[1] * 255), int(rgb[2] * 255), 255);
+        g_out.push_back(o);
+      }
+      for (size_t t = 0; t + 2 < part.tris.size(); t += 3) {
+        const uint32_t a = first + part.tris[t], b = first + part.tris[t + 1], c = first + part.tris[t + 2];
+        const Out &A = g_out[a], &B = g_out[b], &C = g_out[c];
+        if (!A.front || !B.front || !C.front) continue;
+        if (g_cull) {
+          const float area = (B.at.x - A.at.x) * (C.at.y - A.at.y) - (B.at.y - A.at.y) * (C.at.x - A.at.x);
+          if (area >= 0) continue;   // facing away (winding measured on screen, y down)
+        }
+        g_tris.push_back({a, b, c, A.depth + B.depth + C.depth});
+      }
+    }
+  }
+  std::sort(g_tris.begin(), g_tris.end(), [](const Tri& x, const Tri& y) { return x.depth > y.depth; });
+  ImDrawList* dl = ImGui::GetBackgroundDrawList();
+  const ImVec2 white = ImGui::GetFontTexUvWhitePixel();
+  for (const Tri& t : g_tris) {
+    dl->PrimReserve(3, 3);
+    const ImDrawIdx base = ImDrawIdx(dl->_VtxCurrentIdx);
+    dl->PrimWriteVtx(g_out[t.a].at, white, g_out[t.a].colour);
+    dl->PrimWriteVtx(g_out[t.b].at, white, g_out[t.b].colour);
+    dl->PrimWriteVtx(g_out[t.c].at, white, g_out[t.c].colour);
+    dl->PrimWriteIdx(base);
+    dl->PrimWriteIdx(ImDrawIdx(base + 1));
+    dl->PrimWriteIdx(ImDrawIdx(base + 2));
+  }
+  static uint64_t logged = 0;
+  if (NbaNowMs() - logged > 5000) {
+    logged = NbaNowMs();
+    REXLOG_INFO("live render: {} skeletons, {} triangles drawn", n, g_tris.size());
+  }
+}
+
+void NbaLiveRenderCullFlip() { g_cull = !g_cull; }

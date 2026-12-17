@@ -25,3 +25,16 @@ bool NbaLivePoseNear(const std::vector<uint32_t>& players, float x, float y, flo
 
 // That player's pose, by named player object.
 bool NbaLivePoseOf(uint32_t player, NbaLivePose* out);
+
+// Every skeleton the game posed in the last moment (the four players), joint by joint.
+struct NbaLiveSkeleton {
+  uint32_t skeleton = 0;
+  int joints = 0;        // 59 or 61
+  float s[61];           // uniform scale
+  float q[61][4];        // world rotation x y z w
+  float p[61][3];        // world position
+};
+int NbaLiveSkeletons(NbaLiveSkeleton* out, int max);
+
+// The game's camera as it renders: View and Projection, row-vector (clip = [p 1] * view * proj).
+bool NbaLiveCamera(float view[16], float proj[16]);

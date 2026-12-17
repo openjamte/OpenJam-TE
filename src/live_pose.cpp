@@ -30,6 +30,7 @@ constexpr int kHips = 0, kHead = 16;
 // skeleton object -> joint count; a small open table, written by the game's thread
 struct Slot {
   std::atomic<uint32_t> skeleton{0}, joints{0};
+  std::atomic<uint64_t> seen{0};   // NbaNowMs when last posed
 };
 Slot g_slots[64];
 
@@ -115,12 +116,9 @@ void NbaLivePoseSeen(uint32_t skeleton, uint32_t joints) {
   for (uint32_t i = 0; i < 64; ++i) {
     Slot& s = g_slots[(h + i) & 63];
     uint32_t at = s.skeleton.load(std::memory_order_acquire);
-    if (at == skeleton) {
+    if (at == skeleton || (at == 0 && s.skeleton.compare_exchange_strong(at, skeleton))) {
       s.joints.store(joints, std::memory_order_relaxed);
-      return;
-    }
-    if (at == 0 && s.skeleton.compare_exchange_strong(at, skeleton)) {
-      s.joints.store(joints, std::memory_order_relaxed);
+      s.seen.store(NbaNowMs(), std::memory_order_relaxed);
       return;
     }
   }
@@ -143,4 +141,49 @@ bool NbaLivePoseNear(const std::vector<uint32_t>& players, float x, float y, flo
     if (d < best_d) { best_d = d; best = p; best_buf = buf; }
   }
   return best && Fill(best, best_buf, out);
+}
+
+int NbaLiveSkeletons(NbaLiveSkeleton* out, int max) {
+  const uint64_t now = NbaNowMs();
+  int n = 0;
+  for (Slot& s : g_slots) {
+    if (n >= max) break;
+    const uint32_t skel = s.skeleton.load(std::memory_order_acquire);
+    const uint32_t joints = s.joints.load(std::memory_order_relaxed);
+    if (!skel || (joints != 59 && joints != 61)) continue;
+    if (now - s.seen.load(std::memory_order_relaxed) > 250) continue;   // not posed lately: gone
+    if (!Plausible(skel + kPoseBuffer, 4)) continue;
+    const uint32_t buf = U32(skel + kPoseBuffer);
+    if (!Plausible(buf, joints * kJointSize)) continue;
+    NbaLiveSkeleton& k = out[n];
+    k.skeleton = skel;
+    k.joints = int(joints);
+    bool ok = true;
+    for (uint32_t j = 0; j < joints && ok; ++j) {
+      const uint32_t r = buf + j * kJointSize;
+      k.s[j] = F32(r);
+      for (int c = 0; c < 4; ++c) k.q[j][c] = F32(r + 16 + 4 * c);
+      for (int c = 0; c < 3; ++c) k.p[j][c] = F32(r + 32 + 4 * c);
+      ok = std::isfinite(k.s[j]) && std::isfinite(k.p[j][0]) && std::isfinite(k.q[j][3]);
+    }
+    if (ok) ++n;
+  }
+  return n;
+}
+
+bool NbaLiveCamera(float view[16], float proj[16]) {
+  // the camera parameters: table at *(0x82BCFBF0), entries -> parameter, value at +76
+  if (!Plausible(0x82BCFBF0, 4)) return false;
+  const uint32_t table = U32(0x82BCFBF0);
+  float* outs[2] = {view, proj};
+  const uint32_t offs[2] = {0xE0, 0xDC};
+  for (int m = 0; m < 2; ++m) {
+    if (!Plausible(table + offs[m], 4)) return false;
+    const uint32_t param = U32(table + offs[m]);
+    if (!Plausible(param + 76, 4)) return false;
+    const uint32_t at = U32(param + 76);
+    if (!Plausible(at, 64)) return false;
+    for (int i = 0; i < 16; ++i) outs[m][i] = F32(at + 4 * i);
+  }
+  return std::isfinite(view[15]) && std::isfinite(proj[15]) && proj[11] != 0;
 }

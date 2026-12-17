@@ -24,6 +24,7 @@
 #include "host.h"
 #include "live_pose.h"
 #include "render_capture.h"
+#include "live_render.h"
 
 #include <imgui.h>
 #include <rex/logging.h>
@@ -1558,6 +1559,10 @@ void NbaCameraUi() {
     if (mode == kFree && g_have_game) g_free = Cam::FromView(g_game);   // start where the game's camera is
     if (mode == kGame) { g_have_written = false; g_give_back = true; }
     g_mode = mode;
+  }
+  {   // the prototype renderer (src/live_render.cpp): it draws the players from the cameras' skeletons
+    bool live = NbaLiveRenderOn();
+    if (ImGui::Checkbox("Our own player renderer (experimental)", &live)) NbaLiveRenderSet(live);
   }
   std::lock_guard<std::mutex> g(g_lock);
   ImGui::Separator();

@@ -22,6 +22,7 @@
 
 #include "live_tweaks.h"
 #include "camera.h"
+#include "live_render.h"
 #include "settings.h"
 #include "sound_packs.h"
 #include "player_swap.h"
@@ -298,6 +299,7 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     NbaDemoTick(io);
     NbaPlayerSwapStart();
     NbaMemWatchStart();
+    NbaLiveRenderDraw();   // our own players, if on (src/live_render.cpp)
     CpuOnly();
     if (resize_heads_ && !animating_) {
       resize_heads_ = false;
