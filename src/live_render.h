@@ -22,3 +22,8 @@ bool NbaLiveRenderHidesGame();
 // and its two rim lights - and how strong the rim lights are. White and 1: the game's own.
 void NbaLiveRenderLight(float rgb[3], float* rim);
 void NbaLiveRenderSetLight(const float rgb[3], float rim);
+// Smoke drifting low over the court (in the game's pass; on by default, NBAJAM_LIVE_SMOKE=0 off).
+bool NbaLiveRenderSmoke();
+void NbaLiveRenderSetSmoke(bool on);
+float NbaLiveRenderSmokeThickness();   // 3 by default
+void NbaLiveRenderSetSmokeThickness(float t);

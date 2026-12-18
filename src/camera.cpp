@@ -1575,6 +1575,12 @@ void NbaCameraUi() {
       if (ImGui::SmallButton("Game's")) { light[0] = light[1] = light[2] = 1; rim = 1; set = true; }
       set |= ImGui::SliderFloat("  Rim lights", &rim, 0.0f, 4.0f, "%.2f");
       if (set) NbaLiveRenderSetLight(light, rim);
+      bool smoke = NbaLiveRenderSmoke();
+      if (ImGui::Checkbox("  Smoke on the court", &smoke)) NbaLiveRenderSetSmoke(smoke);
+      if (smoke) {
+        float thick = NbaLiveRenderSmokeThickness();
+        if (ImGui::SliderFloat("  Smoke thickness", &thick, 0.5f, 6.0f, "%.1f")) NbaLiveRenderSetSmokeThickness(thick);
+      }
     }
   }
   std::lock_guard<std::mutex> g(g_lock);

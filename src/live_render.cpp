@@ -399,6 +399,82 @@ struct Matcap {
 };
 std::map<uint32_t, Matcap> g_matcaps;
 
+// ---- smoke on the court (in the game's pass): a low layer of soft puffs lying flat over the
+// floor at a few heights, drifting along the court and turning slowly. The picture is made here:
+// four 128-square puffs of fractal noise, white, the noise in the alpha, fading to the edges.
+constexpr int kSmokeX = 1536, kSmokeY = 1536, kSmokeSize = 128;
+std::atomic<bool> g_smoke{true};
+std::atomic<float> g_smoke_thick{3.0f};
+
+float Hash2(int x, int y, int seed) {
+  uint32_t h = uint32_t(x) * 374761393u + uint32_t(y) * 668265263u + uint32_t(seed) * 2246822519u;
+  h = (h ^ (h >> 13)) * 1274126177u;
+  return float((h ^ (h >> 16)) & 0xFFFF) / 65535.0f;
+}
+float ValueNoise(float x, float y, int seed) {
+  const int x0 = int(std::floor(x)), y0 = int(std::floor(y));
+  float fx = x - x0, fy = y - y0;
+  fx = fx * fx * (3 - 2 * fx);
+  fy = fy * fy * (3 - 2 * fy);
+  const float a = Hash2(x0, y0, seed), b = Hash2(x0 + 1, y0, seed), c = Hash2(x0, y0 + 1, seed), d = Hash2(x0 + 1, y0 + 1, seed);
+  return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
+}
+void SmokeInto(std::vector<uint8_t>& atlas) {
+  for (int v = 0; v < 4; ++v) {
+    const int x0 = kSmokeX + (v & 1) * kSmokeSize, y0 = kSmokeY + (v >> 1) * kSmokeSize;
+    for (int y = 0; y < kSmokeSize; ++y)
+      for (int x = 0; x < kSmokeSize; ++x) {
+        const float u = (x + 0.5f) / kSmokeSize * 2 - 1, w = (y + 0.5f) / kSmokeSize * 2 - 1;
+        float n = 0, amp = 0.5f, f = 3.0f;
+        for (int o = 0; o < 5; ++o, amp *= 0.5f, f *= 2.0f) n += amp * ValueNoise(u * f + 17, w * f + 31, v * 7 + o);
+        const float r = std::sqrt(u * u + w * w);
+        float edge = Clamp01(1 - r);
+        edge = edge * edge * (3 - 2 * edge);
+        const float a = Clamp01((n - 0.25f) * 1.8f) * edge;
+        uint8_t* o = &atlas[(size_t(y0 + y) * kAtlasW + x0 + x) * 4];
+        const uint8_t grey = uint8_t(std::lround(215 + 40 * n));   // a little shading in the puff
+        o[0] = o[1] = o[2] = grey;
+        o[3] = uint8_t(std::lround(a * 255));
+      }
+  }
+}
+
+struct Puff {
+  float x, z, y, size, turn, spin, vx, vz, alpha, phase;
+  int variant;
+};
+std::vector<Puff> g_puffs;
+
+// The court: hoops at x = +-39.9, floor y = 0; the lines about x +-47, z +-25
+void PuffsStep(float dt) {
+  if (g_puffs.empty()) {
+    for (int i = 0; i < 90; ++i) {
+      Puff p;
+      p.x = -56 + 112 * Hash2(i, 1, 99);
+      p.z = -32 + 64 * Hash2(i, 2, 99);
+      p.y = 0.3f + 3.5f * Hash2(i, 3, 99) * Hash2(i, 9, 99);   // most near the floor
+      p.size = 7 + 8 * Hash2(i, 4, 99);
+      p.turn = 6.2832f * Hash2(i, 5, 99);
+      p.spin = (Hash2(i, 6, 99) - 0.5f) * 0.12f;
+      p.vx = 0.8f + 1.2f * Hash2(i, 7, 99);
+      p.vz = (Hash2(i, 8, 99) - 0.5f) * 0.6f;
+      p.alpha = 0.22f + 0.2f * Hash2(i, 10, 99);
+      p.phase = 6.2832f * Hash2(i, 11, 99);
+      p.variant = i & 3;
+      g_puffs.push_back(p);
+    }
+  }
+  for (Puff& p : g_puffs) {
+    p.x += p.vx * dt;
+    p.z += p.vz * dt;
+    p.turn += p.spin * dt;
+    p.phase += 0.35f * dt;
+    if (p.x > 56) p.x -= 112;
+    if (p.z > 32) p.z -= 64;
+    if (p.z < -32) p.z += 64;
+  }
+}
+
 // The light's colour over the game's (NbaLiveRenderSetLight; NBAJAM_LIVE_LIGHT=r,g,b[,rim] for
 // tests): the matcaps are tinted by it in the atlas, the rim lights in each look
 std::mutex g_light_lock;
@@ -651,6 +727,7 @@ void Dress() {
     std::lock_guard<std::mutex> g(g_light_lock);
     std::memcpy(g_light_baked, g_light, sizeof(g_light_baked));
   }
+  if (InPass()) SmokeInto(atlas);
   for (const auto& [at, m] : g_matcaps) {
     if (!m.done) continue;
     const int x0 = m.slot * kMatcapStep;
@@ -730,6 +807,21 @@ void NbaLiveRenderLight(float rgb[3], float* rim) {
   std::memcpy(rgb, g_light, sizeof(g_light));
   *rim = g_rim;
 }
+bool NbaLiveRenderSmoke() {
+  static const bool env = [] {
+    // NBAJAM_LIVE_SMOKE=0 none, or a thickness (tests); on at 3 without it
+    const std::string e = NbaEnv("NBAJAM_LIVE_SMOKE");
+    const float t = float(std::atof(e.c_str()));
+    if (!e.empty()) g_smoke = t > 0;
+    if (t > 0 && t != 1) g_smoke_thick = t;
+    return true;
+  }();
+  (void)env;
+  return g_smoke;
+}
+void NbaLiveRenderSetSmoke(bool on) { g_smoke = on; }
+float NbaLiveRenderSmokeThickness() { return g_smoke_thick; }
+void NbaLiveRenderSetSmokeThickness(float t) { g_smoke_thick = std::clamp(t, 0.1f, 8.0f); }
 void NbaLiveRenderSetLight(const float rgb[3], float rim) {
   std::lock_guard<std::mutex> g(g_light_lock);
   for (int k = 0; k < 3; ++k) g_light[k] = std::clamp(rgb[k], 0.0f, 1.0f);
@@ -824,6 +916,7 @@ struct ModelPart {
   uint32_t first_index = 0, index_count = 0;
 };
 std::vector<ModelPart> g_model_parts;   // as g_parts
+uint32_t g_quad_first = 0;              // a unit quad in the floor's plane, after them (smoke)
 
 // The rest-pose model, every part of every build, to the backend once
 static void SendModel() {
@@ -845,6 +938,22 @@ static void SendModel() {
     }
     for (uint16_t t : part.tris) model->indices.push_back(base + t);
     g_model_parts.push_back(mp);
+  }
+  {   // the quad: x, z in -1..1, facing up, on bone 0
+    const uint32_t base = uint32_t(model->vertices.size());
+    static const float kCorner[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    for (const auto& c : kCorner) {
+      rex::graphics::ExternalSkinVertex o{};
+      o.position[0] = c[0];
+      o.position[2] = c[1];
+      o.normal[1] = 1;
+      o.uv[0] = (c[0] + 1) / 2;
+      o.uv[1] = (c[1] + 1) / 2;
+      o.weight[0] = 1;
+      model->vertices.push_back(o);
+    }
+    g_quad_first = uint32_t(model->indices.size());
+    for (uint32_t t : {0u, 1u, 2u, 0u, 2u, 3u}) model->indices.push_back(base + t);
   }
   REXLOG_INFO("live render: model of {} vertices to the backend", model->vertices.size());
   rex::graphics::SetExternalModel(std::move(model));
@@ -919,6 +1028,58 @@ static void FillLook(rex::graphics::ExternalLook& look, const float VP[16], cons
   look.opacity[0] = 1;
 }
 
+// The smoke: blended after the players (they write depth, the puffs only test it), far to near
+static void SmokeScene(rex::graphics::ExternalScene& scene, const float VP[16], const float V[16]) {
+  static uint64_t last = 0;
+  const uint64_t now = NbaNowMs();
+  PuffsStep(last ? std::min(0.1f, (now - last) / 1000.0f) : 0.0f);
+  last = now;
+  // the camera: p_view = p R + t (row-vector), so the eye is -t R^T
+  float eye[3];
+  for (int k = 0; k < 3; ++k) eye[k] = -(V[12] * V[k * 4] + V[13] * V[k * 4 + 1] + V[14] * V[k * 4 + 2]);
+  static std::vector<std::pair<float, const Puff*>> order;
+  order.clear();
+  for (const Puff& p : g_puffs) {
+    const float dx = p.x - eye[0], dy = p.y - eye[1], dz = p.z - eye[2];
+    order.push_back({dx * dx + dy * dy + dz * dz, &p});
+  }
+  std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+  float light[3], rim;
+  NbaLiveRenderLight(light, &rim);
+  const uint32_t look_base = uint32_t(scene.looks.size());
+  for (int v = 0; v < 4; ++v) {   // one look per puff picture...
+    rex::graphics::ExternalLook look{};
+    for (int r = 0; r < 4; ++r)
+      for (int c = 0; c < 4; ++c) look.view_proj[r][c] = VP[r * 4 + c];
+    for (int i = 0; i < 3; ++i) look.normal_to_light[i][i] = 1;
+    look.albedo_rect[0] = (kSmokeX + (v & 1) * kSmokeSize + 0.5f) / kAtlasW;
+    look.albedo_rect[1] = (kSmokeY + (v >> 1) * kSmokeSize + 0.5f) / kAtlasH;
+    look.albedo_rect[2] = (kSmokeSize - 1.0f) / kAtlasW;
+    look.albedo_rect[3] = (kSmokeSize - 1.0f) / kAtlasH;
+    look.matcap_rect[0] = kWhiteU;
+    look.matcap_rect[1] = kWhiteV;
+    for (int k = 0; k < 3; ++k) look.tint[k] = 0.72f * (0.8f + 0.2f * light[k]);   // the arena's haze, a touch of the light
+    look.tint[3] = 0.5f;
+    look.opacity[1] = 1;
+    scene.looks.push_back(look);
+  }
+  for (const auto& [dist, p] : order) {
+    // ...and its opacity: how strong, a slow breathing, fading in and out at the ends of its drift
+    const float ends = Clamp01((56 - std::abs(p->x)) / 10) * Clamp01((32 - std::abs(p->z)) / 6);
+    const float strength = g_smoke_thick;
+    const float alpha = std::min(0.95f, p->alpha * strength * (0.75f + 0.25f * std::sin(p->phase)) * ends);
+    if (alpha < 0.01f) continue;
+    rex::graphics::ExternalLook look = scene.looks[look_base + p->variant];
+    look.opacity[0] = alpha;
+    scene.looks.push_back(look);
+    const float c = std::cos(p->turn) * p->size, s = std::sin(p->turn) * p->size;
+    const float m[12] = {c, 0, s, p->x, 0, 1, 0, p->y, -s, 0, c, p->z};
+    const uint32_t first_matrix = uint32_t(scene.matrices.size() / 12);
+    scene.matrices.insert(scene.matrices.end(), m, m + 12);
+    scene.items.push_back({g_quad_first, 6, first_matrix, uint32_t(scene.looks.size() - 1)});
+  }
+}
+
 static void PassScene(const Seen& seen) {
   if (g_model_parts.size() != g_parts.size()) SendModel();
   float VP[16];   // row-vector: clip = [p 1] V P
@@ -958,6 +1119,7 @@ static void PassScene(const Seen& seen) {
                               uint32_t(scene->looks.size() - 1)});
     }
   }
+  if (NbaLiveRenderSmoke()) SmokeScene(*scene, VP, seen.V);
   rex::graphics::SetExternalScene(std::move(scene));
   g_mesh_live = true;
   static uint64_t logged = 0;
