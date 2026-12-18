@@ -820,7 +820,12 @@ NbaLiveFx NbaLiveRenderFx() {
   static const bool env = [] {
     NbaLiveFx fx;
     const std::string light = NbaEnv("NBAJAM_LIVE_LIGHT"), smoke = NbaEnv("NBAJAM_LIVE_SMOKE"),
-                      lasers = NbaEnv("NBAJAM_LIVE_LASERS");
+                      lasers = NbaEnv("NBAJAM_LIVE_LASERS"), shadows = NbaEnv("NBAJAM_LIVE_SHADOWS");
+    if (!shadows.empty()) {
+      const float t = float(std::atof(shadows.c_str()));
+      fx.shadows = t > 0;
+      if (t > 0) fx.shadow_strength = t;
+    }
     float v[4] = {1, 1, 1, 1};
     if (!light.empty() && std::sscanf(light.c_str(), "%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3]) >= 3) {
       std::memcpy(fx.light, v, sizeof(fx.light));
@@ -860,6 +865,10 @@ void NbaLiveRenderSetFx(const NbaLiveFx& in) {
   fx.laser_width = std::clamp(fx.laser_width, 0.05f, 3.0f);
   fx.laser_bright = std::clamp(fx.laser_bright, 0.0f, 4.0f);
   fx.laser_speed = std::clamp(fx.laser_speed, 0.0f, 10.0f);
+  fx.shadow_lights = std::clamp(fx.shadow_lights, 1, 4);
+  fx.shadow_strength = std::clamp(fx.shadow_strength, 0.0f, 0.95f);
+  fx.shadow_height = std::clamp(fx.shadow_height, 15.0f, 150.0f);
+  fx.shadow_spread = std::clamp(fx.shadow_spread, 0.0f, 3.0f);
   std::lock_guard<std::mutex> g(g_fx_lock);
   g_fx = fx;
 }
@@ -892,6 +901,11 @@ void NbaLiveRenderSettings(bool save) {
   NbaSettingF(save, "live_render.laser_width", fx.laser_width);
   NbaSettingF(save, "live_render.laser_brightness", fx.laser_bright);
   NbaSettingF(save, "live_render.laser_speed", fx.laser_speed);
+  NbaSettingB(save, "live_render.shadows", fx.shadows);
+  NbaSettingI(save, "live_render.shadow_lights", fx.shadow_lights);
+  NbaSettingF(save, "live_render.shadow_strength", fx.shadow_strength);
+  NbaSettingF(save, "live_render.shadow_light_height", fx.shadow_height);
+  NbaSettingF(save, "live_render.shadow_spread", fx.shadow_spread);
   if (!save) NbaLiveRenderSetFx(fx);
 }
 
@@ -906,6 +920,14 @@ void NbaLiveRenderFxPanel() {
     ImGui::SameLine();
     if (ImGui::SmallButton("Game's")) { fx.light[0] = fx.light[1] = fx.light[2] = 1; fx.rim = 1; set = true; }
     set |= ImGui::SliderFloat("Rim lights", &fx.rim, 0.0f, 4.0f, "%.2f");
+    ImGui::TreePop();
+  }
+  set |= ImGui::Checkbox("Shadows", &fx.shadows);
+  if (fx.shadows && ImGui::TreeNode("Player shadows")) {
+    set |= ImGui::SliderInt("Lights", &fx.shadow_lights, 1, 4);
+    set |= ImGui::SliderFloat("Darkness", &fx.shadow_strength, 0.0f, 0.95f, "%.2f");
+    set |= ImGui::SliderFloat("Light height", &fx.shadow_height, 15.0f, 150.0f, "%.0f");
+    set |= ImGui::SliderFloat("Lights apart", &fx.shadow_spread, 0.0f, 3.0f, "%.2f");
     ImGui::TreePop();
   }
   set |= ImGui::Checkbox("Smoke on the court", &fx.smoke);
@@ -1267,6 +1289,48 @@ static void LaserScene(rex::graphics::ExternalScene& scene, const float VP[16], 
   }
 }
 
+// The players' shadows: each light over the court flattens every player onto the floor (a plane
+// just above it - each light its own, a hair higher, so where two shadows overlap both darken),
+// drawn black and blended, each pixel once (the backend's shadow mode). The lights' darkness is
+// split so that under a player, where all their shadows meet, it is the strength asked for.
+static void ShadowScene(rex::graphics::ExternalScene& scene, const float VP[16], const NbaLiveFx& fx,
+                        size_t players_end) {
+  const int n = fx.shadow_lights;
+  const float alpha = 1 - std::pow(1 - fx.shadow_strength, 1.0f / n);
+  for (int i = 0; i < n; ++i) {
+    // the lights: one over centre court, or a ring round it (wider along the court)
+    float L[4] = {0, fx.shadow_height, 0, 1};
+    if (n > 1) {
+      const float a = 6.2832f * i / n + (n == 4 ? 0.7854f : 0.0f);
+      L[0] = 26 * fx.shadow_spread * std::cos(a);
+      L[2] = 14 * fx.shadow_spread * std::sin(a);
+    }
+    // onto the plane y = h (row-vector: p' = p S): S = (P.L) I - P L^T, P = (0, 1, 0, -h)
+    // (clear of the floor's depth: nearer, it fights it - a mottled shadow)
+    const float h = 0.3f + 0.08f * i;
+    const float P[4] = {0, 1, 0, -h};
+    const float dot = P[0] * L[0] + P[1] * L[1] + P[2] * L[2] + P[3] * L[3];
+    float S[16];
+    for (int r = 0; r < 4; ++r)
+      for (int c = 0; c < 4; ++c) S[r * 4 + c] = (r == c ? dot : 0.0f) - P[r] * L[c];
+    rex::graphics::ExternalLook look{};
+    for (int r = 0; r < 4; ++r)
+      for (int c = 0; c < 4; ++c)
+        look.view_proj[r][c] = S[r * 4] * VP[c] + S[r * 4 + 1] * VP[4 + c] + S[r * 4 + 2] * VP[8 + c] +
+                               S[r * 4 + 3] * VP[12 + c];
+    look.tint[3] = 1;          // black
+    look.opacity[0] = alpha;
+    look.opacity[3] = 1;       // a shadow
+    scene.looks.push_back(look);
+    const uint32_t li = uint32_t(scene.looks.size() - 1);
+    for (size_t it = 0; it < players_end; ++it) {
+      rex::graphics::ExternalItem item = scene.items[it];
+      item.look = li;
+      scene.items.push_back(item);
+    }
+  }
+}
+
 static void PassScene(const Seen& seen) {
   if (g_model_parts.size() != g_parts.size()) SendModel();
   float VP[16];   // row-vector: clip = [p 1] V P
@@ -1305,6 +1369,10 @@ static void PassScene(const Seen& seen) {
       scene->items.push_back({g_model_parts[pi].first_index, g_model_parts[pi].index_count, first_matrix,
                               uint32_t(scene->looks.size() - 1)});
     }
+  }
+  {   // the shadows: with the players (after them: blended), before anything late
+    const NbaLiveFx fx = NbaLiveRenderFx();
+    if (fx.shadows && fx.shadow_strength > 0) ShadowScene(*scene, VP, fx, scene->items.size());
   }
   // The show is late, after all the game's 3D world but its heads (draw_hook): the lasers just
   // before the heads (whose pictures cover the beams behind them), the smoke just after (fogging

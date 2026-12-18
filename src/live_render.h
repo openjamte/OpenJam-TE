@@ -40,6 +40,12 @@ struct NbaLiveFx {
   float laser_width = 0.35f;
   float laser_bright = 1;
   float laser_speed = 1;
+  // shadows: each player's, cast on the floor by lights over the court (soft where they overlap)
+  bool shadows = false;           // (experimental: hard-edged, some grain)
+  int shadow_lights = 4;
+  float shadow_strength = 0.55f;  // how dark under a player, where all the lights' shadows meet
+  float shadow_height = 60;       // the lights' height (lower: longer shadows)
+  float shadow_spread = 1;        // how far apart the lights are, x
 };
 NbaLiveFx NbaLiveRenderFx();
 void NbaLiveRenderSetFx(const NbaLiveFx& fx);
