@@ -46,6 +46,14 @@ struct NbaLiveFx {
   float shadow_strength = 0.55f;  // how dark under a player, where all the lights' shadows meet
   float shadow_height = 60;       // the lights' height (lower: longer shadows)
   float shadow_spread = 1;        // how far apart the lights are, x
+  // afterimages: a player's last few poses trailing him as glowing outlines (and a glow where his
+  // head was), fading - when he dunks (0), in any jump (1), or whenever he moves fast (2)
+  bool trails = true;
+  int trail_when = 0;
+  int trail_count = 5;           // ghosts
+  int trail_gap = 2;             // the game's updates between them
+  float trail_strength = 1;
+  float trail_colour[3] = {1.0f, 0.45f, 0.1f};
   // the court: the game's arena without its people (crowd, scorers, benches, cheerleaders, mascot)
   bool hide_crowd = false;
   // a street court: the arena gone too (stands, boards, scoreboards), a wire fence and a backdrop

@@ -78,7 +78,7 @@ struct Seen {
   int n = 0;
   NbaLiveSkeleton skels[8];
 };
-constexpr int kSeen = 10;
+constexpr int kSeen = 32;   // (the afterimages reach back up to 1 + 8 x 3)
 Seen g_seen[kSeen];
 int g_seen_at = 0;
 
@@ -912,6 +912,12 @@ NbaLiveFx NbaLiveRenderFx() {
       fx.lasers = n > 0;
       if (n > 0) fx.laser_count = n;
     }
+    // NBAJAM_LIVE_TRAILS=0 (none), d (dunks), j (any jump), a (moving fast)
+    const std::string trails = NbaEnv("NBAJAM_LIVE_TRAILS");
+    if (!trails.empty()) {
+      fx.trails = trails[0] != '0';
+      fx.trail_when = trails[0] == 'j' ? 1 : trails[0] == 'a' ? 2 : 0;
+    }
     NbaLiveRenderSetFx(fx);
     return true;
   }();
@@ -952,6 +958,11 @@ void NbaLiveRenderSetFx(const NbaLiveFx& in) {
   fx.shadow_strength = std::clamp(fx.shadow_strength, 0.0f, 0.95f);
   fx.shadow_height = std::clamp(fx.shadow_height, 15.0f, 150.0f);
   fx.shadow_spread = std::clamp(fx.shadow_spread, 0.0f, 3.0f);
+  fx.trail_when = std::clamp(fx.trail_when, 0, 2);
+  fx.trail_count = std::clamp(fx.trail_count, 1, 8);
+  fx.trail_gap = std::clamp(fx.trail_gap, 1, 3);
+  fx.trail_strength = std::clamp(fx.trail_strength, 0.0f, 3.0f);
+  for (float& c : fx.trail_colour) c = std::clamp(c, 0.0f, 1.0f);
   std::lock_guard<std::mutex> g(g_fx_lock);
   g_fx = fx;
 }
@@ -991,6 +1002,12 @@ void NbaLiveRenderSettings(bool save) {
   NbaSettingF(save, "live_render.shadow_strength", fx.shadow_strength);
   NbaSettingF(save, "live_render.shadow_light_height", fx.shadow_height);
   NbaSettingF(save, "live_render.shadow_spread", fx.shadow_spread);
+  NbaSettingB(save, "live_render.trails", fx.trails);
+  NbaSettingI(save, "live_render.trail_when", fx.trail_when);
+  NbaSettingI(save, "live_render.trail_count", fx.trail_count);
+  NbaSettingI(save, "live_render.trail_gap", fx.trail_gap);
+  NbaSettingF(save, "live_render.trail_strength", fx.trail_strength);
+  rgb("live_render.trail_colour", fx.trail_colour);
   if (!save) NbaLiveRenderSetFx(fx);
 }
 
@@ -1015,6 +1032,19 @@ void NbaLiveRenderFxPanel() {
     set |= ImGui::SliderFloat("Darkness", &fx.shadow_strength, 0.0f, 0.95f, "%.2f");
     set |= ImGui::SliderFloat("Light height", &fx.shadow_height, 15.0f, 150.0f, "%.0f");
     set |= ImGui::SliderFloat("Lights apart", &fx.shadow_spread, 0.0f, 3.0f, "%.2f");
+    ImGui::TreePop();
+  }
+  set |= ImGui::Checkbox("Afterimages", &fx.trails);
+  if (fx.trails && ImGui::TreeNode("Afterimages##trails")) {
+    set |= ImGui::Combo("When", &fx.trail_when, "Dunks\0Any jump\0Moving fast\0");
+    set |= ImGui::SliderInt("Ghosts", &fx.trail_count, 1, 8);
+    set |= ImGui::SliderInt("Spacing", &fx.trail_gap, 1, 3);
+    set |= ImGui::SliderFloat("Brightness", &fx.trail_strength, 0.0f, 3.0f, "%.2f");
+    set |= ImGui::ColorEdit3("Colour##trails", fx.trail_colour, kColour);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Fire")) { fx.trail_colour[0] = 1; fx.trail_colour[1] = 0.45f; fx.trail_colour[2] = 0.1f; set = true; }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Ice")) { fx.trail_colour[0] = 0.3f; fx.trail_colour[1] = 0.7f; fx.trail_colour[2] = 1; set = true; }
     ImGui::TreePop();
   }
   set |= ImGui::Checkbox("Smoke on the court", &fx.smoke);
@@ -1690,6 +1720,111 @@ static void NetScene(rex::graphics::ExternalScene& scene, const float VP[16], co
   }
 }
 
+// Afterimages: each player's poses a few updates back, drawn additively as glowing outlines - the
+// game's matcap's alpha is a ring at its edge (its rim mask), so a black body lit by two lights of
+// the trail's colour lights only his silhouette's edges - and a soft glow where his head was (the
+// heads are the game's photo cards). With the players (after them: they hide what's behind them).
+static void TrailScene(rex::graphics::ExternalScene& scene, const float VP[16], const float V[16], const Seen& seen,
+                       const NbaLiveFx& fx) {
+  // the ghosts are older entries of the ring the shown one is in
+  const ptrdiff_t at = &seen - g_seen;
+  if (at < 0 || at >= kSeen) return;
+  auto back = [&](int n) -> const Seen& { return g_seen[(int(at) - n + kSeen * 4) % kSeen]; };
+  auto find = [](const Seen& s, uint32_t skeleton) -> const NbaLiveSkeleton* {
+    for (int i = 0; i < s.n; ++i)
+      if (s.skels[i].skeleton == skeleton) return &s.skels[i];
+    return nullptr;
+  };
+  constexpr int kHips = 0, kHead = 16;
+  // how much each player trails, eased in and out (lingering a little as he lands)
+  static std::map<uint32_t, float> level;
+  const NbaPlayerDraws* any = g_draws.empty() ? nullptr : &g_draws.begin()->second;
+  for (int s = 0; s < seen.n; ++s) {
+    const NbaLiveSkeleton& k = seen.skels[s];
+    if (k.joints <= kHead) continue;
+    const float* hips = k.p[kHips];
+    float low = 1e9f;
+    for (int j = 0; j < k.joints; ++j) low = std::min(low, k.p[j][1]);
+    bool on = false;
+    if (fx.trail_when == 0) {   // dunking: hips high, near a rim
+      for (float rx : {-38.1f, 38.1f}) {
+        const float dx = hips[0] - rx, dz = hips[2];
+        on |= hips[1] > 8.0f && dx * dx + dz * dz < 16.0f * 16.0f;
+      }
+    } else if (fx.trail_when == 1) {   // off the floor
+      on = low > 1.2f;
+    } else if (const NbaLiveSkeleton* was = find(back(6), k.skeleton)) {   // fast
+      const float dx = hips[0] - was->p[kHips][0], dz = hips[2] - was->p[kHips][2];
+      on = dx * dx + dz * dz > 2.4f * 2.4f;
+    }
+    float& l = level[k.skeleton];
+    l = on ? std::min(1.0f, l + 0.25f) : std::max(0.0f, l - 0.06f);
+    if (l <= 0) continue;
+    const int dressed = DressedAt(k.skeleton);
+    const NbaPlayerDraws* own = dressed >= 0 ? DrawsOf(g_dressed[dressed]) : nullptr;
+    int build = dressed >= 0 ? BuildOf(g_dressed[dressed].kit.build) : 0;
+    if (!g_have_build[build]) build = 0;
+    for (int g = 1; g <= fx.trail_count; ++g) {
+      const NbaLiveSkeleton* ghost = find(back(g * fx.trail_gap), k.skeleton);
+      if (!ghost || ghost->joints != k.joints) break;
+      // not over him where he hasn't moved
+      const float mx = ghost->p[kHips][0] - hips[0], my = ghost->p[kHips][1] - hips[1], mz = ghost->p[kHips][2] - hips[2];
+      if (mx * mx + my * my + mz * mz < 1.2f * 1.2f) continue;
+      const float fade = std::clamp(fx.trail_strength * l * 0.7f * (1 - float(g) / (fx.trail_count + 1)), 0.0f, 1.0f);
+      if (fade <= 0.01f) continue;
+      const int which = ghost->joints == 61 ? 1 : 0;
+      Mat jm[61];
+      for (int j = 0; j < ghost->joints; ++j) jm[j] = JointMatrix(*ghost, j);
+      for (size_t pi = 0; pi < g_parts.size(); ++pi) {
+        const Part& part = g_parts[pi];
+        if (part.build != build || part.role > 2) continue;
+        const uint32_t first_matrix = uint32_t(scene.matrices.size() / 12);
+        for (const Bone& b : part.bones) {
+          const int j = b.joint[which];
+          const Mat m = Mul(j >= 0 && j < ghost->joints ? jm[j] : jm[0], b.inv);
+          scene.matrices.insert(scene.matrices.end(), &m.m[0][0], &m.m[0][0] + 12);
+        }
+        static const float kBlack[3] = {0, 0, 0};
+        rex::graphics::ExternalLook look{};
+        FillLook(look, VP, V, int(part.role), dressed, own, any, kBlack);
+        look.albedo_rect[0] = kWhiteU;   // a faint body of the colour, the edges bright
+        look.albedo_rect[1] = kWhiteV;
+        look.albedo_rect[2] = look.albedo_rect[3] = 0;
+        for (int c = 0; c < 3; ++c) look.tint[c] = fx.trail_colour[c] * 0.12f;
+        look.tint[3] = 1;
+        // lights from the sides and above, in the lights' (view) space: the edges facing them glow
+        const float dirs[2][4] = {{0.8f, 0.6f, 0, 0}, {-0.8f, 0.6f, 0, 0}};
+        std::memcpy(look.light_dir, dirs, sizeof(dirs));
+        for (int i = 0; i < 2; ++i)
+          for (int c = 0; c < 4; ++c) look.light_colour[i][c] = c < 3 ? fx.trail_colour[c] * 1.6f : 0;
+        look.opacity[0] = fade;   // added, by this much
+        look.opacity[1] = 0;
+        look.opacity[2] = 1;
+        look.opacity[3] = 0;
+        scene.looks.push_back(look);
+        scene.items.push_back({g_model_parts[pi].first_index, g_model_parts[pi].index_count, first_matrix,
+                               uint32_t(scene.looks.size() - 1)});
+      }
+      // the head: a soft round glow at the Head joint (where the photo card's middle shows)
+      if (!g_court.blob.rgba.empty()) {
+        rex::graphics::ExternalLook glow = FxLook(VP, float(kBlobX), float(kBlobY), float(kBlobSize));
+        for (int c = 0; c < 3; ++c) glow.tint[c] = fx.trail_colour[c];
+        glow.tint[3] = 1;
+        glow.opacity[0] = fade * 0.35f;
+        glow.opacity[1] = 1;
+        glow.opacity[2] = 1;
+        scene.looks.push_back(glow);
+        const float* h = ghost->p[kHead];
+        const float right[3] = {V[0], V[4], V[8]}, up[3] = {V[1], V[5], V[9]};   // the camera's
+        constexpr float kR = 1.5f;
+        const float a[3] = {right[0] * kR, right[1] * kR, right[2] * kR}, b[3] = {up[0] * kR, up[1] * kR, up[2] * kR};
+        const float mid[3] = {h[0], h[1] + 0.1f, h[2]};
+        PutQuad(scene, uint32_t(scene.looks.size() - 1), a, b, mid);
+      }
+    }
+  }
+}
+
 static void PassScene(const Seen& seen) {
   if (g_model_parts.size() != g_parts.size()) SendModel();
   float VP[16];   // row-vector: clip = [p 1] V P
@@ -1710,6 +1845,11 @@ static void PassScene(const Seen& seen) {
     BlobScene(*scene, VP, seen.skels, seen.n);
   }
   scene->first_count = uint32_t(scene->items.size());
+  // the afterimages before the players: added, not written - each player's body, drawn after,
+  // covers his own ghosts where they're behind it
+  const NbaLiveFx fx_now = NbaLiveRenderFx();
+  if (fx_now.trails) TrailScene(*scene, VP, seen.V, seen, fx_now);
+  const size_t players_begin = scene->items.size();
   for (int s = 0; s < seen.n; ++s) {
     const NbaLiveSkeleton& k = seen.skels[s];
     const int which = k.joints == 61 ? 1 : 0;
@@ -1740,7 +1880,7 @@ static void PassScene(const Seen& seen) {
   }
   {   // the shadows: with the players (after them: blended), before anything late
     const NbaLiveFx fx = NbaLiveRenderFx();
-    if (fx.shadows && fx.shadow_strength > 0) ShadowScene(*scene, VP, fx, scene->first_count, scene->items.size());
+    if (fx.shadows && fx.shadow_strength > 0) ShadowScene(*scene, VP, fx, players_begin, scene->items.size());
   }
   // The show is late, after all the game's 3D world but its heads (draw_hook): the lasers just
   // before the heads (whose pictures cover the beams behind them), the smoke just after (fogging
