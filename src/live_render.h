@@ -18,3 +18,7 @@ bool NbaLiveRenderOn();
 void NbaLiveRenderCullFlip();
 void NbaLiveRenderHideGame(bool hide);
 bool NbaLiveRenderHidesGame();
+// The light on our players (in the game's pass): a colour over the game's lighting - its matcap
+// and its two rim lights - and how strong the rim lights are. White and 1: the game's own.
+void NbaLiveRenderLight(float rgb[3], float* rim);
+void NbaLiveRenderSetLight(const float rgb[3], float rim);

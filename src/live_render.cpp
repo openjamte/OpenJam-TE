@@ -398,6 +398,12 @@ struct Matcap {
   Pic pic;
 };
 std::map<uint32_t, Matcap> g_matcaps;
+
+// The light's colour over the game's (NbaLiveRenderSetLight; NBAJAM_LIVE_LIGHT=r,g,b[,rim] for
+// tests): the matcaps are tinted by it in the atlas, the rim lights in each look
+std::mutex g_light_lock;
+float g_light[3] = {1, 1, 1}, g_rim = 1;
+float g_light_baked[3] = {1, 1, 1};   // what the atlas's matcaps have
 constexpr int kMatcapRow = 1536, kMatcapStep = 128, kMatcapSize = 64, kMatcaps = 8;
 
 void MatcapStep() {
@@ -603,6 +609,17 @@ void Dress() {
     }
   }
   if (InPass()) {
+    // a new light colour: the matcaps again (at most every 150 ms while it's being dragged)
+    static uint64_t relit = 0;
+    bool changed;
+    {
+      std::lock_guard<std::mutex> g(g_light_lock);
+      changed = std::memcmp(g_light, g_light_baked, sizeof(g_light)) != 0;
+    }
+    if (changed && now - relit > 150) {
+      relit = now;
+      g_atlas_dirty = true;
+    }
     for (Dressed& d : g_dressed) MatchDraws(d, now);
     for (Dressed& d : g_dressed) LetterStep(d, now);
     MatcapStep();
@@ -630,8 +647,20 @@ void Dress() {
     if (shoes != g_pics.end()) BlitTinted(atlas, shoes->second, i * 512, kShoesY, 256, d, false);
     if (InPass() && body != g_pics.end()) BlitTinted(atlas, body->second, i * 512, kBodyY, 512, d, true);
   }
-  for (const auto& [at, m] : g_matcaps)
-    if (m.done) Blit(atlas, m.pic, m.slot * kMatcapStep, kMatcapRow, kMatcapSize, true);
+  {
+    std::lock_guard<std::mutex> g(g_light_lock);
+    std::memcpy(g_light_baked, g_light, sizeof(g_light_baked));
+  }
+  for (const auto& [at, m] : g_matcaps) {
+    if (!m.done) continue;
+    const int x0 = m.slot * kMatcapStep;
+    Blit(atlas, m.pic, x0, kMatcapRow, kMatcapSize, true);
+    for (int y = 0; y < kMatcapSize; ++y)   // in the light's colour
+      for (int x = 0; x < kMatcapSize; ++x) {
+        uint8_t* o = &atlas[(size_t(kMatcapRow + y) * kAtlasW + x0 + x) * 4];
+        for (int k = 0; k < 3; ++k) o[k] = uint8_t(std::lround(o[k] * g_light_baked[k]));
+      }
+  }
   // NBAJAM_LIVE_ATLAS_DUMP=file.ppm: the atlas each time it's made (to look at)
   static const std::string dump = NbaEnv("NBAJAM_LIVE_ATLAS_DUMP");
   if (!dump.empty())
@@ -686,6 +715,23 @@ static void MeshOff() {
   if (g_mesh_live.exchange(false)) rex::graphics::SetExternalScene(nullptr);
 }
 void NbaLiveRenderHideGame(bool hide) { g_hide_game = hide; }
+void NbaLiveRenderLight(float rgb[3], float* rim) {
+  static bool env_done = false;
+  if (!env_done) {   // NBAJAM_LIVE_LIGHT=r,g,b[,rim] (tests): the starting light
+    env_done = true;
+    const std::string e = NbaEnv("NBAJAM_LIVE_LIGHT");
+    float v[4] = {1, 1, 1, 1};
+    if (!e.empty() && std::sscanf(e.c_str(), "%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3]) >= 3) NbaLiveRenderSetLight(v, v[3]);
+  }
+  std::lock_guard<std::mutex> g(g_light_lock);
+  std::memcpy(rgb, g_light, sizeof(g_light));
+  *rim = g_rim;
+}
+void NbaLiveRenderSetLight(const float rgb[3], float rim) {
+  std::lock_guard<std::mutex> g(g_light_lock);
+  for (int k = 0; k < 3; ++k) g_light[k] = std::clamp(rgb[k], 0.0f, 1.0f);
+  g_rim = std::clamp(rim, 0.0f, 8.0f);
+}
 bool NbaLiveRenderHidesGame() { return g_hide_game; }
 bool NbaLiveRenderOn() { return g_on; }
 
@@ -853,9 +899,11 @@ static void FillLook(rex::graphics::ExternalLook& look, const float VP[16], cons
   }
   if (pd) {
     static const int kLights[3][2] = {{201, 202}, {197, 198}, {199, 200}};
+    float light[3], rim;
+    NbaLiveRenderLight(light, &rim);
     for (int l = 0; l < 2; ++l) {
       std::memcpy(look.light_dir[l], pd->Ps(kLights[which][l]), 16);
-      std::memcpy(look.light_colour[l], pd->Ps(193 + l), 16);
+      for (int k = 0; k < 3; ++k) look.light_colour[l][k] = pd->Ps(193 + l)[k] * light[k] * rim;
     }
     // the flash: towards c200 by c199.x (jersey), c196 by c195.x (body, shoes); his own only
     if (pictured && own && own->part[which].seen) {
