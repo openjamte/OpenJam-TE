@@ -1306,10 +1306,11 @@ static void PassScene(const Seen& seen) {
                               uint32_t(scene->looks.size() - 1)});
     }
   }
-  // The show is late: drawn once, after the heads (draw_hook), not with the players - those go in
-  // each of the game's screen tiles, and the heads, the boards' glow and more after them
+  // The show is late, after all the game's 3D world but its heads (draw_hook): the lasers just
+  // before the heads (whose pictures cover the beams behind them), the smoke just after (fogging
+  // them as it fogs the bodies)
   scene->late_from = uint32_t(scene->items.size());
-  {   // the show: the smoke (blended far to near), then the lasers (added, any order)
+  {   // the show: the lasers (added, any order), then the smoke (blended far to near)
     const NbaLiveFx fx = NbaLiveRenderFx();
     static uint64_t last = 0;
     const uint64_t now = NbaNowMs();
@@ -1319,8 +1320,9 @@ static void PassScene(const Seen& seen) {
     float eye[3];
     for (int k = 0; k < 3; ++k)
       eye[k] = -(seen.V[12] * seen.V[k * 4] + seen.V[13] * seen.V[k * 4 + 1] + seen.V[14] * seen.V[k * 4 + 2]);
-    if (fx.smoke) SmokeScene(*scene, VP, seen.V, fx, eye, dt);
     if (fx.lasers) LaserScene(*scene, VP, fx, eye, dt);
+    scene->last_from = uint32_t(scene->items.size());
+    if (fx.smoke) SmokeScene(*scene, VP, seen.V, fx, eye, dt);
   }
   rex::graphics::SetExternalScene(std::move(scene));
   g_mesh_live = true;

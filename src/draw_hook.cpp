@@ -70,10 +70,12 @@ constexpr uint64_t kPlayerShaders[] = {
 bool g_last_was_player = false;
 
 // The heads. The game draws its 3D world in three screen tiles (4x MSAA in EDRAM), each: the
-// arena (boards, crowd, hoops), the players, then their heads - pictures: the four heads are
-// drawn once a frame into a texture beforehand (in a pass of their own), and put in each tile as
-// a quad facing the camera - then a full-screen pass, and the tile's resolve. Our smoke and lasers
-// go in at the first draw after the heads' quads, in each tile (GuestDrawAction::kLateBefore).
+// arena (boards, crowd, hoops), the players, then their heads - pictures, each a quad facing the
+// camera, blended, writing depth over the whole square (corners too) - then a full-screen pass
+// (no depth test), and the tile's resolve. Our lasers go in just before the heads' quads, in each
+// tile (GuestDrawAction::kLateBefore: the pictures cover the beams behind them), our smoke just
+// after them (kLastBefore: fogging them too); the quads don't write depth (nothing after them
+// tests it but our smoke, which their squares would cut away around each head).
 constexpr uint64_t kHeadShaders[] = {0x1C208A353DD8EE66ull};
 bool g_last_was_head = false;
 
@@ -119,9 +121,13 @@ Action Players(const rex::graphics::GuestDrawInfo& d) {
   g_last_was_player = player;
   bool head = false;
   for (uint64_t h : kHeadShaders) head |= d.vertex_shader_hash == h;
-  const bool after_heads = !head && g_last_was_head;
+  const bool heads_start = head && !g_last_was_head, heads_end = !head && g_last_was_head;
   g_last_was_head = head;
-  if (after_heads && NbaLiveRenderPassMode() != 0) return Action::kLateBefore;
+  if (NbaLiveRenderPassMode() != 0) {
+    if (heads_start) return Action::kLateBeforeNoDepthWrite;
+    if (head) return Action::kNoDepthWrite;
+    if (heads_end) return Action::kLastBefore;
+  }
   if (!player) return Action::kKeep;
   // Ours go in at the first of the players' draws, all of them at once (the depth buffer sorts
   // them), with that draw's targets and depth test
