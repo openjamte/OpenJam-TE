@@ -46,7 +46,11 @@ struct NbaLiveFx {
   float shadow_strength = 0.55f;  // how dark under a player, where all the lights' shadows meet
   float shadow_height = 60;       // the lights' height (lower: longer shadows)
   float shadow_spread = 1;        // how far apart the lights are, x
+  // the court: the game's arena without its people (crowd, scorers, benches, cheerleaders, mascot)
+  bool hide_crowd = false;
 };
+// For the draw hook (any thread): the court's settings, without the lock
+bool NbaLiveHideCrowd();
 NbaLiveFx NbaLiveRenderFx();
 void NbaLiveRenderSetFx(const NbaLiveFx& fx);
 void NbaLiveRenderSettings(bool save);   // src/settings.cpp

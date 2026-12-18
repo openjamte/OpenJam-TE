@@ -6,6 +6,8 @@
 // NBAJAM_DRAW_FOLLOW=n  in that window, the 24 draws from the first with n indices, in order
 //                       (n:count for another number of draws).
 // NBAJAM_DRAW_DROP=a,b  drop every draw with one of these index counts.
+// NBAJAM_DRAW_DROP_VS=h,h  drop every draw whose vertex shader's hash starts with one of these
+//                       (8 hex digits).
 #include "draw_hook.h"
 
 #include <atomic>
@@ -32,6 +34,7 @@ using Clock = std::chrono::steady_clock;
 
 bool g_log = false;
 std::set<uint32_t> g_drop;
+std::set<uint32_t> g_drop_vs;   // vertex shaders' hashes' first 8 hex digits
 
 struct Group {
   uint32_t draws = 0, first = 0, index_base = 0, edram_mode = 0;
@@ -208,6 +211,15 @@ Action Observe(const rex::graphics::GuestDrawInfo& d) {
     }
   }
   if (!g_drop.empty() && g_drop.count(d.index_count)) return Action::kDrop;
+  if (!g_drop_vs.empty() && g_drop_vs.count(uint32_t(d.vertex_shader_hash >> 32))) return Action::kDrop;
+  // The arena's people - the crowd, the scorers, the benches, the cheerleaders, the mascot - in
+  // five shaders (near and far ones; found by dropping each): gone for an empty arena
+  if (NbaLiveHideCrowd()) {
+    static constexpr uint32_t kCrowd[] = {0xE80F6600u, 0x0F4B4A24u, 0x9F7E7E83u, 0x88483995u, 0xA69F7C32u};
+    const uint32_t vs = uint32_t(d.vertex_shader_hash >> 32);
+    for (uint32_t h : kCrowd)
+      if (vs == h) return Action::kDrop;
+  }
   return Players(d);
 }
 
@@ -229,6 +241,10 @@ void NbaDrawHookStart() {
   std::stringstream drop(NbaEnv("NBAJAM_DRAW_DROP"));
   for (std::string n; std::getline(drop, n, ',');) {
     if (!n.empty()) g_drop.insert(uint32_t(std::stoul(n)));
+  }
+  std::stringstream drop_vs(NbaEnv("NBAJAM_DRAW_DROP_VS"));
+  for (std::string n; std::getline(drop_vs, n, ',');) {
+    if (!n.empty()) g_drop_vs.insert(uint32_t(std::stoul(n.substr(0, 8), nullptr, 16)));
   }
   g_next_window = Clock::now() + std::chrono::seconds(10);
   rex::graphics::SetGuestDrawObserver(&Observe);

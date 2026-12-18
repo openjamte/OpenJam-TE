@@ -821,6 +821,7 @@ NbaLiveFx NbaLiveRenderFx() {
     NbaLiveFx fx;
     const std::string light = NbaEnv("NBAJAM_LIVE_LIGHT"), smoke = NbaEnv("NBAJAM_LIVE_SMOKE"),
                       lasers = NbaEnv("NBAJAM_LIVE_LASERS"), shadows = NbaEnv("NBAJAM_LIVE_SHADOWS");
+    if (NbaEnvOn("NBAJAM_COURT_NO_CROWD")) fx.hide_crowd = true;
     if (!shadows.empty()) {
       const float t = float(std::atof(shadows.c_str()));
       fx.shadows = t > 0;
@@ -848,6 +849,11 @@ NbaLiveFx NbaLiveRenderFx() {
   std::lock_guard<std::mutex> g(g_fx_lock);
   return g_fx;
 }
+static std::atomic<bool> g_hide_crowd{false};
+bool NbaLiveHideCrowd() {
+  (void)NbaLiveRenderFx();   // (the test variables, once)
+  return g_hide_crowd.load(std::memory_order_relaxed);
+}
 void NbaLiveRenderSetFx(const NbaLiveFx& in) {
   NbaLiveFx fx = in;
   for (int k = 0; k < 3; ++k) {
@@ -865,6 +871,7 @@ void NbaLiveRenderSetFx(const NbaLiveFx& in) {
   fx.laser_width = std::clamp(fx.laser_width, 0.05f, 3.0f);
   fx.laser_bright = std::clamp(fx.laser_bright, 0.0f, 4.0f);
   fx.laser_speed = std::clamp(fx.laser_speed, 0.0f, 10.0f);
+  g_hide_crowd.store(fx.hide_crowd, std::memory_order_relaxed);
   fx.shadow_lights = std::clamp(fx.shadow_lights, 1, 4);
   fx.shadow_strength = std::clamp(fx.shadow_strength, 0.0f, 0.95f);
   fx.shadow_height = std::clamp(fx.shadow_height, 15.0f, 150.0f);
@@ -901,6 +908,7 @@ void NbaLiveRenderSettings(bool save) {
   NbaSettingF(save, "live_render.laser_width", fx.laser_width);
   NbaSettingF(save, "live_render.laser_brightness", fx.laser_bright);
   NbaSettingF(save, "live_render.laser_speed", fx.laser_speed);
+  NbaSettingB(save, "court.hide_crowd", fx.hide_crowd);
   NbaSettingB(save, "live_render.shadows", fx.shadows);
   NbaSettingI(save, "live_render.shadow_lights", fx.shadow_lights);
   NbaSettingF(save, "live_render.shadow_strength", fx.shadow_strength);
@@ -922,6 +930,7 @@ void NbaLiveRenderFxPanel() {
     set |= ImGui::SliderFloat("Rim lights", &fx.rim, 0.0f, 4.0f, "%.2f");
     ImGui::TreePop();
   }
+  set |= ImGui::Checkbox("No crowd (empty arena)", &fx.hide_crowd);
   set |= ImGui::Checkbox("Shadows", &fx.shadows);
   if (fx.shadows && ImGui::TreeNode("Player shadows")) {
     set |= ImGui::SliderInt("Lights", &fx.shadow_lights, 1, 4);
