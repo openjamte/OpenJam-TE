@@ -23,6 +23,7 @@ REXCVAR_DECLARE(bool, guide_button);   // the SDK's (src/input/input_system.cpp)
 #include "live_tweaks.h"
 #include "player_swap.h"
 #include "live_render.h"
+#include "draw_hook.h"
 #include "camera.h"
 #include "mod_picker.h"
 #include "null_page.h"
@@ -319,6 +320,7 @@ class NbajamOfeApp : public rex::ReXApp {
     NbaLiveTweaksCreate(drawer);
     NbaPlayerSwapSetDrawer(immediate_drawer());
     NbaLiveRenderSetDrawer(immediate_drawer());
+    NbaDrawHookStart();
     NbaWatchdogCreate(drawer);
     rex::ReXApp::OnCreateDialogs(drawer);
   }

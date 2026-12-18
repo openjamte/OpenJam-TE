@@ -3,9 +3,11 @@
 // The players drawn by us, not by the game: the stock body, jersey and shoes (exported from
 // ge_player_big.ast by tools/pose_research/export_live_model.py in the editor repo) skinned on
 // the CPU with the live skeletons the game poses each frame (src/live_pose.cpp), seen through
-// the game's own camera, lit our way, and drawn as an overlay (ImGui's background list): no
-// depth buffer, so triangles go back to front. It shows the game's state is enough to draw the
-// players; it is not yet a replacement for the game's renderer.
+// the game's own camera and lit our way. With Vulkan they are drawn inside the game's 3D pass,
+// in place of its player draws (src/draw_hook.cpp, SDK patch 0017), with its depth buffer: the
+// game's heads sit on our necks, the ball and the HUD sort right. Otherwise (D3D12, or
+// NBAJAM_LIVE_RENDER_OVERLAY=1) they are an overlay (ImGui's background list) with no depth
+// buffer, triangles back to front.
 //
 // NBAJAM_LIVE_RENDER=1 (or the Camera page's switch) turns it on; the model comes from
 // NBAJAM_LIVE_MODEL or live_model.bin beside the executable.
@@ -18,6 +20,7 @@
 #include "player_swap.h"
 
 #include <imgui.h>
+#include <rex/graphics/draw_observer.h>
 #include <rex/logging.h>
 #include <rex/ui/immediate_drawer.h>
 
@@ -156,7 +159,17 @@ struct Out {
   float depth;   // clip w
   ImU32 colour;
   bool front;
+  float clip[4];
 };
+
+// In the game's own 3D pass (the default with Vulkan; NBAJAM_LIVE_RENDER_OVERLAY=1 for the old
+// overlay, which D3D12 gets too): the mesh goes to the GPU backend, which draws it in place of
+// the game's player draws (src/draw_hook.cpp), into its targets with its depth buffer.
+bool InPass() {
+  static const bool overlay = NbaEnvOn("NBAJAM_LIVE_RENDER_OVERLAY");
+  return !overlay && rex::graphics::ExternalDrawSupported();
+}
+std::atomic<bool> g_mesh_live{false};   // a mesh is out for the backend to draw
 struct Tri {
   uint32_t a, b, c;
   float depth;
@@ -291,7 +304,9 @@ void Dress() {
         REXLOG_INFO("live render: {}'s skin {:.2f} {:.2f} {:.2f}", d.who, d.skin[0], d.skin[1], d.skin[2]);
     }
   }
-  if (!g_atlas_dirty || !g_drawer) return;
+  static bool first = true;   // in the pass, the white patch is needed before any kit
+  if (InPass() && first) { first = false; g_atlas_dirty = true; }
+  if (!g_atlas_dirty || (!g_drawer && !InPass())) return;
   g_atlas_dirty = false;
   std::vector<uint8_t> atlas(size_t(kAtlasW) * kAtlasH * 4, 0);
   for (int y = kAtlasH - 8; y < kAtlasH; ++y)
@@ -303,12 +318,22 @@ void Dress() {
     if (jersey != g_pics.end()) Blit(atlas, jersey->second, i * 512, 0, 512);
     if (shoes != g_pics.end()) Blit(atlas, shoes->second, i * 512, 512, 256);
   }
+  if (InPass()) {
+    auto texture = std::make_shared<rex::graphics::ExternalTexture>();
+    texture->width = kAtlasW;
+    texture->height = kAtlasH;
+    texture->rgba = std::move(atlas);
+    rex::graphics::SetExternalTexture(std::move(texture));
+    return;
+  }
   if (g_atlas) g_retired.emplace_back(now, std::move(g_atlas));
   g_atlas = g_drawer->CreateTexture(kAtlasW, kAtlasH, rex::ui::ImmediateTextureFilter::kLinear, false, atlas.data());
   g_retired.erase(std::remove_if(g_retired.begin(), g_retired.end(),
                                  [&](const auto& r) { return now - r.first > 3000; }),
                   g_retired.end());
 }
+
+bool Textured() { return InPass() || g_atlas != nullptr; }
 
 int DressedAt(uint32_t skeleton) {   // its place in the atlas, -1 = no kit (yet)
   for (int i = 0; i < kDressed; ++i)
@@ -324,6 +349,16 @@ void NbaLiveRenderSet(bool on) {
   g_on = on;
   if (!on) NbaLivePoseHide(false);
 }
+
+int NbaLiveRenderPassMode() {
+  if (!g_on || !InPass() || !g_mesh_live) return 0;
+  static const bool show_game = NbaEnvOn("NBAJAM_LIVE_RENDER_SHOW_GAME");
+  return show_game || !g_hide_game ? 2 : 1;
+}
+
+static void MeshOff() {
+  if (g_mesh_live.exchange(false)) rex::graphics::SetExternalMesh(nullptr);
+}
 void NbaLiveRenderHideGame(bool hide) { g_hide_game = hide; }
 bool NbaLiveRenderHidesGame() { return g_hide_game; }
 bool NbaLiveRenderOn() { return g_on; }
@@ -337,11 +372,14 @@ void NbaLiveRenderDraw() {
   if (env && !env_done) { env_done = true; g_on = true; }
   if (!g_on || !Load()) {
     NbaLivePoseHide(false);
+    MeshOff();
     return;
   }
   // NBAJAM_LIVE_RENDER_SHOW_GAME=1 (tests): both, ours over the game's
   static const bool show_game = NbaEnvOn("NBAJAM_LIVE_RENDER_SHOW_GAME");
-  NbaLivePoseHide(g_hide_game && !show_game);
+  // In the pass the backend leaves out the game's player draws; the overlay needs them hidden
+  // by their sizes
+  NbaLivePoseHide(g_hide_game && !show_game && !InPass());
   Dress();
   {   // the game as it is now - a new entry only when it has moved on (we draw far more often
       // than it updates), so "back" counts the game's updates
@@ -394,7 +432,13 @@ void NbaLiveRenderDraw() {
   // NBAJAM_LIVE_RENDER_DELAY=n (tests): game updates back to show, to line up with the picture
   // NBAJAM_LIVE_RENDER_NONE=1 (tests): the game's players hidden, ours not drawn - what's left
   static const bool none = NbaEnvOn("NBAJAM_LIVE_RENDER_NONE");
-  if (none) return;
+  if (none) {
+    if (InPass()) {
+      rex::graphics::SetExternalMesh(std::make_shared<rex::graphics::ExternalMesh>());
+      g_mesh_live = true;
+    }
+    return;
+  }
   static const std::string delay = NbaEnv("NBAJAM_LIVE_RENDER_DELAY");
   DrawPoses(Back(delay.empty() ? kDelay : std::atoi(delay.c_str())), 0);
 }
@@ -422,7 +466,10 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
   g_out.clear();
   g_tris.clear();
   // textured from the atlas when it's there (vertex colours multiply it), else flat colours
-  const bool textured = g_atlas != nullptr;
+  const bool textured = Textured();
+  const bool in_pass = InPass() && !tint;
+  static std::vector<uint32_t> all;   // in the pass: every triangle, the depth buffer sorts them
+  all.clear();
   const ImVec2 white = textured ? ImVec2(kWhiteU, kWhiteV) : ImGui::GetFontTexUvWhitePixel();
   for (int s = 0; s < n; ++s) {
     const NbaLiveSkeleton& k = skels[s];
@@ -470,6 +517,7 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
         float cl[4];
         for (int c = 0; c < 4; ++c) cl[c] = vv[0] * P[c] + vv[1] * P[4 + c] + vv[2] * P[8 + c] + vv[3] * P[12 + c];
         Out o;
+        std::memcpy(o.clip, cl, sizeof(cl));
         o.uv = pictured ? ImVec2(u0 + Clamp01(v.uv[0]) * us / kAtlasW, v0 + Clamp01(v.uv[1]) * us / kAtlasH) : white;
         o.depth = cl[3];
         o.front = cl[3] > 0.05f;
@@ -499,6 +547,10 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
         o.colour = tint ? tint : IM_COL32(int(rgb[0] * 255), int(rgb[1] * 255), int(rgb[2] * 255), alpha);
         g_out.push_back(o);
       }
+      if (in_pass) {
+        for (uint16_t t : part.tris) all.push_back(first + t);
+        continue;
+      }
       for (size_t t = 0; t + 2 < part.tris.size(); t += 3) {
         const uint32_t a = first + part.tris[t], b = first + part.tris[t + 1], c = first + part.tris[t + 2];
         const Out &A = g_out[a], &B = g_out[b], &C = g_out[c];
@@ -510,6 +562,26 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
         g_tris.push_back({a, b, c, A.depth + B.depth + C.depth});
       }
     }
+  }
+  if (in_pass) {
+    auto mesh = std::make_shared<rex::graphics::ExternalMesh>();
+    mesh->vertices.resize(g_out.size());
+    for (size_t i = 0; i < g_out.size(); ++i) {
+      rex::graphics::ExternalVertex& v = mesh->vertices[i];
+      std::memcpy(v.clip, g_out[i].clip, sizeof(v.clip));
+      v.uv[0] = g_out[i].uv.x;
+      v.uv[1] = g_out[i].uv.y;
+      v.colour = g_out[i].colour;   // IM_COL32: red in the low byte, as the backend reads it
+    }
+    mesh->indices = all;
+    rex::graphics::SetExternalMesh(std::move(mesh));
+    g_mesh_live = true;
+    static uint64_t logged = 0;
+    if (NbaNowMs() - logged > 5000) {
+      logged = NbaNowMs();
+      REXLOG_INFO("live render: {} skeletons, {} triangles to the game's pass", n, all.size() / 3);
+    }
+    return;
   }
   std::sort(g_tris.begin(), g_tris.end(), [](const Tri& x, const Tri& y) { return x.depth > y.depth; });
   // Every vertex once, the sorted triangles as indices into them. ImGui's indices are 16-bit and

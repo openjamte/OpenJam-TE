@@ -11,6 +11,9 @@ void NbaLiveRenderDraw();
 void NbaLiveRenderSetDrawer(rex::ui::ImmediateDrawer* drawer);
 
 void NbaLiveRenderSet(bool on);
+// For the GPU backend's draw hook (src/draw_hook.cpp): 0 the game's players as they are,
+// 1 ours in place of the game's, 2 ours as well as the game's (tests, or not hiding the game's).
+int NbaLiveRenderPassMode();
 bool NbaLiveRenderOn();
 void NbaLiveRenderCullFlip();
 void NbaLiveRenderHideGame(bool hide);
