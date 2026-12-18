@@ -18,12 +18,30 @@ bool NbaLiveRenderOn();
 void NbaLiveRenderCullFlip();
 void NbaLiveRenderHideGame(bool hide);
 bool NbaLiveRenderHidesGame();
-// The light on our players (in the game's pass): a colour over the game's lighting - its matcap
-// and its two rim lights - and how strong the rim lights are. White and 1: the game's own.
-void NbaLiveRenderLight(float rgb[3], float* rim);
-void NbaLiveRenderSetLight(const float rgb[3], float rim);
-// Smoke drifting low over the court (in the game's pass; on by default, NBAJAM_LIVE_SMOKE=0 off).
-bool NbaLiveRenderSmoke();
-void NbaLiveRenderSetSmoke(bool on);
-float NbaLiveRenderSmokeThickness();   // 3 by default
-void NbaLiveRenderSetSmokeThickness(float t);
+// The show around our players (in the game's pass, Vulkan): the light on them, smoke over the
+// court, lasers from the roof. Saved with the panel's settings (live_render.*).
+struct NbaLiveFx {
+  // the light: a colour over the game's lighting (mostly its two rim lights), their strength
+  float light[3] = {1, 1, 1};
+  float rim = 1;
+  // smoke: puffs from the floor up to a height (the rims are 13.4 up, the boards' tops ~17)
+  bool smoke = true;
+  float smoke_thick = 2.0f;    // opacity, 1 a light haze
+  float smoke_height = 16;
+  int smoke_amount = 200;      // puffs
+  float smoke_size = 1;        // the puffs' size, x
+  float smoke_speed = 1;       // the drift, x
+  float smoke_colour[3] = {0.55f, 0.55f, 0.6f};
+  // lasers: beams from rigs high over the court, sweeping, lighting spots on the floor
+  bool lasers = true;
+  int laser_count = 8;
+  float laser_colour[3] = {0.1f, 1.0f, 0.25f};
+  bool laser_rainbow = true;   // each its own colour, cycling
+  float laser_width = 0.35f;
+  float laser_bright = 1;
+  float laser_speed = 1;
+};
+NbaLiveFx NbaLiveRenderFx();
+void NbaLiveRenderSetFx(const NbaLiveFx& fx);
+void NbaLiveRenderSettings(bool save);   // src/settings.cpp
+void NbaLiveRenderFxPanel();             // the controls, in the camera panel

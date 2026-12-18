@@ -6,6 +6,7 @@
 #include "effects.h"
 #include "player_swap.h"
 #include "game_tweaks.h"
+#include "live_render.h"
 
 #include <windows.h>
 
@@ -76,6 +77,7 @@ void RunAll(bool save) {
   NbaPlayerSwapSettings(save);
   NbaGameSettings(save);
   NbaFxSettings(save);
+  NbaLiveRenderSettings(save);
 }
 
 }  // namespace

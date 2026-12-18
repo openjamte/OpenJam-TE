@@ -19,6 +19,7 @@
 #include "host.h"
 #include "live_pose.h"
 #include "player_swap.h"
+#include "settings.h"
 
 #include <imgui.h>
 #include <rex/graphics/draw_observer.h>
@@ -399,12 +400,17 @@ struct Matcap {
 };
 std::map<uint32_t, Matcap> g_matcaps;
 
-// ---- smoke on the court (in the game's pass): a low layer of soft puffs lying flat over the
-// floor at a few heights, drifting along the court and turning slowly. The picture is made here:
-// four 128-square puffs of fractal noise, white, the noise in the alpha, fading to the edges.
+// ---- the show (NbaLiveFx): smoke and lasers in the game's pass
+//
+// Smoke: soft puffs from the floor up to a height, drifting along the court and turning slowly -
+// lying flat near the floor (so they don't cut into it), facing the camera higher up. The picture
+// is made here: four 128-square puffs of fractal noise, the noise in the alpha, fading to the edges.
+// Lasers: beams from rigs high around the court to spots on the floor that sweep about, added
+// to what's there (a glow); a beam picture (a bright core in a soft glow) and a round spot.
 constexpr int kSmokeX = 1536, kSmokeY = 1536, kSmokeSize = 128;
-std::atomic<bool> g_smoke{true};
-std::atomic<float> g_smoke_thick{3.0f};
+constexpr int kBeamX = 1792, kBeamY = 1536, kSpotX = 1856, kSpotY = 1536, kGlowSize = 64;
+std::mutex g_fx_lock;
+NbaLiveFx g_fx;
 
 float Hash2(int x, int y, int seed) {
   uint32_t h = uint32_t(x) * 374761393u + uint32_t(y) * 668265263u + uint32_t(seed) * 2246822519u;
@@ -437,22 +443,43 @@ void SmokeInto(std::vector<uint8_t>& atlas) {
         o[3] = uint8_t(std::lround(a * 255));
       }
   }
+  // the beam: across (x) a core and a glow; along (y, source to floor) fading in from the rig
+  for (int y = 0; y < kGlowSize; ++y)
+    for (int x = 0; x < kGlowSize; ++x) {
+      const float u = (x + 0.5f) / kGlowSize * 2 - 1, v = (y + 0.5f) / kGlowSize;
+      const float across = std::exp(-u * u * 60) + 0.35f * std::exp(-u * u * 6);
+      const float along = Clamp01(v / 0.08f);
+      uint8_t* o = &atlas[(size_t(kBeamY + y) * kAtlasW + kBeamX + x) * 4];
+      o[0] = o[1] = o[2] = 255;
+      o[3] = uint8_t(std::lround(Clamp01(across * Clamp01(1 - std::abs(u)) * along) * 255));
+    }
+  // the spot: round, a bright middle
+  for (int y = 0; y < kGlowSize; ++y)
+    for (int x = 0; x < kGlowSize; ++x) {
+      const float u = (x + 0.5f) / kGlowSize * 2 - 1, w = (y + 0.5f) / kGlowSize * 2 - 1, r2 = u * u + w * w;
+      const float a = (std::exp(-r2 * 12) + 0.4f * std::exp(-r2 * 3)) * Clamp01(1 - std::sqrt(r2));
+      uint8_t* o = &atlas[(size_t(kSpotY + y) * kAtlasW + kSpotX + x) * 4];
+      o[0] = o[1] = o[2] = 255;
+      o[3] = uint8_t(std::lround(Clamp01(a) * 255));
+    }
 }
 
 struct Puff {
-  float x, z, y, size, turn, spin, vx, vz, alpha, phase;
+  float x, z, h, size, turn, spin, vx, vz, alpha, phase;   // h: 0 the floor .. 1 the top
   int variant;
 };
 std::vector<Puff> g_puffs;
+constexpr int kMaxPuffs = 600;
+constexpr float kPuffZ = 27;   // to just past the sidelines (25): not in front of the boards beyond
 
 // The court: hoops at x = +-39.9, floor y = 0; the lines about x +-47, z +-25
-void PuffsStep(float dt) {
+void PuffsStep(float dt, float speed) {
   if (g_puffs.empty()) {
-    for (int i = 0; i < 90; ++i) {
+    for (int i = 0; i < kMaxPuffs; ++i) {
       Puff p;
       p.x = -56 + 112 * Hash2(i, 1, 99);
-      p.z = -32 + 64 * Hash2(i, 2, 99);
-      p.y = 0.3f + 3.5f * Hash2(i, 3, 99) * Hash2(i, 9, 99);   // most near the floor
+      p.z = -kPuffZ + 2 * kPuffZ * Hash2(i, 2, 99);
+      p.h = std::pow(Hash2(i, 3, 99), 1.6f);   // more near the floor
       p.size = 7 + 8 * Hash2(i, 4, 99);
       p.turn = 6.2832f * Hash2(i, 5, 99);
       p.spin = (Hash2(i, 6, 99) - 0.5f) * 0.12f;
@@ -465,20 +492,18 @@ void PuffsStep(float dt) {
     }
   }
   for (Puff& p : g_puffs) {
-    p.x += p.vx * dt;
-    p.z += p.vz * dt;
-    p.turn += p.spin * dt;
-    p.phase += 0.35f * dt;
+    p.x += p.vx * dt * speed;
+    p.z += p.vz * dt * speed;
+    p.turn += p.spin * dt * speed;
+    p.phase += 0.35f * dt * speed;
     if (p.x > 56) p.x -= 112;
-    if (p.z > 32) p.z -= 64;
-    if (p.z < -32) p.z += 64;
+    if (p.z > kPuffZ) p.z -= 2 * kPuffZ;
+    if (p.z < -kPuffZ) p.z += 2 * kPuffZ;
   }
 }
 
-// The light's colour over the game's (NbaLiveRenderSetLight; NBAJAM_LIVE_LIGHT=r,g,b[,rim] for
-// tests): the matcaps are tinted by it in the atlas, the rim lights in each look
-std::mutex g_light_lock;
-float g_light[3] = {1, 1, 1}, g_rim = 1;
+// The light's colour (g_fx; NBAJAM_LIVE_LIGHT=r,g,b[,rim] for tests): the matcaps are tinted by
+// it in the atlas, the rim lights in each look
 float g_light_baked[3] = {1, 1, 1};   // what the atlas's matcaps have
 constexpr int kMatcapRow = 1536, kMatcapStep = 128, kMatcapSize = 64, kMatcaps = 8;
 
@@ -687,11 +712,8 @@ void Dress() {
   if (InPass()) {
     // a new light colour: the matcaps again (at most every 150 ms while it's being dragged)
     static uint64_t relit = 0;
-    bool changed;
-    {
-      std::lock_guard<std::mutex> g(g_light_lock);
-      changed = std::memcmp(g_light, g_light_baked, sizeof(g_light)) != 0;
-    }
+    const NbaLiveFx fx = NbaLiveRenderFx();
+    const bool changed = std::memcmp(fx.light, g_light_baked, sizeof(fx.light)) != 0;
     if (changed && now - relit > 150) {
       relit = now;
       g_atlas_dirty = true;
@@ -723,10 +745,7 @@ void Dress() {
     if (shoes != g_pics.end()) BlitTinted(atlas, shoes->second, i * 512, kShoesY, 256, d, false);
     if (InPass() && body != g_pics.end()) BlitTinted(atlas, body->second, i * 512, kBodyY, 512, d, true);
   }
-  {
-    std::lock_guard<std::mutex> g(g_light_lock);
-    std::memcpy(g_light_baked, g_light, sizeof(g_light_baked));
-  }
+  std::memcpy(g_light_baked, NbaLiveRenderFx().light, sizeof(g_light_baked));
   if (InPass()) SmokeInto(atlas);
   for (const auto& [at, m] : g_matcaps) {
     if (!m.done) continue;
@@ -795,37 +814,126 @@ static void MeshOff() {
   if (g_mesh_live.exchange(false)) rex::graphics::SetExternalScene(nullptr);
 }
 void NbaLiveRenderHideGame(bool hide) { g_hide_game = hide; }
-void NbaLiveRenderLight(float rgb[3], float* rim) {
-  static bool env_done = false;
-  if (!env_done) {   // NBAJAM_LIVE_LIGHT=r,g,b[,rim] (tests): the starting light
-    env_done = true;
-    const std::string e = NbaEnv("NBAJAM_LIVE_LIGHT");
-    float v[4] = {1, 1, 1, 1};
-    if (!e.empty() && std::sscanf(e.c_str(), "%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3]) >= 3) NbaLiveRenderSetLight(v, v[3]);
-  }
-  std::lock_guard<std::mutex> g(g_light_lock);
-  std::memcpy(rgb, g_light, sizeof(g_light));
-  *rim = g_rim;
-}
-bool NbaLiveRenderSmoke() {
+// The show's settings. For tests: NBAJAM_LIVE_LIGHT=r,g,b[,rim]; NBAJAM_LIVE_SMOKE=0 (none) or a
+// thickness; NBAJAM_LIVE_LASERS=0 (none) or how many - the starting values.
+NbaLiveFx NbaLiveRenderFx() {
   static const bool env = [] {
-    // NBAJAM_LIVE_SMOKE=0 none, or a thickness (tests); on at 3 without it
-    const std::string e = NbaEnv("NBAJAM_LIVE_SMOKE");
-    const float t = float(std::atof(e.c_str()));
-    if (!e.empty()) g_smoke = t > 0;
-    if (t > 0 && t != 1) g_smoke_thick = t;
+    NbaLiveFx fx;
+    const std::string light = NbaEnv("NBAJAM_LIVE_LIGHT"), smoke = NbaEnv("NBAJAM_LIVE_SMOKE"),
+                      lasers = NbaEnv("NBAJAM_LIVE_LASERS");
+    float v[4] = {1, 1, 1, 1};
+    if (!light.empty() && std::sscanf(light.c_str(), "%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3]) >= 3) {
+      std::memcpy(fx.light, v, sizeof(fx.light));
+      fx.rim = v[3];
+    }
+    if (!smoke.empty()) {
+      const float t = float(std::atof(smoke.c_str()));
+      fx.smoke = t > 0;
+      if (t > 0) fx.smoke_thick = t;
+    }
+    if (!lasers.empty()) {
+      const int n = std::atoi(lasers.c_str());
+      fx.lasers = n > 0;
+      if (n > 0) fx.laser_count = n;
+    }
+    NbaLiveRenderSetFx(fx);
     return true;
   }();
   (void)env;
-  return g_smoke;
+  std::lock_guard<std::mutex> g(g_fx_lock);
+  return g_fx;
 }
-void NbaLiveRenderSetSmoke(bool on) { g_smoke = on; }
-float NbaLiveRenderSmokeThickness() { return g_smoke_thick; }
-void NbaLiveRenderSetSmokeThickness(float t) { g_smoke_thick = std::clamp(t, 0.1f, 8.0f); }
-void NbaLiveRenderSetLight(const float rgb[3], float rim) {
-  std::lock_guard<std::mutex> g(g_light_lock);
-  for (int k = 0; k < 3; ++k) g_light[k] = std::clamp(rgb[k], 0.0f, 1.0f);
-  g_rim = std::clamp(rim, 0.0f, 8.0f);
+void NbaLiveRenderSetFx(const NbaLiveFx& in) {
+  NbaLiveFx fx = in;
+  for (int k = 0; k < 3; ++k) {
+    fx.light[k] = std::clamp(fx.light[k], 0.0f, 1.0f);
+    fx.smoke_colour[k] = std::clamp(fx.smoke_colour[k], 0.0f, 1.0f);
+    fx.laser_colour[k] = std::clamp(fx.laser_colour[k], 0.0f, 1.0f);
+  }
+  fx.rim = std::clamp(fx.rim, 0.0f, 8.0f);
+  fx.smoke_thick = std::clamp(fx.smoke_thick, 0.1f, 10.0f);
+  fx.smoke_height = std::clamp(fx.smoke_height, 1.0f, 40.0f);
+  fx.smoke_amount = std::clamp(fx.smoke_amount, 10, kMaxPuffs);
+  fx.smoke_size = std::clamp(fx.smoke_size, 0.25f, 4.0f);
+  fx.smoke_speed = std::clamp(fx.smoke_speed, 0.0f, 10.0f);
+  fx.laser_count = std::clamp(fx.laser_count, 1, 24);
+  fx.laser_width = std::clamp(fx.laser_width, 0.05f, 3.0f);
+  fx.laser_bright = std::clamp(fx.laser_bright, 0.0f, 4.0f);
+  fx.laser_speed = std::clamp(fx.laser_speed, 0.0f, 10.0f);
+  std::lock_guard<std::mutex> g(g_fx_lock);
+  g_fx = fx;
+}
+void NbaLiveRenderLight(float rgb[3], float* rim) {
+  const NbaLiveFx fx = NbaLiveRenderFx();
+  std::memcpy(rgb, fx.light, sizeof(fx.light));
+  *rim = fx.rim;
+}
+
+void NbaLiveRenderSettings(bool save) {
+  NbaLiveFx fx = NbaLiveRenderFx();
+  auto rgb = [&](const std::string& key, float* c) {
+    NbaSettingF(save, key + "_r", c[0]);
+    NbaSettingF(save, key + "_g", c[1]);
+    NbaSettingF(save, key + "_b", c[2]);
+  };
+  rgb("live_render.light", fx.light);
+  NbaSettingF(save, "live_render.rim", fx.rim);
+  NbaSettingB(save, "live_render.smoke", fx.smoke);
+  NbaSettingF(save, "live_render.smoke_thickness", fx.smoke_thick);
+  NbaSettingF(save, "live_render.smoke_height", fx.smoke_height);
+  NbaSettingI(save, "live_render.smoke_amount", fx.smoke_amount);
+  NbaSettingF(save, "live_render.smoke_size", fx.smoke_size);
+  NbaSettingF(save, "live_render.smoke_speed", fx.smoke_speed);
+  rgb("live_render.smoke_colour", fx.smoke_colour);
+  NbaSettingB(save, "live_render.lasers", fx.lasers);
+  NbaSettingI(save, "live_render.laser_count", fx.laser_count);
+  rgb("live_render.laser_colour", fx.laser_colour);
+  NbaSettingB(save, "live_render.laser_rainbow", fx.laser_rainbow);
+  NbaSettingF(save, "live_render.laser_width", fx.laser_width);
+  NbaSettingF(save, "live_render.laser_brightness", fx.laser_bright);
+  NbaSettingF(save, "live_render.laser_speed", fx.laser_speed);
+  if (!save) NbaLiveRenderSetFx(fx);
+}
+
+void NbaLiveRenderFxPanel() {
+  NbaLiveFx fx = NbaLiveRenderFx();
+  bool set = false;
+  const ImGuiColorEditFlags kColour = ImGuiColorEditFlags_NoInputs;
+  if (ImGui::TreeNode("Light")) {
+    set |= ImGui::ColorEdit3("Colour##light", fx.light, kColour);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Red")) { fx.light[0] = 1; fx.light[1] = 0.25f; fx.light[2] = 0.15f; fx.rim = 1.6f; set = true; }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Game's")) { fx.light[0] = fx.light[1] = fx.light[2] = 1; fx.rim = 1; set = true; }
+    set |= ImGui::SliderFloat("Rim lights", &fx.rim, 0.0f, 4.0f, "%.2f");
+    ImGui::TreePop();
+  }
+  set |= ImGui::Checkbox("Smoke on the court", &fx.smoke);
+  if (fx.smoke && ImGui::TreeNode("Smoke")) {
+    set |= ImGui::SliderFloat("Thickness", &fx.smoke_thick, 0.5f, 10.0f, "%.1f");
+    set |= ImGui::SliderFloat("Height", &fx.smoke_height, 2.0f, 30.0f, "%.1f");
+    ImGui::SameLine();
+    ImGui::TextDisabled("(rims 13.4)");
+    set |= ImGui::SliderInt("Puffs", &fx.smoke_amount, 20, kMaxPuffs);
+    set |= ImGui::SliderFloat("Puff size", &fx.smoke_size, 0.25f, 3.0f, "%.2f");
+    set |= ImGui::SliderFloat("Drift speed", &fx.smoke_speed, 0.0f, 5.0f, "%.2f");
+    set |= ImGui::ColorEdit3("Colour##smoke", fx.smoke_colour, kColour);
+    ImGui::TreePop();
+  }
+  set |= ImGui::Checkbox("Lasers", &fx.lasers);
+  if (fx.lasers && ImGui::TreeNode("Laser show")) {
+    set |= ImGui::SliderInt("Beams", &fx.laser_count, 1, 24);
+    set |= ImGui::Checkbox("Rainbow", &fx.laser_rainbow);
+    if (!fx.laser_rainbow) {
+      ImGui::SameLine();
+      set |= ImGui::ColorEdit3("Colour##laser", fx.laser_colour, kColour);
+    }
+    set |= ImGui::SliderFloat("Width", &fx.laser_width, 0.05f, 2.0f, "%.2f");
+    set |= ImGui::SliderFloat("Brightness", &fx.laser_bright, 0.0f, 3.0f, "%.2f");
+    set |= ImGui::SliderFloat("Sweep speed", &fx.laser_speed, 0.0f, 5.0f, "%.2f");
+    ImGui::TreePop();
+  }
+  if (set) NbaLiveRenderSetFx(fx);
 }
 bool NbaLiveRenderHidesGame() { return g_hide_game; }
 bool NbaLiveRenderOn() { return g_on; }
@@ -1029,18 +1137,43 @@ static void FillLook(rex::graphics::ExternalLook& look, const float VP[16], cons
 }
 
 // The smoke: blended after the players (they write depth, the puffs only test it), far to near
-static void SmokeScene(rex::graphics::ExternalScene& scene, const float VP[16], const float V[16]) {
-  static uint64_t last = 0;
-  const uint64_t now = NbaNowMs();
-  PuffsStep(last ? std::min(0.1f, (now - last) / 1000.0f) : 0.0f);
-  last = now;
-  // the camera: p_view = p R + t (row-vector), so the eye is -t R^T
-  float eye[3];
-  for (int k = 0; k < 3; ++k) eye[k] = -(V[12] * V[k * 4] + V[13] * V[k * 4 + 1] + V[14] * V[k * 4 + 2]);
+// A look for the show's pictures: unlit (the white patch's matcap), its picture's alpha
+static rex::graphics::ExternalLook FxLook(const float VP[16], float x, float y, float size) {
+  rex::graphics::ExternalLook look{};
+  for (int r = 0; r < 4; ++r)
+    for (int c = 0; c < 4; ++c) look.view_proj[r][c] = VP[r * 4 + c];
+  for (int i = 0; i < 3; ++i) look.normal_to_light[i][i] = 1;
+  look.albedo_rect[0] = (x + 0.5f) / kAtlasW;
+  look.albedo_rect[1] = (y + 0.5f) / kAtlasH;
+  look.albedo_rect[2] = (size - 1.0f) / kAtlasW;
+  look.albedo_rect[3] = (size - 1.0f) / kAtlasH;
+  look.matcap_rect[0] = kWhiteU;
+  look.matcap_rect[1] = kWhiteV;
+  look.opacity[1] = 1;
+  return look;
+}
+
+// The unit quad placed: its x along a, its z along b, its middle at p
+static void PutQuad(rex::graphics::ExternalScene& scene, uint32_t look, const float a[3], const float b[3], const float p[3]) {
+  // the third column (the normal's) is a x b, unused by the unlit look but kept sane
+  const float n[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+  const float m[12] = {a[0], n[0], b[0], p[0], a[1], n[1], b[1], p[1], a[2], n[2], b[2], p[2]};
+  const uint32_t first_matrix = uint32_t(scene.matrices.size() / 12);
+  scene.matrices.insert(scene.matrices.end(), m, m + 12);
+  scene.items.push_back({g_quad_first, 6, first_matrix, look});
+}
+
+static void SmokeScene(rex::graphics::ExternalScene& scene, const float VP[16], const float V[16], const NbaLiveFx& fx,
+                       const float eye[3], float dt) {
+  PuffsStep(dt, fx.smoke_speed);
+  const float right[3] = {V[0], V[4], V[8]}, up[3] = {V[1], V[5], V[9]};   // the camera's, in the world
   static std::vector<std::pair<float, const Puff*>> order;
   order.clear();
-  for (const Puff& p : g_puffs) {
-    const float dx = p.x - eye[0], dy = p.y - eye[1], dz = p.z - eye[2];
+  const int amount = std::min<int>(fx.smoke_amount, int(g_puffs.size()));
+  auto height = [&](const Puff& p) { return 0.3f + p.h * (fx.smoke_height - 0.3f); };
+  for (int i = 0; i < amount; ++i) {
+    const Puff& p = g_puffs[i];
+    const float dx = p.x - eye[0], dy = height(p) - eye[1], dz = p.z - eye[2];
     order.push_back({dx * dx + dy * dy + dz * dz, &p});
   }
   std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -1048,35 +1181,89 @@ static void SmokeScene(rex::graphics::ExternalScene& scene, const float VP[16], 
   NbaLiveRenderLight(light, &rim);
   const uint32_t look_base = uint32_t(scene.looks.size());
   for (int v = 0; v < 4; ++v) {   // one look per puff picture...
-    rex::graphics::ExternalLook look{};
-    for (int r = 0; r < 4; ++r)
-      for (int c = 0; c < 4; ++c) look.view_proj[r][c] = VP[r * 4 + c];
-    for (int i = 0; i < 3; ++i) look.normal_to_light[i][i] = 1;
-    look.albedo_rect[0] = (kSmokeX + (v & 1) * kSmokeSize + 0.5f) / kAtlasW;
-    look.albedo_rect[1] = (kSmokeY + (v >> 1) * kSmokeSize + 0.5f) / kAtlasH;
-    look.albedo_rect[2] = (kSmokeSize - 1.0f) / kAtlasW;
-    look.albedo_rect[3] = (kSmokeSize - 1.0f) / kAtlasH;
-    look.matcap_rect[0] = kWhiteU;
-    look.matcap_rect[1] = kWhiteV;
-    for (int k = 0; k < 3; ++k) look.tint[k] = 0.72f * (0.8f + 0.2f * light[k]);   // the arena's haze, a touch of the light
+    rex::graphics::ExternalLook look =
+        FxLook(VP, float(kSmokeX + (v & 1) * kSmokeSize), float(kSmokeY + (v >> 1) * kSmokeSize), float(kSmokeSize));
+    for (int k = 0; k < 3; ++k) look.tint[k] = fx.smoke_colour[k] * (0.8f + 0.2f * light[k]);   // a touch of the light
     look.tint[3] = 0.5f;
-    look.opacity[1] = 1;
     scene.looks.push_back(look);
   }
   for (const auto& [dist, p] : order) {
     // ...and its opacity: how strong, a slow breathing, fading in and out at the ends of its drift
-    const float ends = Clamp01((56 - std::abs(p->x)) / 10) * Clamp01((32 - std::abs(p->z)) / 6);
-    const float strength = g_smoke_thick;
-    const float alpha = std::min(0.95f, p->alpha * strength * (0.75f + 0.25f * std::sin(p->phase)) * ends);
+    const float ends = Clamp01((56 - std::abs(p->x)) / 10) * Clamp01((kPuffZ - std::abs(p->z)) / 5);
+    const float alpha = std::min(0.95f, p->alpha * fx.smoke_thick * (0.75f + 0.25f * std::sin(p->phase)) * ends);
     if (alpha < 0.01f) continue;
     rex::graphics::ExternalLook look = scene.looks[look_base + p->variant];
     look.opacity[0] = alpha;
     scene.looks.push_back(look);
-    const float c = std::cos(p->turn) * p->size, s = std::sin(p->turn) * p->size;
-    const float m[12] = {c, 0, s, p->x, 0, 1, 0, p->y, -s, 0, c, p->z};
-    const uint32_t first_matrix = uint32_t(scene.matrices.size() / 12);
-    scene.matrices.insert(scene.matrices.end(), m, m + 12);
-    scene.items.push_back({g_quad_first, 6, first_matrix, uint32_t(scene.looks.size() - 1)});
+    const float size = p->size * fx.smoke_size, y = height(*p), c = std::cos(p->turn), s = std::sin(p->turn);
+    const float at[3] = {p->x, y, p->z};
+    if (y < size * 0.55f) {   // near the floor: lying on it
+      const float a[3] = {c * size, 0, -s * size}, b[3] = {s * size, 0, c * size};
+      PutQuad(scene, uint32_t(scene.looks.size() - 1), a, b, at);
+    } else {                  // higher: facing the camera, turned in its plane
+      float a[3], b[3];
+      for (int k = 0; k < 3; ++k) {
+        a[k] = (c * right[k] + s * up[k]) * size;
+        b[k] = (-s * right[k] + c * up[k]) * size;
+      }
+      PutQuad(scene, uint32_t(scene.looks.size() - 1), a, b, at);
+    }
+  }
+}
+
+// The lasers: rigs in a ring high over the court, each beam's spot on the floor sweeping in its
+// own slow figure; the beam and its spot, added to what's there
+static void LaserScene(rex::graphics::ExternalScene& scene, const float VP[16], const NbaLiveFx& fx, const float eye[3],
+                       float dt) {
+  static float t = 0;
+  t += dt * fx.laser_speed;
+  const int n = fx.laser_count;
+  for (int i = 0; i < n; ++i) {
+    const float ring = 6.2832f * (i + 0.5f) / n;
+    const float rig[3] = {54 * std::cos(ring), 46, 36 * std::sin(ring)};
+    const float w1 = 0.35f + 0.5f * Hash2(i, 1, 7), w2 = 0.3f + 0.5f * Hash2(i, 2, 7);
+    const float spot[3] = {40 * std::sin(t * w1 + 6.2832f * Hash2(i, 3, 7)), 0.06f,
+                           22 * std::sin(t * w2 + 6.2832f * Hash2(i, 4, 7))};
+    // its colour: its own hue going round, or the one colour
+    float colour[3];
+    if (fx.laser_rainbow) {
+      const float h = std::fmod(float(i) / n + t * 0.03f, 1.0f) * 6;
+      for (int k = 0; k < 3; ++k) {
+        const float d = std::fmod(h + (k == 0 ? 0 : k == 1 ? 4 : 2), 6.0f);   // r g b
+        colour[k] = Clamp01(std::abs(d - 3) - 1);
+      }
+    } else {
+      std::memcpy(colour, fx.laser_colour, sizeof(colour));
+    }
+    auto glow = [&](float x, float y, float size, float strength) {
+      rex::graphics::ExternalLook look = FxLook(VP, x, y, size);
+      for (int k = 0; k < 3; ++k) look.tint[k] = (0.15f + 0.85f * colour[k]) * fx.laser_bright * strength;
+      look.tint[3] = 1;
+      look.opacity[0] = 1;
+      look.opacity[2] = 1;   // added
+      scene.looks.push_back(look);
+      return uint32_t(scene.looks.size() - 1);
+    };
+    // the beam: from the rig to the spot, turned about its length to face the camera
+    float d[3], mid[3], to_eye[3];
+    for (int k = 0; k < 3; ++k) {
+      d[k] = spot[k] - rig[k];
+      mid[k] = (spot[k] + rig[k]) / 2;
+      to_eye[k] = eye[k] - mid[k];
+    }
+    float side[3] = {d[1] * to_eye[2] - d[2] * to_eye[1], d[2] * to_eye[0] - d[0] * to_eye[2], d[0] * to_eye[1] - d[1] * to_eye[0]};
+    const float len = std::sqrt(side[0] * side[0] + side[1] * side[1] + side[2] * side[2]);
+    if (len < 1e-4f) continue;
+    float half[3];
+    for (int k = 0; k < 3; ++k) {
+      side[k] *= fx.laser_width * 2 / len;   // the picture's glow is wider than its core
+      half[k] = d[k] / 2;
+    }
+    PutQuad(scene, glow(float(kBeamX), float(kBeamY), float(kGlowSize), 1.0f), side, half, mid);
+    // the spot on the floor
+    const float r = 1.6f + fx.laser_width * 4;
+    const float fa[3] = {r, 0, 0}, fb[3] = {0, 0, r};
+    PutQuad(scene, glow(float(kSpotX), float(kSpotY), float(kGlowSize), 1.2f), fa, fb, spot);
   }
 }
 
@@ -1119,7 +1306,19 @@ static void PassScene(const Seen& seen) {
                               uint32_t(scene->looks.size() - 1)});
     }
   }
-  if (NbaLiveRenderSmoke()) SmokeScene(*scene, VP, seen.V);
+  {   // the show: the smoke (blended far to near), then the lasers (added, any order)
+    const NbaLiveFx fx = NbaLiveRenderFx();
+    static uint64_t last = 0;
+    const uint64_t now = NbaNowMs();
+    const float dt = last ? std::min(0.1f, (now - last) / 1000.0f) : 0.0f;
+    last = now;
+    // the camera: p_view = p R + t (row-vector), so the eye is -t R^T
+    float eye[3];
+    for (int k = 0; k < 3; ++k)
+      eye[k] = -(seen.V[12] * seen.V[k * 4] + seen.V[13] * seen.V[k * 4 + 1] + seen.V[14] * seen.V[k * 4 + 2]);
+    if (fx.smoke) SmokeScene(*scene, VP, seen.V, fx, eye, dt);
+    if (fx.lasers) LaserScene(*scene, VP, fx, eye, dt);
+  }
   rex::graphics::SetExternalScene(std::move(scene));
   g_mesh_live = true;
   static uint64_t logged = 0;

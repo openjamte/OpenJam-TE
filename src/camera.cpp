@@ -1566,21 +1566,9 @@ void NbaCameraUi() {
     if (live) {
       bool hide = NbaLiveRenderHidesGame();
       if (ImGui::Checkbox("  ...instead of the game's players", &hide)) NbaLiveRenderHideGame(hide);
-      float light[3], rim;   // the light on our players (Vulkan, in the game's pass)
-      NbaLiveRenderLight(light, &rim);
-      bool set = ImGui::ColorEdit3("  Light colour", light, ImGuiColorEditFlags_NoInputs);
-      ImGui::SameLine();
-      if (ImGui::SmallButton("Red")) { light[0] = 1; light[1] = 0.25f; light[2] = 0.15f; rim = 1.6f; set = true; }
-      ImGui::SameLine();
-      if (ImGui::SmallButton("Game's")) { light[0] = light[1] = light[2] = 1; rim = 1; set = true; }
-      set |= ImGui::SliderFloat("  Rim lights", &rim, 0.0f, 4.0f, "%.2f");
-      if (set) NbaLiveRenderSetLight(light, rim);
-      bool smoke = NbaLiveRenderSmoke();
-      if (ImGui::Checkbox("  Smoke on the court", &smoke)) NbaLiveRenderSetSmoke(smoke);
-      if (smoke) {
-        float thick = NbaLiveRenderSmokeThickness();
-        if (ImGui::SliderFloat("  Smoke thickness", &thick, 0.5f, 6.0f, "%.1f")) NbaLiveRenderSetSmokeThickness(thick);
-      }
+      ImGui::Indent();
+      NbaLiveRenderFxPanel();   // the light, smoke and lasers (Vulkan, in the game's pass)
+      ImGui::Unindent();
     }
   }
   std::lock_guard<std::mutex> g(g_lock);
