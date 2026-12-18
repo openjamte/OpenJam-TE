@@ -27,6 +27,7 @@
 #include <rex/ui/immediate_drawer.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -469,14 +470,19 @@ void SmokeInto(std::vector<uint8_t>& atlas) {
 // sky does), a wire fence on the far side and the ends, with posts. Its pictures are in court.bin
 // (tools/make_court_assets.ps1), beside the executable or at NBAJAM_COURT_ASSETS.
 constexpr int kBackdropY = 2048, kBackdropW = 2048, kBackdropH = 704;
-constexpr int kAsphaltX = 0, kAsphaltY = 2752, kAsphaltSize = 512;
+constexpr int kAsphaltX = 0, kAsphaltY = 2752, kAsphaltSize = 256;
 constexpr int kFenceX = 512, kFenceY = 2752, kFenceSize = 128;
+constexpr int kChainX = 640, kChainY = 2752, kChainW = 32, kChainH = 128;
+constexpr int kBlobX = 672, kBlobY = 2752, kBlobSize = 64;
 struct CourtPics {
   bool tried = false;
-  Pic backdrop, fence, asphalt;
+  Pic backdrop, fence, asphalt, chain, blob;
 };
 CourtPics g_court;
 std::atomic<bool> g_street{false};
+// whether the street court has its own floor (asked from the GPU thread: set once the pictures
+// are loaded, on the UI thread)
+std::atomic<bool> g_own_floor{false};
 
 void CourtLoad() {
   if (g_court.tried) return;
@@ -503,9 +509,13 @@ void CourtLoad() {
     if (s == "backdrop" && p.w == kBackdropW && p.h == kBackdropH) g_court.backdrop = std::move(p);
     else if (s == "fence" && p.w == kFenceSize && p.h == kFenceSize) g_court.fence = std::move(p);
     else if (s == "asphalt" && p.w == kAsphaltSize && p.h == kAsphaltSize) g_court.asphalt = std::move(p);
+    else if (s == "chain" && p.w == kChainW && p.h == kChainH) g_court.chain = std::move(p);
+    else if (s == "blob" && p.w == kBlobSize && p.h == kBlobSize) g_court.blob = std::move(p);
   }
-  REXLOG_INFO("live render: street court pictures from {} (backdrop {}, fence {}, asphalt {})", path.string(),
-              !g_court.backdrop.rgba.empty(), !g_court.fence.rgba.empty(), !g_court.asphalt.rgba.empty());
+  REXLOG_INFO("live render: street court pictures from {} (backdrop {}, fence {}, asphalt {}, chain {})",
+              path.string(), !g_court.backdrop.rgba.empty(), !g_court.fence.rgba.empty(),
+              !g_court.asphalt.rgba.empty(), !g_court.chain.rgba.empty());
+  g_own_floor = !NbaEnvOn("NBAJAM_COURT_KEEP_FLOOR") && !g_court.asphalt.rgba.empty();
 }
 void CopyPic(std::vector<uint8_t>& atlas, const Pic& p, int x0, int y0) {
   for (int y = 0; y < p.h && !p.rgba.empty(); ++y)
@@ -516,7 +526,11 @@ void CourtInto(std::vector<uint8_t>& atlas) {
   CopyPic(atlas, g_court.backdrop, 0, kBackdropY);
   CopyPic(atlas, g_court.asphalt, kAsphaltX, kAsphaltY);
   CopyPic(atlas, g_court.fence, kFenceX, kFenceY);
+  CopyPic(atlas, g_court.chain, kChainX, kChainY);
+  CopyPic(atlas, g_court.blob, kBlobX, kBlobY);
 }
+// The street court's floor: its own (asphalt, painted lines) unless NBAJAM_COURT_KEEP_FLOOR=1
+// (tests: the game's floor under the painted lines, to line them up)
 
 struct Puff {
   float x, z, h, size, turn, spin, vx, vz, alpha, phase;   // h: 0 the floor .. 1 the top
@@ -910,6 +924,7 @@ bool NbaLiveHideCrowd() {
   (void)NbaLiveRenderFx();   // (the test variables, once)
   return g_hide_crowd.load(std::memory_order_relaxed);
 }
+bool NbaCourtOwnFloor() { return g_own_floor; }
 bool NbaLiveStreetCourt() {
   (void)NbaLiveRenderFx();
   return g_street.load(std::memory_order_relaxed);
@@ -1403,6 +1418,8 @@ static void ShadowScene(rex::graphics::ExternalScene& scene, const float VP[16],
   }
 }
 
+static void CourtFloorScene(rex::graphics::ExternalScene& scene, const float VP[16]);
+
 // The street court's backdrop and fence (opaque backdrop and posts, blended wire), with the
 // players: the game's arena is gone (draw_hook), so behind the court is ours.
 static void CourtScene(rex::graphics::ExternalScene& scene, const float VP[16], const float eye[3]) {
@@ -1499,6 +1516,178 @@ static void CourtScene(rex::graphics::ExternalScene& scene, const float VP[16], 
     const float rail_mid[3] = {(run.x0 + run.x1) / 2, kHigh, (run.z0 + run.z1) / 2};
     PutQuad(scene, post_look, rail_a, rail_b, rail_mid);
   }
+  CourtFloorScene(scene, VP);
+}
+
+// The street court's floor: asphalt tiles (12 feet, each turned or flipped by its place - the
+// repeat less plain) out to the fence, and painted lines - the game's court (94 x 50, hoops 39.9
+// from the middle) in worn white
+static void CourtFloorScene(rex::graphics::ExternalScene& scene, const float VP[16]) {
+  if (g_own_floor) {
+    rex::graphics::ExternalLook look = FxLook(VP, float(kAsphaltX), float(kAsphaltY), float(kAsphaltSize));
+    look.opacity[0] = 1;   // opaque
+    look.opacity[1] = 0;
+    scene.looks.push_back(look);
+    const uint32_t asphalt = uint32_t(scene.looks.size() - 1);
+    constexpr float kTile = 12, kX = 66, kZ = 42;
+    for (int i = 0; float(i) * kTile < 2 * kX; ++i) {
+      for (int j = 0; float(j) * kTile < 2 * kZ; ++j) {
+        const uint32_t h = uint32_t(i * 73856093) ^ uint32_t(j * 19349663);
+        const float sa = (h & 1) ? 1.0f : -1.0f, sb = (h & 2) ? 1.0f : -1.0f, half = kTile / 2;
+        float a[3] = {sa * half, 0, 0}, b[3] = {0, 0, sb * half};
+        if (h & 4) {   // turned a quarter
+          std::swap(a[0], a[2]);
+          std::swap(b[0], b[2]);
+        }
+        const float mid[3] = {-kX + (i + 0.5f) * kTile, 0, -kZ + (j + 0.5f) * kTile};
+        PutQuad(scene, asphalt, a, b, mid);
+      }
+    }
+  }
+  // the lines (on the game's floor too with NBAJAM_COURT_KEEP_FLOOR, to line them up)
+  rex::graphics::ExternalLook paint = FxLook(VP, kAtlasW - 6.0f, kAtlasH - 6.0f, 4);   // the white patch
+  paint.opacity[0] = 1;
+  paint.opacity[1] = 0;
+  paint.tint[0] = 0.78f;
+  paint.tint[1] = 0.78f;
+  paint.tint[2] = 0.74f;
+  paint.tint[3] = 1;
+  scene.looks.push_back(paint);
+  const uint32_t line_look = uint32_t(scene.looks.size() - 1);
+  constexpr float kY = 0.05f, kW = 0.35f;   // a hair above the floor; the paint's width
+  auto line = [&](float x0, float z0, float x1, float z1) {
+    const float dx = x1 - x0, dz = z1 - z0, l = std::sqrt(dx * dx + dz * dz);
+    if (l < 1e-4f) return;
+    const float a[3] = {dx / 2, 0, dz / 2}, b[3] = {-dz / l * kW / 2, 0, dx / l * kW / 2};
+    const float mid[3] = {(x0 + x1) / 2, kY, (z0 + z1) / 2};
+    PutQuad(scene, line_look, a, b, mid);
+  };
+  auto arc = [&](float cx, float cz, float r, float t0, float t1, int n) {   // angles from +x, toward +z
+    for (int i = 0; i < n; ++i) {
+      const float a0 = t0 + (t1 - t0) * i / n, a1 = t0 + (t1 - t0) * (i + 1) / n;
+      // each piece a little long, the joints closed
+      const float e = (a1 - a0) * 0.08f;
+      line(cx + r * std::cos(a0 - e), cz + r * std::sin(a0 - e), cx + r * std::cos(a1 + e), cz + r * std::sin(a1 + e));
+    }
+  };
+  // half length, half width, the three's centre x, its radius, corner z, key half width, free
+  // throw x - the game's floor's (lengths: its TuneableCourtData; the three measured off its floor
+  // picture: wider than the data's 23.75). NBAJAM_COURT_LINES=... the seven, for lining them up.
+  static const std::array<float, 7> c = [] {
+    std::array<float, 7> v = {41.55f, 25.82f, 38.7f, 27.4f, 21.5f, 9.5f, 22.55f};
+    const std::string s = NbaEnv("NBAJAM_COURT_LINES");
+    if (!s.empty())
+      std::sscanf(s.c_str(), "%f,%f,%f,%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6]);
+    return v;
+  }();
+  const float L = c[0], W = c[1], hoop = c[2], three = c[3], corner = c[4], key = c[5], ft = c[6];
+  constexpr float kPi = 3.14159265f;
+  line(-L, -W, L, -W);
+  line(-L, W, L, W);
+  line(-L, -W, -L, W);
+  line(L, -W, L, W);
+  line(0, -W, 0, W);
+  arc(0, 0, 6, 0, 2 * kPi, 40);
+  for (int side = -1; side <= 1; side += 2) {
+    const float s = float(side);
+    // the key and the free throw circle
+    line(s * L, -key, s * ft, -key);
+    line(s * L, key, s * ft, key);
+    line(s * ft, -key, s * ft, key);
+    arc(s * ft, 0, 6, 0, 2 * kPi, 32);
+    // the three: straight from the baseline at the corners, then round the hoop
+    const float t = std::asin(std::min(1.0f, corner / three));   // where the arc meets the corners
+    const float join = s * hoop - s * three * std::cos(t);
+    line(s * L, -corner, join, -corner);
+    line(s * L, corner, join, corner);
+    if (side < 0) arc(-hoop, 0, three, -t, t, 36);
+    else arc(hoop, 0, three, kPi - t, kPi + t, 36);
+  }
+}
+
+// Soft shadows under the players on our floor (the game's went with its floor): a blob round the
+// middle of each one's joints, smaller and fainter the higher his feet are
+static void BlobScene(rex::graphics::ExternalScene& scene, const float VP[16], const NbaLiveSkeleton* skels, int n) {
+  if (g_court.blob.rgba.empty() || !g_own_floor) return;
+  for (int s = 0; s < n; ++s) {
+    const NbaLiveSkeleton& k = skels[s];
+    if (k.joints <= 0) continue;
+    float cx = 0, cz = 0, low = 1e9f;
+    for (int j = 0; j < k.joints; ++j) {
+      cx += k.p[j][0];
+      cz += k.p[j][2];
+      low = std::min(low, k.p[j][1]);
+    }
+    cx /= float(k.joints);
+    cz /= float(k.joints);
+    const float up = std::clamp(low / 9.0f, 0.0f, 1.0f);   // 0 on the floor .. 1 well up
+    rex::graphics::ExternalLook look = FxLook(VP, float(kBlobX), float(kBlobY), float(kBlobSize));
+    look.tint[3] = 1;   // black, by the picture's alpha
+    look.opacity[0] = 0.5f * (1 - 0.75f * up);
+    look.opacity[1] = 1;
+    scene.looks.push_back(look);
+    const float r = 2.4f * (1 - 0.35f * up);
+    const float a[3] = {r, 0, 0}, b[3] = {0, 0, r}, mid[3] = {cx, 0.07f, cz};
+    PutQuad(scene, uint32_t(scene.looks.size() - 1), a, b, mid);
+  }
+}
+
+// The chain nets, in place of the game's: from twelve hooks round each rim, chains in diamonds
+// down to a narrower ring - each a strip of the chain picture turned to the eye. Late (drawn over
+// the game's world, tested against it, not written: the ball shows through between the links).
+static void NetScene(rex::graphics::ExternalScene& scene, const float VP[16], const float eye[3]) {
+  if (g_court.chain.rgba.empty()) return;
+  // the rims: x of the hoops' middles, their height, radius; the net's length (NBAJAM_COURT_RIM)
+  static const std::array<float, 4> rim = [] {
+    std::array<float, 4> v = {38.1f, 13.45f, 1.0f, 2.1f};
+    const std::string s = NbaEnv("NBAJAM_COURT_RIM");
+    if (!s.empty()) std::sscanf(s.c_str(), "%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3]);
+    return v;
+  }();
+  rex::graphics::ExternalLook look{};
+  look = FxLook(VP, 0, 0, 1);
+  look.albedo_rect[0] = (kChainX + 0.5f) / kAtlasW;
+  look.albedo_rect[1] = (kChainY + 0.5f) / kAtlasH;
+  look.albedo_rect[2] = (kChainW - 1.0f) / kAtlasW;
+  look.albedo_rect[3] = (kChainH - 1.0f) / kAtlasH;
+  look.opacity[0] = 0.999f;   // blended, by the picture's alpha
+  look.opacity[1] = 1;
+  scene.looks.push_back(look);
+  const uint32_t chain = uint32_t(scene.looks.size() - 1);
+  constexpr int kHooks = 12;
+  constexpr float kPi = 3.14159265f, kWidth = 0.11f;
+  auto strand = [&](const float p0[3], const float p1[3]) {
+    const float d[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
+    const float mid[3] = {(p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2, (p0[2] + p1[2]) / 2};
+    const float e[3] = {eye[0] - mid[0], eye[1] - mid[1], eye[2] - mid[2]};
+    float side[3] = {d[1] * e[2] - d[2] * e[1], d[2] * e[0] - d[0] * e[2], d[0] * e[1] - d[1] * e[0]};
+    const float l = std::sqrt(side[0] * side[0] + side[1] * side[1] + side[2] * side[2]);
+    if (l < 1e-6f) return;
+    for (float& v : side) v *= kWidth / 2 / l;
+    const float b[3] = {d[0] / 2, d[1] / 2, d[2] / 2};   // the picture's top at p0
+    PutQuad(scene, chain, side, b, mid);
+  };
+  for (int hoop = -1; hoop <= 1; hoop += 2) {
+    const float cx = float(hoop) * rim[0], top = rim[1], r = rim[2], len = rim[3];
+    auto at = [&](float turn, float rr, float y, float out[3]) {   // turn: in hooks
+      const float a = turn * 2 * kPi / kHooks;
+      out[0] = cx + rr * std::cos(a);
+      out[1] = y;
+      out[2] = rr * std::sin(a);
+    };
+    for (int i = 0; i < kHooks; ++i) {
+      float hook[3], left[3], right[3], low[3], low_next[3];
+      at(float(i), r, top, hook);
+      at(i - 0.5f, r * 0.84f, top - len * 0.5f, left);
+      at(i + 0.5f, r * 0.84f, top - len * 0.5f, right);
+      at(float(i), r * 0.66f, top - len, low);
+      at(float(i + 1), r * 0.66f, top - len, low_next);
+      strand(hook, left);
+      strand(hook, right);
+      strand(right, low);
+      strand(right, low_next);
+    }
+  }
 }
 
 static void PassScene(const Seen& seen) {
@@ -1518,6 +1707,7 @@ static void PassScene(const Seen& seen) {
     for (int k = 0; k < 3; ++k)
       eye[k] = -(seen.V[12] * seen.V[k * 4] + seen.V[13] * seen.V[k * 4 + 1] + seen.V[14] * seen.V[k * 4 + 2]);
     CourtScene(*scene, VP, eye);
+    BlobScene(*scene, VP, seen.skels, seen.n);
   }
   scene->first_count = uint32_t(scene->items.size());
   for (int s = 0; s < seen.n; ++s) {
@@ -1556,6 +1746,12 @@ static void PassScene(const Seen& seen) {
   // before the heads (whose pictures cover the beams behind them), the smoke just after (fogging
   // them as it fogs the bodies)
   scene->late_from = uint32_t(scene->items.size());
+  if (NbaLiveStreetCourt()) {   // the chain nets: over the game's world, before the show
+    float eye[3];
+    for (int k = 0; k < 3; ++k)
+      eye[k] = -(seen.V[12] * seen.V[k * 4] + seen.V[13] * seen.V[k * 4 + 1] + seen.V[14] * seen.V[k * 4 + 2]);
+    NetScene(*scene, VP, eye);
+  }
   {   // the show: the lasers (added, any order), then the smoke (blended far to near)
     const NbaLiveFx fx = NbaLiveRenderFx();
     static uint64_t last = 0;

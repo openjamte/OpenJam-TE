@@ -55,6 +55,7 @@ struct NbaLiveFx {
 // For the draw hook (any thread): the court's settings, without the lock
 bool NbaLiveHideCrowd();
 bool NbaLiveStreetCourt();
+bool NbaCourtOwnFloor();   // the street court draws its own floor (the game's isn't drawn)
 NbaLiveFx NbaLiveRenderFx();
 void NbaLiveRenderSetFx(const NbaLiveFx& fx);
 void NbaLiveRenderSettings(bool save);   // src/settings.cpp

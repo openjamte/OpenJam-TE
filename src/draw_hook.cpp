@@ -237,10 +237,18 @@ Action Observe(const rex::graphics::GuestDrawInfo& d) {
         0xDD5D867Bu, 0xE9D65B84u, 0xA1D9C0A4u, 0xF9BC958Eu,                            // the world
         0x8AE687B1u, 0x085EB870u, 0x9235E0CDu, 0x45B78A6Cu, 0xBD4433CFu, 0xFDE61BE2u,  // its reflection
         0x501AF562u, 0x0C5F8723u,
+        0x8990886Eu,  // the nets (ours are chains)
+        0x45934E1Du,  // the sidelines' lettering
     };
     const uint32_t vs = uint32_t(d.vertex_shader_hash >> 32);
     for (uint32_t h : kArena)
       if (vs == h) return Action::kDrop;
+    // our floor (asphalt) in place of the game's: its first draw in a tile draws the scenery there,
+    // the rest are dropped
+    if (NbaCourtOwnFloor()) {
+      if (floor_start) return Action::kFirstInstead;
+      if (floor) return Action::kDrop;
+    }
     if (floor_start) return Action::kFirstBefore;
   }
   return Players(d);

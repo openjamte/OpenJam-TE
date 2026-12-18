@@ -8,7 +8,9 @@ NBAJAM_COURT_ASSETS at it.
             (evenly in tan(latitude), not latitude) - the court's backdrop, a cylinder round the eye
   fence     128 x 128: a wire fence tile, colour and opacity (its opacity map) - shrunk with
             averaging: the texture has no mipmaps, and far off the wires must be a haze, not shimmer
-  asphalt   512 x 512: a ground tile
+  asphalt   256 x 256: a ground tile (12 feet across in the game), darkened
+  chain     32 x 128: one strand of the chain net, drawn by this script
+  blob      64 x 64: a soft round shadow for under the players, made by this script
 
 Free (CC0) sources used for the shipped look:
   backdrop  Poly Haven rooftop_night (tonemapped JPG, 8192 x 4096)
@@ -26,7 +28,8 @@ param(
   [Parameter(Mandatory)] [string] $Asphalt,
   [string] $Out = (Join-Path $PSScriptRoot '..\.local\court.bin'),
   [double] $BackdropCentre = 0.35,   # where in the panorama (0..1 across) the backdrop's middle is
-  [double] $Top = 50, [double] $Bottom = -12   # degrees
+  [double] $Top = 50, [double] $Bottom = -12,   # degrees
+  [double] $AsphaltBrightness = 0.75
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -101,13 +104,52 @@ $small = Resize $full 128 128 $r
 $full.Dispose()
 $pictures.Add(@('fence', 128, 128, (Get-Rgba $small))); $small.Dispose()
 
-# asphalt
+# asphalt: shrunk (no mipmaps: one tile covers 12 feet) and darkened for the night
 $as = [System.Drawing.Bitmap]::new($Asphalt)
-$small = Resize $as 512 512 ([System.Drawing.Rectangle]::new(0, 0, $as.Width, $as.Height))
+$small = Resize $as 256 256 ([System.Drawing.Rectangle]::new(0, 0, $as.Width, $as.Height))
 $as.Dispose()
 $ab = Get-Rgba $small; $small.Dispose()
-for ($i = 3; $i -lt $ab.Length; $i += 4) { $ab[$i] = 255 }
-$pictures.Add(@('asphalt', 512, 512, $ab))
+for ($i = 0; $i -lt $ab.Length; $i += 4) {
+  for ($k = 0; $k -lt 3; ++$k) { $ab[$i + $k] = [byte]([int]$ab[$i + $k] * $AsphaltBrightness) }
+  $ab[$i + 3] = 255
+}
+$pictures.Add(@('asphalt', 256, 256, $ab))
+
+# chain: one strand of a chain net, seven links top to bottom, drawn here (4x, then shrunk):
+# links alternately face on (an oval ring) and edge on (a bar), steel grey, the rest clear
+$cw = 32; $ch = 128; $k4 = 4
+$big = [System.Drawing.Bitmap]::new($cw * $k4, $ch * $k4, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+$g = [System.Drawing.Graphics]::FromImage($big)
+$g.SmoothingMode = 'AntiAlias'
+$g.Clear([System.Drawing.Color]::FromArgb(0, 150, 155, 160))
+$links = 7; $lh = $ch * $k4 / $links
+for ($l = 0; $l -lt $links; ++$l) {
+  $y = $l * $lh - $lh * 0.12
+  if ($l % 2 -eq 0) {
+    $pen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(255, 200, 204, 210), 4.5 * $k4)
+    $g.DrawEllipse($pen, [single](7 * $k4), [single]$y, [single](18 * $k4), [single]($lh * 1.24))
+  } else {
+    $pen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(255, 150, 154, 160), 5 * $k4)
+    $g.DrawLine($pen, [single](16 * $k4), [single]$y, [single](16 * $k4), [single]($y + $lh * 1.24))
+  }
+  $pen.Dispose()
+}
+$g.Dispose()
+$small = Resize $big $cw $ch ([System.Drawing.Rectangle]::new(0, 0, $big.Width, $big.Height))
+$big.Dispose()
+$pictures.Add(@('chain', $cw, $ch, (Get-Rgba $small))); $small.Dispose()
+
+# blob: a soft round shadow for under the players (black, alpha falling off from the middle)
+$bs = 64
+$blob = [byte[]]::new($bs * $bs * 4)
+for ($y = 0; $y -lt $bs; ++$y) {
+  for ($x = 0; $x -lt $bs; ++$x) {
+    $dx = ($x + 0.5) / $bs * 2 - 1; $dy = ($y + 0.5) / $bs * 2 - 1
+    $t = [math]::Max(0, 1 - ($dx * $dx + $dy * $dy))
+    $blob[($y * $bs + $x) * 4 + 3] = [byte](255 * $t * $t)
+  }
+}
+$pictures.Add(@('blob', $bs, $bs, $blob))
 
 $fs = [System.IO.File]::Create([System.IO.Path]::GetFullPath($Out))
 $w = [System.IO.BinaryWriter]::new($fs)
