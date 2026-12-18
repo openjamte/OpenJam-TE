@@ -18,3 +18,6 @@ void NbaFxUi();
 void NbaFxSettings(bool save);
 // Fire an effect event by name (the game's, e.g. GLASS_BREAK, or the panel's own); from any thread.
 void NbaFxShoot(const std::string& event, int index);
+// Is the player in HUD slot stat_id (0-3) on fire, as the effect events last said: 0 no, 1 fire
+// (PLAYER_FIRE / FIRETRAIL on), 2 team fire (TEAMFIRETRAIL on, blue). Any thread.
+int NbaFxFireOf(int stat_id);

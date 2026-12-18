@@ -32,6 +32,8 @@ struct NbaPlayerKit {
   std::string build;                       // body geometry: AVERAGE_BODY_GEO, THIN_.., RIPPED_..
 };
 bool NbaPlayerSwapKitOf(const std::string& who, NbaPlayerKit* out);
+// The HUD slot (stat id) of the player found the same way; -1 not known, -2 busy (ask again).
+int NbaPlayerSwapStatIdOf(const std::string& who);
 // Is this player's body texture (as loaded) at this physical address? (Whose a draw is.)
 bool NbaPlayerSwapBodyAt(const std::string& who, uint32_t physical);
 // A texture of ge_player_big.ast as RGBA (its full-size image); empty if not there, not DXT, or busy.

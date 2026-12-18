@@ -16,6 +16,7 @@
 
 #include "camera.h"
 #include "draw_hook.h"
+#include "effects.h"
 #include "host.h"
 #include "live_pose.h"
 #include "player_swap.h"
@@ -214,6 +215,7 @@ struct Dressed {
   uint32_t skeleton = 0;
   std::string who;
   bool have = false;   // the kit is known
+  int stat_id = -1;    // his HUD slot (for the effect events: on fire)
   NbaPlayerKit kit;
   float skin[3] = {0.55f, 0.38f, 0.28f};
   bool skin_done = false;
@@ -743,6 +745,11 @@ void Dress() {
       g_dressed[at].who = name;
       g_atlas_dirty = true;
     }
+    for (Dressed& d : g_dressed)   // their HUD slots (a swap can't move them, but ask till known)
+      if (d.skeleton && d.stat_id < 0) {
+        const int id = NbaPlayerSwapStatIdOf(d.who);
+        if (id >= 0) d.stat_id = id;
+      }
   }
   static uint64_t asked = 0;
   for (Dressed& d : g_dressed) {
@@ -918,6 +925,7 @@ NbaLiveFx NbaLiveRenderFx() {
       fx.trails = trails[0] != '0';
       fx.trail_when = trails[0] == 'j' ? 1 : trails[0] == 'a' ? 2 : 0;
     }
+    if (NbaEnv("NBAJAM_LIVE_FIRE") == "0") fx.fire_look = false;
     NbaLiveRenderSetFx(fx);
     return true;
   }();
@@ -1008,6 +1016,7 @@ void NbaLiveRenderSettings(bool save) {
   NbaSettingI(save, "live_render.trail_gap", fx.trail_gap);
   NbaSettingF(save, "live_render.trail_strength", fx.trail_strength);
   rgb("live_render.trail_colour", fx.trail_colour);
+  NbaSettingB(save, "live_render.fire_look", fx.fire_look);
   if (!save) NbaLiveRenderSetFx(fx);
 }
 
@@ -1047,6 +1056,10 @@ void NbaLiveRenderFxPanel() {
     if (ImGui::SmallButton("Ice")) { fx.trail_colour[0] = 0.3f; fx.trail_colour[1] = 0.7f; fx.trail_colour[2] = 1; set = true; }
     ImGui::TreePop();
   }
+  set |= ImGui::Checkbox("On fire: burning look", &fx.fire_look);
+  if (ImGui::IsItemHovered())
+    ImGui::SetTooltip("A player on fire (the game's, or EFFECTS' shoe fire / fire trails) glows at his\n"
+                      "edges and trails afterimages: orange, blue for team fire");
   set |= ImGui::Checkbox("Smoke on the court", &fx.smoke);
   if (fx.smoke && ImGui::TreeNode("Smoke")) {
     set |= ImGui::SliderFloat("Thickness", &fx.smoke_thick, 0.5f, 10.0f, "%.1f");
@@ -1720,6 +1733,31 @@ static void NetScene(rex::graphics::ExternalScene& scene, const float VP[16], co
   }
 }
 
+// On fire: who is, by the effect events of his HUD slot (effects.cpp), eased in and out; and a
+// flicker (two sines, his own phase) to make the flames' light live
+struct Burn {
+  float level = 0;
+  int kind = 1;   // 1 fire, 2 team fire
+};
+std::map<uint32_t, Burn> g_burn;
+static const float kBurnColour[3][3] = {{0, 0, 0}, {1.0f, 0.42f, 0.08f}, {0.25f, 0.6f, 1.0f}};
+
+static void BurnStep(const Seen& seen, const NbaLiveFx& fx) {
+  for (int s = 0; s < seen.n; ++s) {
+    const uint32_t skel = seen.skels[s].skeleton;
+    const int dressed = DressedAt(skel);
+    const int kind = fx.fire_look && dressed >= 0 ? NbaFxFireOf(g_dressed[dressed].stat_id) : 0;
+    Burn& b = g_burn[skel];
+    if (kind) b.kind = kind;
+    b.level = kind ? std::min(1.0f, b.level + 0.08f) : std::max(0.0f, b.level - 0.03f);
+  }
+}
+
+static float BurnFlicker(uint32_t skel) {
+  const float t = float(NbaNowMs() % 1000000) / 1000.0f, ph = float(skel % 97) * 0.37f;
+  return 0.8f + 0.2f * std::sin(t * 11.0f + ph) * std::sin(t * 6.3f + ph * 2.1f);
+}
+
 // Afterimages: each player's poses a few updates back, drawn additively as glowing outlines - the
 // game's matcap's alpha is a ring at its edge (its rim mask), so a black body lit by two lights of
 // the trail's colour lights only his silhouette's edges - and a soft glow where his head was (the
@@ -1746,7 +1784,13 @@ static void TrailScene(rex::graphics::ExternalScene& scene, const float VP[16], 
     float low = 1e9f;
     for (int j = 0; j < k.joints; ++j) low = std::min(low, k.p[j][1]);
     bool on = false;
-    if (fx.trail_when == 0) {   // dunking: hips high, near a rim
+    const Burn burn = g_burn.count(k.skeleton) ? g_burn[k.skeleton] : Burn();
+    const bool burning = burn.level > 0.5f;   // on fire: trailing all the while, in the flames' colour
+    const float* colour = burn.level > 0 ? kBurnColour[burn.kind] : fx.trail_colour;
+    if (burning) {
+      on = true;
+    } else if (!fx.trails) {
+    } else if (fx.trail_when == 0) {   // dunking: hips high, near a rim
       for (float rx : {-38.1f, 38.1f}) {
         const float dx = hips[0] - rx, dz = hips[2];
         on |= hips[1] > 8.0f && dx * dx + dz * dz < 16.0f * 16.0f;
@@ -1790,13 +1834,13 @@ static void TrailScene(rex::graphics::ExternalScene& scene, const float VP[16], 
         look.albedo_rect[0] = kWhiteU;   // a faint body of the colour, the edges bright
         look.albedo_rect[1] = kWhiteV;
         look.albedo_rect[2] = look.albedo_rect[3] = 0;
-        for (int c = 0; c < 3; ++c) look.tint[c] = fx.trail_colour[c] * 0.12f;
+        for (int c = 0; c < 3; ++c) look.tint[c] = colour[c] * 0.12f;
         look.tint[3] = 1;
         // lights from the sides and above, in the lights' (view) space: the edges facing them glow
         const float dirs[2][4] = {{0.8f, 0.6f, 0, 0}, {-0.8f, 0.6f, 0, 0}};
         std::memcpy(look.light_dir, dirs, sizeof(dirs));
         for (int i = 0; i < 2; ++i)
-          for (int c = 0; c < 4; ++c) look.light_colour[i][c] = c < 3 ? fx.trail_colour[c] * 1.6f : 0;
+          for (int c = 0; c < 4; ++c) look.light_colour[i][c] = c < 3 ? colour[c] * 1.6f : 0;
         look.opacity[0] = fade;   // added, by this much
         look.opacity[1] = 0;
         look.opacity[2] = 1;
@@ -1808,7 +1852,7 @@ static void TrailScene(rex::graphics::ExternalScene& scene, const float VP[16], 
       // the head: a soft round glow at the Head joint (where the photo card's middle shows)
       if (!g_court.blob.rgba.empty()) {
         rex::graphics::ExternalLook glow = FxLook(VP, float(kBlobX), float(kBlobY), float(kBlobSize));
-        for (int c = 0; c < 3; ++c) glow.tint[c] = fx.trail_colour[c];
+        for (int c = 0; c < 3; ++c) glow.tint[c] = colour[c];
         glow.tint[3] = 1;
         glow.opacity[0] = fade * 0.35f;
         glow.opacity[1] = 1;
@@ -1848,23 +1892,11 @@ static void PassScene(const Seen& seen) {
   // the afterimages before the players: added, not written - each player's body, drawn after,
   // covers his own ghosts where they're behind it
   const NbaLiveFx fx_now = NbaLiveRenderFx();
-  if (fx_now.trails) TrailScene(*scene, VP, seen.V, seen, fx_now);
+  BurnStep(seen, fx_now);
+  if (fx_now.trails || fx_now.fire_look) TrailScene(*scene, VP, seen.V, seen, fx_now);
   const size_t players_begin = scene->items.size();
-  // the pose one update newer than the shown one (where the game put him, if it moved him
-  // somewhere else at once: an inbound after a basket - shown from the old place for an update,
-  // in the game's white fade-in flash, away from his head)
-  const ptrdiff_t ring_at = &seen - g_seen;
-  const Seen* newer = ring_at >= 0 && ring_at < kSeen && ring_at != g_seen_at ? &g_seen[(ring_at + 1) % kSeen] : nullptr;
-  if (newer && !newer->ok) newer = nullptr;   // (none yet)
   for (int s = 0; s < seen.n; ++s) {
-    const NbaLiveSkeleton* kp = &seen.skels[s];
-    for (int i = 0; newer && i < newer->n; ++i) {
-      const NbaLiveSkeleton& nk = newer->skels[i];
-      if (nk.skeleton != kp->skeleton || nk.joints != kp->joints) continue;
-      const float dx = nk.p[0][0] - kp->p[0][0], dz = nk.p[0][2] - kp->p[0][2];
-      if (dx * dx + dz * dz > 6.0f * 6.0f) kp = &nk;   // moved, not run: take where he is
-    }
-    const NbaLiveSkeleton& k = *kp;
+    const NbaLiveSkeleton& k = seen.skels[s];
     const int which = k.joints == 61 ? 1 : 0;
     const int dressed = DressedAt(k.skeleton);
     const NbaPlayerDraws* own = dressed >= 0 ? DrawsOf(g_dressed[dressed]) : nullptr;
@@ -1886,6 +1918,19 @@ static void PassScene(const Seen& seen) {
       if (part.role == 0 && dressed >= 0) std::memcpy(flat, g_dressed[dressed].skin, sizeof(flat));
       rex::graphics::ExternalLook look{};
       FillLook(look, VP, seen.V, int(part.role), dressed, own, any, flat);
+      if (const auto b = g_burn.find(k.skeleton); b != g_burn.end() && b->second.level > 0) {
+        // on fire: the flames' light on his edges (the lights go through the matcap's rim mask),
+        // flickering, and a little of their colour over him (the game's own flash if stronger)
+        const float* c = kBurnColour[b->second.kind];
+        const float f = b->second.level * BurnFlicker(k.skeleton);
+        for (int i = 0; i < 2; ++i)
+          for (int ch = 0; ch < 3; ++ch) look.light_colour[i][ch] += c[ch] * 1.5f * f;
+        const float heat = 0.16f * f;
+        if (look.tint[3] < heat) {
+          for (int ch = 0; ch < 3; ++ch) look.tint[ch] = c[ch];
+          look.tint[3] = heat;
+        }
+      }
       scene->looks.push_back(look);
       scene->items.push_back({g_model_parts[pi].first_index, g_model_parts[pi].index_count, first_matrix,
                               uint32_t(scene->looks.size() - 1)});

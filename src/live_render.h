@@ -54,6 +54,9 @@ struct NbaLiveFx {
   int trail_gap = 2;             // the game's updates between them
   float trail_strength = 1;
   float trail_colour[3] = {1.0f, 0.45f, 0.1f};
+  // on fire (the game's, or the EFFECTS page's): a flickering flame-coloured rim and a little heat
+  // on the body, and afterimages all the while (orange; blue for team fire)
+  bool fire_look = true;
   // the court: the game's arena without its people (crowd, scorers, benches, cheerleaders, mascot)
   bool hide_crowd = false;
   // a street court: the arena gone too (stands, boards, scoreboards), a wire fence and a backdrop

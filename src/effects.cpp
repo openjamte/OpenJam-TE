@@ -205,6 +205,9 @@ std::atomic<int> g_repeat{2};            // index into kRepeatMs
 std::atomic<int> g_ball{0};              // 0 normal, 1 flaming, 2 blue flames, 3 turbo glow
 std::atomic<bool> g_shoes[kPlayers];     // shoe fire (and the name bar's)
 std::atomic<int> g_trail[kPlayers];      // 0 none, 1 fire, 2 blue fire
+// What the events that went through say is on, per HUD slot (bits: 1 shoe fire, 2 fire trail,
+// 4 team fire trail) - the game's on fire, and the panel's
+std::atomic<int> g_burning[kPlayers];
 
 std::mutex g_lock;
 uint32_t g_fx = 0;              // this match's effect object (learnt from the game's own triggers)
@@ -564,6 +567,7 @@ void NbaFxTrigger(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPCRegister
     if (fx != g_fx) {
       g_fx = fx;
       g_resend = true;
+      for (auto& b : g_burning) b = 0;   // a new match
     }
     if (h == nis_end) g_resend = true;   // after a cut scene: put ours back
   }
@@ -574,6 +578,17 @@ void NbaFxTrigger(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPCRegister
       return;
     }
   }
+  {   // who is on fire
+    static const uint32_t ev[3][2] = {{Fnv1("PLAYER_FIRE_ON"), Fnv1("PLAYER_FIRE_OFF")},
+                                      {Fnv1("FIRETRAIL_ON"), Fnv1("FIRETRAIL_OFF")},
+                                      {Fnv1("TEAMFIRETRAIL_ON"), Fnv1("TEAMFIRETRAIL_OFF")}};
+    for (int i = 0; i < 3; ++i)
+      if (index >= 0 && index < kPlayers && (h == ev[i][0] || h == ev[i][1])) {
+        if (h == ev[i][0]) g_burning[index] |= 1 << i;
+        else g_burning[index] &= ~(1 << i);
+        if (log) REXLOG_INFO("fx: slot {} burning {}", index, g_burning[index].load());
+      }
+  }
   if (log) {
     static std::mutex m;
     static std::set<uint64_t> seen;
@@ -581,6 +596,12 @@ void NbaFxTrigger(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPCRegister
     if (seen.insert((uint64_t(fx) << 32) | h).second)
       REXLOG_INFO("fx: 0x{:08X} event {:08X} index {}", fx, h, index);
   }
+}
+
+int NbaFxFireOf(int stat_id) {
+  if (stat_id < 0 || stat_id >= kPlayers) return 0;
+  const int b = g_burning[stat_id];
+  return (b & 4) ? 2 : b ? 1 : 0;
 }
 
 void NbaFxParse(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPCRegister& r6, PPCRegister& r7) {

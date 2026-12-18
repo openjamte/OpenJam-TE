@@ -1766,6 +1766,18 @@ std::string Squashed(const std::string& s) {   // "Lebron James", "lebron_james"
 }
 }  // namespace
 
+int NbaPlayerSwapStatIdOf(const std::string& who) {
+  std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
+  if (!g.owns_lock() || !g_ready) return -2;
+  const std::string want = Squashed(who);
+  for (const Slot& s : g_slots) {
+    if (s.original < 0 || want.empty()) continue;
+    const Player& o = g_index[size_t(s.original)];
+    if (Squashed(o.key) == want || Squashed(o.Label()) == want) return s.stat_id;
+  }
+  return -1;
+}
+
 bool NbaPlayerSwapKitOf(const std::string& who, NbaPlayerKit* out) {
   std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
   if (!g.owns_lock() || !g_ready) return false;
