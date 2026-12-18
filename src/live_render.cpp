@@ -194,7 +194,7 @@ float Clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 // jersey (y 0), his body tinted as the game tints it (y 512; in the pass), his shoes (y 1024,
 // 256 square) - then a row of the game's matcaps (y 1536; in the pass), and a white patch for
 // skin in the corner.
-constexpr int kAtlasW = 2048, kAtlasH = 2048, kDressed = 4;
+constexpr int kAtlasW = 2048, kAtlasH = 3328, kDressed = 4;   // (below 2048: the street court's)
 constexpr int kJerseyY = 0, kBodyY = 512, kShoesY = 1024;
 constexpr float kWhiteU = (kAtlasW - 4.0f) / kAtlasW, kWhiteV = (kAtlasH - 4.0f) / kAtlasH;
 
@@ -462,6 +462,60 @@ void SmokeInto(std::vector<uint8_t>& atlas) {
       o[0] = o[1] = o[2] = 255;
       o[3] = uint8_t(std::lround(Clamp01(a) * 255));
     }
+}
+
+// ---- the street court (NbaLiveFx::street): the game's arena and people gone (draw_hook), a
+// backdrop round the eye (half a panorama on a cylinder, far off - it moves with the camera, as a
+// sky does), a wire fence on the far side and the ends, with posts. Its pictures are in court.bin
+// (tools/make_court_assets.ps1), beside the executable or at NBAJAM_COURT_ASSETS.
+constexpr int kBackdropY = 2048, kBackdropW = 2048, kBackdropH = 704;
+constexpr int kAsphaltX = 0, kAsphaltY = 2752, kAsphaltSize = 512;
+constexpr int kFenceX = 512, kFenceY = 2752, kFenceSize = 128;
+struct CourtPics {
+  bool tried = false;
+  Pic backdrop, fence, asphalt;
+};
+CourtPics g_court;
+std::atomic<bool> g_street{false};
+
+void CourtLoad() {
+  if (g_court.tried) return;
+  g_court.tried = true;
+  std::filesystem::path path = NbaPathFromUtf8(NbaEnv("NBAJAM_COURT_ASSETS"));
+  if (path.empty()) path = NbaExeDir() / "court.bin";
+  std::ifstream f(path, std::ios::binary);
+  char magic[4];
+  uint32_t n = 0;
+  if (!f || !f.read(magic, 4) || std::memcmp(magic, "NJCT", 4) != 0 || !f.read(reinterpret_cast<char*>(&n), 4)) {
+    REXLOG_WARN("live render: no street court pictures at {}", path.string());
+    return;
+  }
+  for (uint32_t i = 0; i < n && i < 16; ++i) {
+    char name[17] = {};
+    uint32_t wh[2] = {};
+    if (!f.read(name, 16) || !f.read(reinterpret_cast<char*>(wh), 8) || wh[0] > 4096 || wh[1] > 4096) break;
+    Pic p;
+    p.w = int(wh[0]);
+    p.h = int(wh[1]);
+    p.rgba.resize(size_t(p.w) * p.h * 4);
+    if (!f.read(reinterpret_cast<char*>(p.rgba.data()), std::streamsize(p.rgba.size()))) break;
+    const std::string s = name;
+    if (s == "backdrop" && p.w == kBackdropW && p.h == kBackdropH) g_court.backdrop = std::move(p);
+    else if (s == "fence" && p.w == kFenceSize && p.h == kFenceSize) g_court.fence = std::move(p);
+    else if (s == "asphalt" && p.w == kAsphaltSize && p.h == kAsphaltSize) g_court.asphalt = std::move(p);
+  }
+  REXLOG_INFO("live render: street court pictures from {} (backdrop {}, fence {}, asphalt {})", path.string(),
+              !g_court.backdrop.rgba.empty(), !g_court.fence.rgba.empty(), !g_court.asphalt.rgba.empty());
+}
+void CopyPic(std::vector<uint8_t>& atlas, const Pic& p, int x0, int y0) {
+  for (int y = 0; y < p.h && !p.rgba.empty(); ++y)
+    std::memcpy(&atlas[(size_t(y0 + y) * kAtlasW + x0) * 4], &p.rgba[size_t(y) * p.w * 4], size_t(p.w) * 4);
+}
+void CourtInto(std::vector<uint8_t>& atlas) {
+  CourtLoad();
+  CopyPic(atlas, g_court.backdrop, 0, kBackdropY);
+  CopyPic(atlas, g_court.asphalt, kAsphaltX, kAsphaltY);
+  CopyPic(atlas, g_court.fence, kFenceX, kFenceY);
 }
 
 struct Puff {
@@ -747,6 +801,7 @@ void Dress() {
   }
   std::memcpy(g_light_baked, NbaLiveRenderFx().light, sizeof(g_light_baked));
   if (InPass()) SmokeInto(atlas);
+  if (InPass()) CourtInto(atlas);
   for (const auto& [at, m] : g_matcaps) {
     if (!m.done) continue;
     const int x0 = m.slot * kMatcapStep;
@@ -822,6 +877,7 @@ NbaLiveFx NbaLiveRenderFx() {
     const std::string light = NbaEnv("NBAJAM_LIVE_LIGHT"), smoke = NbaEnv("NBAJAM_LIVE_SMOKE"),
                       lasers = NbaEnv("NBAJAM_LIVE_LASERS"), shadows = NbaEnv("NBAJAM_LIVE_SHADOWS");
     if (NbaEnvOn("NBAJAM_COURT_NO_CROWD")) fx.hide_crowd = true;
+    if (NbaEnvOn("NBAJAM_COURT_STREET")) fx.street = true;
     if (!shadows.empty()) {
       const float t = float(std::atof(shadows.c_str()));
       fx.shadows = t > 0;
@@ -854,6 +910,10 @@ bool NbaLiveHideCrowd() {
   (void)NbaLiveRenderFx();   // (the test variables, once)
   return g_hide_crowd.load(std::memory_order_relaxed);
 }
+bool NbaLiveStreetCourt() {
+  (void)NbaLiveRenderFx();
+  return g_street.load(std::memory_order_relaxed);
+}
 void NbaLiveRenderSetFx(const NbaLiveFx& in) {
   NbaLiveFx fx = in;
   for (int k = 0; k < 3; ++k) {
@@ -872,6 +932,7 @@ void NbaLiveRenderSetFx(const NbaLiveFx& in) {
   fx.laser_bright = std::clamp(fx.laser_bright, 0.0f, 4.0f);
   fx.laser_speed = std::clamp(fx.laser_speed, 0.0f, 10.0f);
   g_hide_crowd.store(fx.hide_crowd, std::memory_order_relaxed);
+  g_street.store(fx.street, std::memory_order_relaxed);
   fx.shadow_lights = std::clamp(fx.shadow_lights, 1, 4);
   fx.shadow_strength = std::clamp(fx.shadow_strength, 0.0f, 0.95f);
   fx.shadow_height = std::clamp(fx.shadow_height, 15.0f, 150.0f);
@@ -909,6 +970,7 @@ void NbaLiveRenderSettings(bool save) {
   NbaSettingF(save, "live_render.laser_brightness", fx.laser_bright);
   NbaSettingF(save, "live_render.laser_speed", fx.laser_speed);
   NbaSettingB(save, "court.hide_crowd", fx.hide_crowd);
+  NbaSettingB(save, "court.street", fx.street);
   NbaSettingB(save, "live_render.shadows", fx.shadows);
   NbaSettingI(save, "live_render.shadow_lights", fx.shadow_lights);
   NbaSettingF(save, "live_render.shadow_strength", fx.shadow_strength);
@@ -931,6 +993,7 @@ void NbaLiveRenderFxPanel() {
     ImGui::TreePop();
   }
   set |= ImGui::Checkbox("No crowd (empty arena)", &fx.hide_crowd);
+  set |= ImGui::Checkbox("Street court (fence, backdrop)", &fx.street);
   set |= ImGui::Checkbox("Shadows", &fx.shadows);
   if (fx.shadows && ImGui::TreeNode("Player shadows")) {
     set |= ImGui::SliderInt("Lights", &fx.shadow_lights, 1, 4);
@@ -1303,7 +1366,7 @@ static void LaserScene(rex::graphics::ExternalScene& scene, const float VP[16], 
 // drawn black and blended, each pixel once (the backend's shadow mode). The lights' darkness is
 // split so that under a player, where all their shadows meet, it is the strength asked for.
 static void ShadowScene(rex::graphics::ExternalScene& scene, const float VP[16], const NbaLiveFx& fx,
-                        size_t players_end) {
+                        size_t players_begin, size_t players_end) {
   const int n = fx.shadow_lights;
   const float alpha = 1 - std::pow(1 - fx.shadow_strength, 1.0f / n);
   for (int i = 0; i < n; ++i) {
@@ -1332,11 +1395,109 @@ static void ShadowScene(rex::graphics::ExternalScene& scene, const float VP[16],
     look.opacity[3] = 1;       // a shadow
     scene.looks.push_back(look);
     const uint32_t li = uint32_t(scene.looks.size() - 1);
-    for (size_t it = 0; it < players_end; ++it) {
+    for (size_t it = players_begin; it < players_end; ++it) {
       rex::graphics::ExternalItem item = scene.items[it];
       item.look = li;
       scene.items.push_back(item);
     }
+  }
+}
+
+// The street court's backdrop and fence (opaque backdrop and posts, blended wire), with the
+// players: the game's arena is gone (draw_hook), so behind the court is ours.
+static void CourtScene(rex::graphics::ExternalScene& scene, const float VP[16], const float eye[3]) {
+  CourtLoad();
+  // which side the camera watches from: the fence and the backdrop on the others
+  const float side = eye[2] >= 0 ? 1.0f : -1.0f;
+  const float up[3] = {0, 1, 0};
+  auto look_at = [&](float x, float y, float w, float h) {   // a picture's rect, in atlas pixels
+    rex::graphics::ExternalLook look = FxLook(VP, 0, 0, 1);
+    look.albedo_rect[0] = x / kAtlasW;
+    look.albedo_rect[1] = y / kAtlasH;
+    look.albedo_rect[2] = w / kAtlasW;
+    look.albedo_rect[3] = h / kAtlasH;
+    return look;
+  };
+  // the backdrop: half a cylinder round the eye, facing the far side, its rows evenly in height
+  // from 12 degrees below its horizon to 50 above (as the picture is made)
+  if (!g_court.backdrop.rgba.empty()) {
+    constexpr int kSegments = 48;
+    static const float kR = [] {
+      const std::string r = NbaEnv("NBAJAM_COURT_BACKDROP_R");
+      return r.empty() ? 140.0f : float(std::atof(r.c_str()));
+    }();
+    constexpr float kPi = 3.14159265f;
+    const float f[3] = {0, 0, -side}, r[3] = {side, 0, 0};   // forward, right (f x up)
+    // the panorama's horizon not at the eye's height (the camera looks down on the court: it would
+    // see only the panorama's ground, a wall of it) but a little below the fence's top
+    static const float kHorizon = [] {
+      const std::string h = NbaEnv("NBAJAM_COURT_HORIZON");
+      return h.empty() ? 0.0f : float(std::atof(h.c_str()));
+    }();
+    const float y_top = kHorizon + kR * std::tan(50 * kPi / 180), y_bottom = kHorizon + kR * std::tan(-12 * kPi / 180);
+    for (int i = 0; i < kSegments; ++i) {
+      const float t0 = -kPi / 2 + kPi * i / kSegments, t1 = -kPi / 2 + kPi * (i + 1) / kSegments;
+      float p0[3], p1[3];
+      for (int k = 0; k < 3; ++k) {
+        p0[k] = eye[k] + kR * (f[k] * std::cos(t0) + r[k] * std::sin(t0));
+        p1[k] = eye[k] + kR * (f[k] * std::cos(t1) + r[k] * std::sin(t1));
+      }
+      const float a[3] = {(p1[0] - p0[0]) / 2, 0, (p1[2] - p0[2]) / 2};
+      const float b[3] = {0, -(y_top - y_bottom) / 2, 0};   // v down the picture
+      const float mid[3] = {(p0[0] + p1[0]) / 2, (y_top + y_bottom) / 2, (p0[2] + p1[2]) / 2};
+      const float u0 = float(kBackdropW) * i / kSegments, u1 = float(kBackdropW) * (i + 1) / kSegments;
+      rex::graphics::ExternalLook look = look_at(u0, kBackdropY + 0.5f, u1 - u0, kBackdropH - 1.0f);
+      look.opacity[0] = 1;   // opaque
+      look.opacity[1] = 0;
+      scene.looks.push_back(look);
+      PutQuad(scene, uint32_t(scene.looks.size() - 1), a, b, mid);
+    }
+  }
+  // the fence: on the far side and the ends, 12 high, panels 8 wide in two rows of 6
+  constexpr float kX = 56, kZ = 32, kPanel = 8, kRow = 6, kHigh = 12;
+  struct Run { float x0, z0, x1, z1; };
+  const Run runs[3] = {{-kX, -side * kZ, kX, -side * kZ}, {-kX, side * kZ, -kX, -side * kZ}, {kX, -side * kZ, kX, side * kZ}};
+  rex::graphics::ExternalLook wire = look_at(kFenceX + 0.5f, kFenceY + 0.5f, kFenceSize - 1.0f, kFenceSize - 1.0f);
+  wire.opacity[0] = 0.999f;   // blended, by the picture's alpha
+  wire.opacity[1] = 1;
+  scene.looks.push_back(wire);
+  const uint32_t wire_look = uint32_t(scene.looks.size() - 1);
+  rex::graphics::ExternalLook post = FxLook(VP, kAtlasW - 6.0f, kAtlasH - 6.0f, 4);   // the white patch
+  post.opacity[0] = 1;   // opaque
+  post.opacity[1] = 0;
+  post.tint[0] = 0.32f;
+  post.tint[1] = 0.33f;
+  post.tint[2] = 0.35f;
+  post.tint[3] = 1;
+  scene.looks.push_back(post);
+  const uint32_t post_look = uint32_t(scene.looks.size() - 1);
+  for (const Run& run : runs) {
+    const float dx = run.x1 - run.x0, dz = run.z1 - run.z0, len = std::sqrt(dx * dx + dz * dz);
+    const int panels = std::max(1, int(std::lround(len / kPanel)));
+    const float step[3] = {dx / panels, 0, dz / panels};
+    for (int i = 0; i < panels; ++i) {
+      for (int row = 0; row < 2; ++row) {
+        const float a[3] = {step[0] / 2, 0, step[2] / 2}, b[3] = {0, -kRow / 2, 0};
+        const float mid[3] = {run.x0 + step[0] * (i + 0.5f), kRow * (row + 0.5f), run.z0 + step[2] * (i + 0.5f)};
+        PutQuad(scene, wire_look, a, b, mid);
+      }
+    }
+    // the posts, at each panel's edge, and the top rail: facing the camera
+    for (int i = 0; i <= panels; ++i) {
+      const float at[3] = {run.x0 + step[0] * i, kHigh / 2, run.z0 + step[2] * i};
+      const float to_eye[3] = {eye[0] - at[0], 0, eye[2] - at[2]};
+      float across[3] = {up[1] * to_eye[2] - up[2] * to_eye[1], up[2] * to_eye[0] - up[0] * to_eye[2],
+                         up[0] * to_eye[1] - up[1] * to_eye[0]};
+      const float l = std::sqrt(across[0] * across[0] + across[2] * across[2]);
+      if (l < 1e-4f) continue;
+      for (float& c : across) c *= 0.18f / l;
+      const float b[3] = {0, -(kHigh + 0.4f) / 2, 0};
+      const float mid[3] = {at[0], (kHigh + 0.4f) / 2, at[2]};
+      PutQuad(scene, post_look, across, b, mid);
+    }
+    const float rail_a[3] = {dx / 2, 0, dz / 2}, rail_b[3] = {0, -0.12f, 0};
+    const float rail_mid[3] = {(run.x0 + run.x1) / 2, kHigh, (run.z0 + run.z1) / 2};
+    PutQuad(scene, post_look, rail_a, rail_b, rail_mid);
   }
 }
 
@@ -1351,6 +1512,14 @@ static void PassScene(const Seen& seen) {
   static const float kFlat[3][3] = {{0.55f, 0.38f, 0.28f}, {0.85f, 0.85f, 0.88f}, {0.15f, 0.15f, 0.17f}};
   static const float kJersey[2][3] = {{0.12f, 0.35f, 0.85f}, {0.9f, 0.9f, 0.92f}};
   auto scene = std::make_shared<rex::graphics::ExternalScene>();
+  // The street court first: drawn before the game's world in each screen tile (draw_hook)
+  if (NbaLiveStreetCourt()) {   // the camera: p_view = p R + t (row-vector), so the eye is -t R^T
+    float eye[3];
+    for (int k = 0; k < 3; ++k)
+      eye[k] = -(seen.V[12] * seen.V[k * 4] + seen.V[13] * seen.V[k * 4 + 1] + seen.V[14] * seen.V[k * 4 + 2]);
+    CourtScene(*scene, VP, eye);
+  }
+  scene->first_count = uint32_t(scene->items.size());
   for (int s = 0; s < seen.n; ++s) {
     const NbaLiveSkeleton& k = seen.skels[s];
     const int which = k.joints == 61 ? 1 : 0;
@@ -1381,7 +1550,7 @@ static void PassScene(const Seen& seen) {
   }
   {   // the shadows: with the players (after them: blended), before anything late
     const NbaLiveFx fx = NbaLiveRenderFx();
-    if (fx.shadows && fx.shadow_strength > 0) ShadowScene(*scene, VP, fx, scene->items.size());
+    if (fx.shadows && fx.shadow_strength > 0) ShadowScene(*scene, VP, fx, scene->first_count, scene->items.size());
   }
   // The show is late, after all the game's 3D world but its heads (draw_hook): the lasers just
   // before the heads (whose pictures cover the beams behind them), the smoke just after (fogging

@@ -48,9 +48,13 @@ struct NbaLiveFx {
   float shadow_spread = 1;        // how far apart the lights are, x
   // the court: the game's arena without its people (crowd, scorers, benches, cheerleaders, mascot)
   bool hide_crowd = false;
+  // a street court: the arena gone too (stands, boards, scoreboards), a wire fence and a backdrop
+  // (court.bin; with our players on: they're drawn in their pass)
+  bool street = false;
 };
 // For the draw hook (any thread): the court's settings, without the lock
 bool NbaLiveHideCrowd();
+bool NbaLiveStreetCourt();
 NbaLiveFx NbaLiveRenderFx();
 void NbaLiveRenderSetFx(const NbaLiveFx& fx);
 void NbaLiveRenderSettings(bool save);   // src/settings.cpp

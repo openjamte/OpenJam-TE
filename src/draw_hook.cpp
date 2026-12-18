@@ -214,11 +214,34 @@ Action Observe(const rex::graphics::GuestDrawInfo& d) {
   if (!g_drop_vs.empty() && g_drop_vs.count(uint32_t(d.vertex_shader_hash >> 32))) return Action::kDrop;
   // The arena's people - the crowd, the scorers, the benches, the cheerleaders, the mascot - in
   // five shaders (near and far ones; found by dropping each): gone for an empty arena
-  if (NbaLiveHideCrowd()) {
+  // (the street court only with our pass drawing: it puts in what the arena's dropping leaves)
+  const bool street = NbaLiveStreetCourt() && NbaLiveRenderPassMode() != 0;
+  if (street || NbaLiveHideCrowd()) {
     static constexpr uint32_t kCrowd[] = {0xE80F6600u, 0x0F4B4A24u, 0x9F7E7E83u, 0x88483995u, 0xA69F7C32u};
     const uint32_t vs = uint32_t(d.vertex_shader_hash >> 32);
     for (uint32_t h : kCrowd)
       if (vs == h) return Action::kDrop;
+  }
+  // The street court: the arena's shell (stands, seats, stairs, boards, scoreboards, signs) and
+  // the boards' LED digits gone too - the floor and the hoops stay
+  // Each screen tile starts with the floor: the court's scenery (the scene's first items: the
+  // backdrop, the fence) goes in just before it, under all the game draws there
+  static bool last_floor = false;
+  const bool floor = uint32_t(d.vertex_shader_hash >> 32) == 0x3EAAD5E3u;
+  const bool floor_start = floor && !last_floor;
+  last_floor = floor;
+  if (street) {
+    // the shell, the boards' LED digits and their frames, and in the floor's reflection (drawn
+    // into a texture of its own after the screen tiles) the shell, boards and crowd reflected
+    static constexpr uint32_t kArena[] = {
+        0xDD5D867Bu, 0xE9D65B84u, 0xA1D9C0A4u, 0xF9BC958Eu,                            // the world
+        0x8AE687B1u, 0x085EB870u, 0x9235E0CDu, 0x45B78A6Cu, 0xBD4433CFu, 0xFDE61BE2u,  // its reflection
+        0x501AF562u, 0x0C5F8723u,
+    };
+    const uint32_t vs = uint32_t(d.vertex_shader_hash >> 32);
+    for (uint32_t h : kArena)
+      if (vs == h) return Action::kDrop;
+    if (floor_start) return Action::kFirstBefore;
   }
   return Players(d);
 }

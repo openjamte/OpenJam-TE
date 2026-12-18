@@ -29,6 +29,9 @@ if (-not (Test-Path -LiteralPath (Join-Path $dest 'nbajam_ofe.toml')) -and
     (Test-Path -LiteralPath (Join-Path $Official 'nbajam_ofe.toml'))) {
     Copy-Item -LiteralPath (Join-Path $Official 'nbajam_ofe.toml') -Destination $dest
 }
+# The street court's pictures (tools/make_court_assets.ps1 makes them), if made.
+$court = Join-Path (Split-Path -Parent $PSScriptRoot) '.local\court.bin'
+if (Test-Path -LiteralPath $court) { Copy-Item -LiteralPath $court -Destination $dest -Force }
 foreach ($d in 'ui', 'metadata') {
     $src = Join-Path $Official $d
     if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $dest -Recurse -Force }
