@@ -149,7 +149,7 @@ index 14faebe..b907c12 100644
  
    // Invalidate textures in memexported memory and watch for changes.
 diff --git a/src/graphics/vulkan/external_draw.cpp b/src/graphics/vulkan/external_draw.cpp
-index 72e8891..95a9cfc 100644
+index 72e8891..cd4d37e 100644
 --- a/src/graphics/vulkan/external_draw.cpp
 +++ b/src/graphics/vulkan/external_draw.cpp
 @@ -1,7 +1,11 @@
@@ -167,7 +167,7 @@ index 72e8891..95a9cfc 100644
   */
  
  #include <cstring>
-@@ -21,49 +25,161 @@ namespace rex::graphics::vulkan {
+@@ -21,49 +25,163 @@ namespace rex::graphics::vulkan {
  
  namespace {
  
@@ -340,11 +340,13 @@ index 72e8891..95a9cfc 100644
 +  uint64_t scene_frame = UINT64_MAX;
 +  uint32_t scene_offset = 0, scene_matrices_at = 0;
 +  bool scene_uploaded = false;
++  // the players' depth test, for the late items (the guest's depth is reversed: nearer is more)
++  xenos::CompareFunction early_compare = xenos::CompareFunction::kGreaterEqual;
 +
    struct Texture {
      VkImage image = VK_NULL_HANDLE;
      VkDeviceMemory memory = VK_NULL_HANDLE;
-@@ -131,20 +247,30 @@ void VulkanCommandProcessor::ExternalDrawPrepare() {
+@@ -131,20 +249,30 @@ void VulkanCommandProcessor::ExternalDrawPrepare() {
      set_layout_info.bindingCount = 1;
      set_layout_info.pBindings = &binding;
      dfn.vkCreateDescriptorSetLayout(device, &set_layout_info, nullptr, &s.set_layout);
@@ -382,7 +384,7 @@ index 72e8891..95a9cfc 100644
      dfn.vkCreateDescriptorPool(device, &pool_info, nullptr, &s.descriptor_pool);
      VkSamplerCreateInfo sampler_info = {};
      sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-@@ -156,12 +282,31 @@ void VulkanCommandProcessor::ExternalDrawPrepare() {
+@@ -156,12 +284,31 @@ void VulkanCommandProcessor::ExternalDrawPrepare() {
      sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
      sampler_info.maxLod = 0.0f;
      dfn.vkCreateSampler(device, &sampler_info, nullptr, &s.sampler);
@@ -420,7 +422,7 @@ index 72e8891..95a9cfc 100644
        REXGPU_ERROR("External draw: could not create its objects");
        s.failed = true;
        return;
-@@ -171,6 +316,35 @@ void VulkanCommandProcessor::ExternalDrawPrepare() {
+@@ -171,6 +318,35 @@ void VulkanCommandProcessor::ExternalDrawPrepare() {
    ExternalDrawState& s = *external_draw_;
    if (s.failed) return;
  
@@ -456,7 +458,7 @@ index 72e8891..95a9cfc 100644
    // A new texture: upload it now, outside the render pass.
    std::shared_ptr<const ExternalTexture> source = GetExternalTexture();
    if (!source || source.get() == s.texture_source || !source->width || !source->height ||
-@@ -270,30 +444,77 @@ void VulkanCommandProcessor::ExternalDrawPrepare() {
+@@ -270,30 +446,86 @@ void VulkanCommandProcessor::ExternalDrawPrepare() {
  }
  
  void VulkanCommandProcessor::ExternalDraw(const draw_util::ViewportInfo& viewport_info,
@@ -525,16 +527,27 @@ index 72e8891..95a9cfc 100644
 +  // One pipeline per render target setup, depth test, and opaque or blended.
    const VulkanRenderTargetCache::RenderPassKey key =
        render_target_cache_->last_update_render_pass_key();
-   const bool depth_test = depth_control.z_enable;
-   const xenos::CompareFunction compare =
+-  const bool depth_test = depth_control.z_enable;
+-  const xenos::CompareFunction compare =
++  // The early items take the guest draw's depth test (the players'); the late ones are drawn at a
++  // draw that may have none (a full-screen pass), so they take the early ones' - tested against
++  // the scene, never written
++  bool depth_test = depth_control.z_enable;
++  xenos::CompareFunction compare =
        depth_test ? depth_control.zfunc : xenos::CompareFunction::kAlways;
-   const bool depth_write = depth_test && depth_control.z_write_enable;
+-  const bool depth_write = depth_test && depth_control.z_write_enable;
 -  const uint64_t pipeline_key = uint64_t(key.key) | (uint64_t(compare) << 32) |
 -                                (uint64_t(depth_write) << 36);
 -  VkPipeline pipeline = VK_NULL_HANDLE;
 -  if (auto it = s.pipelines.find(pipeline_key); it != s.pipelines.end()) {
 -    pipeline = it->second;
--  } else {
++  bool depth_write = depth_test && depth_control.z_write_enable;
++  if (!late) {
++    if (depth_test && compare != xenos::CompareFunction::kAlways) s.early_compare = compare;
+   } else {
++    compare = s.early_compare;
++    depth_write = false;
++  }
 +  // blend: 0 opaque, 1 blended over what's there, 2 added to it (glows)
 +  auto get_pipeline = [&](int blend_mode) -> VkPipeline {
 +    const bool blended = blend_mode != 0;
@@ -546,7 +559,7 @@ index 72e8891..95a9cfc 100644
      VkPipelineShaderStageCreateInfo stages[2] = {};
      stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
      stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-@@ -302,18 +523,20 @@ void VulkanCommandProcessor::ExternalDraw(const draw_util::ViewportInfo& viewpor
+@@ -302,18 +534,20 @@ void VulkanCommandProcessor::ExternalDraw(const draw_util::ViewportInfo& viewpor
      stages[1] = stages[0];
      stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
      stages[1].module = s.fragment_shader;
@@ -573,7 +586,7 @@ index 72e8891..95a9cfc 100644
      vertex_input.pVertexAttributeDescriptions = attributes;
      VkPipelineInputAssemblyStateCreateInfo input_assembly = {};
      input_assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-@@ -347,8 +570,9 @@ void VulkanCommandProcessor::ExternalDraw(const draw_util::ViewportInfo& viewpor
+@@ -347,8 +581,9 @@ void VulkanCommandProcessor::ExternalDraw(const draw_util::ViewportInfo& viewpor
      VkPipelineDepthStencilStateCreateInfo depth_stencil = {};
      depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
      depth_stencil.depthTestEnable = (key.depth_and_color_used & 1) ? VK_TRUE : VK_FALSE;
@@ -584,7 +597,7 @@ index 72e8891..95a9cfc 100644
      depth_stencil.depthCompareOp = kCompare[uint32_t(compare) & 7];
      VkPipelineColorBlendAttachmentState blend[xenos::kMaxColorRenderTargets] = {};
      uint32_t color_count = 0;
-@@ -364,8 +588,22 @@ void VulkanCommandProcessor::ExternalDraw(const draw_util::ViewportInfo& viewpor
+@@ -364,8 +599,22 @@ void VulkanCommandProcessor::ExternalDraw(const draw_util::ViewportInfo& viewpor
      }
      // Only the first render target is written.
      if (color_count) {
@@ -608,7 +621,7 @@ index 72e8891..95a9cfc 100644
      }
      VkPipelineColorBlendStateCreateInfo color_blend = {};
      color_blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-@@ -404,62 +642,65 @@ void VulkanCommandProcessor::ExternalDraw(const draw_util::ViewportInfo& viewpor
+@@ -404,62 +653,65 @@ void VulkanCommandProcessor::ExternalDraw(const draw_util::ViewportInfo& viewpor
      info.renderPass =
          use_dynamic_rendering ? VK_NULL_HANDLE : render_target_cache_->last_update_render_pass();
      info.basePipelineIndex = -1;
@@ -713,7 +726,7 @@ index 72e8891..95a9cfc 100644
    const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
    for (size_t i = 0; i < s.retired.size();) {
      ExternalDrawState::Texture& t = s.retired[i];
-@@ -471,6 +712,14 @@ void VulkanCommandProcessor::ExternalDrawReclaim(uint64_t frame_completed) {
+@@ -471,6 +723,14 @@ void VulkanCommandProcessor::ExternalDrawReclaim(uint64_t frame_completed) {
        ++i;
      }
    }
@@ -728,7 +741,7 @@ index 72e8891..95a9cfc 100644
    // The staging copy of the current texture is no longer needed once its upload is done.
    if (s.texture.staging != VK_NULL_HANDLE && s.texture.last_frame <= frame_completed) {
      const auto& dfn = vulkan_device->functions();
-@@ -494,14 +743,19 @@ void VulkanCommandProcessor::ExternalDrawShutdown() {
+@@ -494,14 +754,19 @@ void VulkanCommandProcessor::ExternalDrawShutdown() {
    ExternalDrawState::Texture& t = s.texture;
    DestroyTexture(vulkan_device, s.free_sets, t.image, t.memory, t.view, t.set,
                   t.staging, t.staging_memory);
