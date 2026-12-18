@@ -1570,7 +1570,7 @@ void NbaCameraUi() {
       NbaLiveRenderLight(light, &rim);
       bool set = ImGui::ColorEdit3("  Light colour", light, ImGuiColorEditFlags_NoInputs);
       ImGui::SameLine();
-      if (ImGui::SmallButton("Red")) { light[0] = 1; light[1] = 0.15f; light[2] = 0.1f; rim = 2.5f; set = true; }
+      if (ImGui::SmallButton("Red")) { light[0] = 1; light[1] = 0.25f; light[2] = 0.15f; rim = 1.6f; set = true; }
       ImGui::SameLine();
       if (ImGui::SmallButton("Game's")) { light[0] = light[1] = light[2] = 1; rim = 1; set = true; }
       set |= ImGui::SliderFloat("  Rim lights", &rim, 0.0f, 4.0f, "%.2f");

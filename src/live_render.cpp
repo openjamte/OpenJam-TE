@@ -655,10 +655,13 @@ void Dress() {
     if (!m.done) continue;
     const int x0 = m.slot * kMatcapStep;
     Blit(atlas, m.pic, x0, kMatcapRow, kMatcapSize, true);
-    for (int y = 0; y < kMatcapSize; ++y)   // in the light's colour
+    // The matcap is the main light, multiplied into the kit's colours: only a touch of the light's
+    // colour there (all of it turns everything not that colour dark), the rest is in the rim lights
+    constexpr float kMain = 0.2f;
+    for (int y = 0; y < kMatcapSize; ++y)
       for (int x = 0; x < kMatcapSize; ++x) {
         uint8_t* o = &atlas[(size_t(kMatcapRow + y) * kAtlasW + x0 + x) * 4];
-        for (int k = 0; k < 3; ++k) o[k] = uint8_t(std::lround(o[k] * g_light_baked[k]));
+        for (int k = 0; k < 3; ++k) o[k] = uint8_t(std::lround(o[k] * (1 - kMain + kMain * g_light_baked[k])));
       }
   }
   // NBAJAM_LIVE_ATLAS_DUMP=file.ppm: the atlas each time it's made (to look at)
