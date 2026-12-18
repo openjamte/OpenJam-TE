@@ -1,0 +1,681 @@
+diff --git a/include/rex/graphics/draw_observer.h b/include/rex/graphics/draw_observer.h
+index 4b8de05..007f822 100644
+--- a/include/rex/graphics/draw_observer.h
++++ b/include/rex/graphics/draw_observer.h
+@@ -32,28 +32,59 @@ using GuestDrawObserver = GuestDrawAction (*)(const GuestDrawInfo& draw);
+ void SetGuestDrawObserver(GuestDrawObserver observer);
+ GuestDrawObserver GetGuestDrawObserver();
+ 
+-// The external mesh: triangles in the guest's clip space (what a guest vertex shader writes
+-// to its position: the host's viewport transform is applied to them), textured from the
+-// external texture times the vertex colour.
+-struct ExternalVertex {
+-  float clip[4];
++// The external draw: a skinned model, posed and lit on the GPU, drawn in place of (or after) a
++// guest draw - into its render targets, with its viewport, scissor and depth test.
++//
++// The model (set once): vertices in their rest pose, each moved by up to four bones.
++struct ExternalSkinVertex {
++  float position[3];
++  float normal[3];
+   float uv[2];
+-  uint32_t colour;  // RGBA8, red in the low byte
++  uint8_t bone[4];  // into the item's matrices
++  float weight[4];
+ };
+-struct ExternalMesh {
+-  std::vector<ExternalVertex> vertices;
+-  std::vector<uint32_t> indices;
++struct ExternalModel {
++  std::vector<ExternalSkinVertex> vertices;
++  std::vector<uint32_t> indices;  // into vertices (absolute)
+ };
++// How one item looks, as 16-byte rows (the shader reads them as vec4s).
++struct ExternalLook {
++  float view_proj[4][4];     // world -> the guest's clip space: rows r of the row-vector matrix
++                             // (clip = [p 1] * M), i.e. the columns of the column-vector one
++  float normal_to_light[3][4];  // n' = n.x * [0] + n.y * [1] + n.z * [2]: the lights' space
++  float albedo_rect[4];      // the picture in the texture: uv' = xy + clamp(uv, 0, 1) * zw
++  float matcap_rect[4];      // the matcap in the texture: at (0.5 + 0.5 n'.x, 0.5 - 0.5 n'.y)
++  float light_dir[2][4];     // in n's space
++  float light_colour[2][4];
++  float tint[4];             // albedo = mix(albedo, tint.rgb, tint.a)
++  float opacity[4];          // x: 1 opaque, less: blended over what's there
++};
++static_assert(sizeof(ExternalLook) == 15 * 16, "ExternalLook is read as 15 vec4s");
++// Each frame: the bones' matrices (3x4, rows, out = M * [v 1]: rest pose -> world) and the
++// items - ranges of the model's indices, each with its bones and look.
++struct ExternalItem {
++  uint32_t first_index, index_count;
++  uint32_t first_matrix;  // bone b's matrix: matrices[first_matrix + b]
++  uint32_t look;          // looks[look]
++};
++struct ExternalScene {
++  std::vector<float> matrices;  // 12 floats each
++  std::vector<ExternalLook> looks;
++  std::vector<ExternalItem> items;  // opaque ones first; drawn in order
++};
++// The texture the looks' rects are in (pictures and matcaps).
+ struct ExternalTexture {
+   uint32_t width = 0, height = 0;
+   std::vector<uint8_t> rgba;  // width * height * 4
+ };
+-// Whether the running backend draws the external mesh (Vulkan does, once its context is up).
++// Whether the running backend draws it (Vulkan does, once its context is up).
+ void SetExternalDrawSupported(bool supported);
+ bool ExternalDrawSupported();
+ // The latest of each is drawn; set them from any thread.
+-void SetExternalMesh(std::shared_ptr<const ExternalMesh> mesh);
+-std::shared_ptr<const ExternalMesh> GetExternalMesh();
++void SetExternalModel(std::shared_ptr<const ExternalModel> model);
++std::shared_ptr<const ExternalModel> GetExternalModel();
++void SetExternalScene(std::shared_ptr<const ExternalScene> scene);
++std::shared_ptr<const ExternalScene> GetExternalScene();
+ void SetExternalTexture(std::shared_ptr<const ExternalTexture> texture);
+ std::shared_ptr<const ExternalTexture> GetExternalTexture();
+ 
+diff --git a/src/graphics/vulkan/external_draw.cpp b/src/graphics/vulkan/external_draw.cpp
+index 72e8891..859f7dc 100644
+--- a/src/graphics/vulkan/external_draw.cpp
++++ b/src/graphics/vulkan/external_draw.cpp
+@@ -1,7 +1,11 @@
+ /**
+- * The external mesh (rex/graphics/draw_observer.h): triangles given by the host in the guest's
+- * clip space, drawn in place of (or after) a guest draw - into its render targets, with its
+- * viewport, scissor and depth test, so they sort against the guest's scene in its depth buffer.
++ * The external draw (rex/graphics/draw_observer.h): a skinned model given by the host, posed and
++ * lit here, drawn in place of (or after) a guest draw - into its render targets, with its
++ * viewport, scissor and depth test, so it sorts against the guest's scene in its depth buffer.
++ *
++ * The model's vertices and indices sit in buffers of their own (made again when the model
++ * changes). Each frame's bone matrices and looks go into a ring of host-visible memory, a slot a
++ * frame, read by the shaders as a storage buffer (set 1, dynamic offset); the texture is set 0.
+  */
+ 
+ #include <cstring>
+@@ -21,49 +25,152 @@ namespace rex::graphics::vulkan {
+ 
+ namespace {
+ 
++// Push constants: the guest's NDC transform, and where this item's look and bones are in the
++// frame's data (in vec4s).
+ constexpr char kVertexShader[] = R"(#version 450
+ layout(push_constant) uniform XeExternalConstants {
+   vec4 ndc_scale;
+   vec4 ndc_offset;
++  uvec4 at;  // x: look, y: matrices
+ } xe_constants;
+-layout(location = 0) in vec4 xe_in_clip;
+-layout(location = 1) in vec2 xe_in_texcoord;
+-layout(location = 2) in vec4 xe_in_color;
+-layout(location = 0) out vec2 xe_out_texcoord;
+-layout(location = 1) out vec4 xe_out_color;
++layout(std430, set = 1, binding = 0) readonly buffer XeExternalData { vec4 v[]; } xe_data;
++layout(location = 0) in vec3 xe_in_position;
++layout(location = 1) in vec3 xe_in_normal;
++layout(location = 2) in vec2 xe_in_uv;
++layout(location = 3) in uvec4 xe_in_bone;
++layout(location = 4) in vec4 xe_in_weight;
++layout(location = 0) out vec2 xe_out_uv;
++layout(location = 1) out vec3 xe_out_normal;
+ void main() {
+-  xe_out_texcoord = xe_in_texcoord;
+-  xe_out_color = xe_in_color;
++  uint look = xe_constants.at.x, bones = xe_constants.at.y;
++  vec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0);
++  for (int i = 0; i < 4; ++i) {
++    float w = xe_in_weight[i];
++    uint b = bones + xe_in_bone[i] * 3u;
++    r0 += w * xe_data.v[b];
++    r1 += w * xe_data.v[b + 1u];
++    r2 += w * xe_data.v[b + 2u];
++  }
++  vec4 p = vec4(xe_in_position, 1.0);
++  vec3 world = vec3(dot(r0, p), dot(r1, p), dot(r2, p));
++  vec3 n = vec3(dot(r0.xyz, xe_in_normal), dot(r1.xyz, xe_in_normal), dot(r2.xyz, xe_in_normal));
++  mat4 view_proj = mat4(xe_data.v[look], xe_data.v[look + 1u], xe_data.v[look + 2u],
++                        xe_data.v[look + 3u]);
++  vec4 clip = view_proj * vec4(world, 1.0);
++  xe_out_normal = mat3(xe_data.v[look + 4u].xyz, xe_data.v[look + 5u].xyz,
++                       xe_data.v[look + 6u].xyz) * n;
++  xe_out_uv = xe_in_uv;
+   // What the translated guest vertex shaders do with their position.
+-  gl_Position = vec4(xe_in_clip.xyz * xe_constants.ndc_scale.xyz +
+-                         xe_constants.ndc_offset.xyz * xe_in_clip.w,
+-                     xe_in_clip.w);
++  gl_Position = vec4(clip.xyz * xe_constants.ndc_scale.xyz + xe_constants.ndc_offset.xyz * clip.w,
++                     clip.w);
+ }
+ )";
+ 
++// The game's player shaders' lighting: the albedo by the matcap's colour, plus two directional
++// lights by the matcap's alpha.
+ constexpr char kFragmentShader[] = R"(#version 450
++layout(push_constant) uniform XeExternalConstants {
++  vec4 ndc_scale;
++  vec4 ndc_offset;
++  uvec4 at;
++} xe_constants;
++layout(std430, set = 1, binding = 0) readonly buffer XeExternalData { vec4 v[]; } xe_data;
+ layout(set = 0, binding = 0) uniform sampler2D xe_texture;
+-layout(location = 0) in vec2 xe_in_texcoord;
+-layout(location = 1) in vec4 xe_in_color;
++layout(location = 0) in vec2 xe_in_uv;
++layout(location = 1) in vec3 xe_in_normal;
+ layout(location = 0) out vec4 xe_out_color;
+ void main() {
+-  xe_out_color = xe_in_color * texture(xe_texture, xe_in_texcoord);
++  uint look = xe_constants.at.x;
++  vec4 albedo_rect = xe_data.v[look + 7u];
++  vec4 matcap_rect = xe_data.v[look + 8u];
++  vec4 tint = xe_data.v[look + 13u];
++  vec3 albedo = texture(xe_texture, albedo_rect.xy + clamp(xe_in_uv, 0.0, 1.0) * albedo_rect.zw).rgb;
++  albedo = mix(albedo, tint.rgb, tint.a);
++  vec3 n = normalize(xe_in_normal);
++  vec4 matcap = texture(xe_texture, matcap_rect.xy + vec2(0.5 + 0.5 * n.x, 0.5 - 0.5 * n.y) * matcap_rect.zw);
++  vec3 direct = clamp(dot(n, xe_data.v[look + 9u].xyz), 0.0, 1.0) * xe_data.v[look + 11u].rgb +
++                clamp(dot(n, xe_data.v[look + 10u].xyz), 0.0, 1.0) * xe_data.v[look + 12u].rgb;
++  xe_out_color = vec4(albedo * matcap.rgb + direct * matcap.a, xe_data.v[look + 14u].x);
+ }
+ )";
+ 
++constexpr uint32_t kLookVec4s = sizeof(ExternalLook) / 16;
++constexpr uint32_t kDataSlots = 8;                   // frames (more than can be in flight)
++constexpr VkDeviceSize kDataSlotBytes = 1u << 20;   // a frame's matrices and looks
++constexpr uint32_t kPushBytes = 48;
++
++struct HostBuffer {
++  VkBuffer buffer = VK_NULL_HANDLE;
++  VkDeviceMemory memory = VK_NULL_HANDLE;
++  void* mapping = nullptr;
++  bool coherent = false;
++  VkDeviceSize size = 0;
++  uint64_t last_frame = 0;
++};
++
++bool MakeHostBuffer(const ui::vulkan::VulkanDevice* vulkan_device, VkDeviceSize size,
++                    VkBufferUsageFlags usage, HostBuffer& out) {
++  const auto& dfn = vulkan_device->functions();
++  uint32_t memory_type = UINT32_MAX;
++  VkDeviceSize memory_size = 0;
++  if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
++          vulkan_device, size, usage, ui::vulkan::util::MemoryPurpose::kUpload, out.buffer,
++          out.memory, &memory_type, &memory_size)) {
++    return false;
++  }
++  out.size = size;
++  out.coherent = (vulkan_device->memory_types().host_coherent & (uint32_t(1) << memory_type)) != 0;
++  if (dfn.vkMapMemory(vulkan_device->device(), out.memory, 0, VK_WHOLE_SIZE, 0, &out.mapping) !=
++      VK_SUCCESS) {
++    out.mapping = nullptr;
++    return false;
++  }
++  return true;
++}
++
++void Flush(const ui::vulkan::VulkanDevice* vulkan_device, const HostBuffer& b) {
++  if (b.coherent) return;
++  VkMappedMemoryRange range = {};
++  range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++  range.memory = b.memory;
++  range.size = VK_WHOLE_SIZE;
++  vulkan_device->functions().vkFlushMappedMemoryRanges(vulkan_device->device(), 1, &range);
++}
++
++void DestroyHostBuffer(const ui::vulkan::VulkanDevice* vulkan_device, HostBuffer& b) {
++  const auto& dfn = vulkan_device->functions();
++  const VkDevice device = vulkan_device->device();
++  if (b.mapping) dfn.vkUnmapMemory(device, b.memory);
++  b.mapping = nullptr;
++  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, b.buffer);
++  ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, b.memory);
++}
++
+ }  // namespace
+ 
+ struct VulkanCommandProcessor::ExternalDrawState {
+   bool failed = false;
+   VkShaderModule vertex_shader = VK_NULL_HANDLE;
+   VkShaderModule fragment_shader = VK_NULL_HANDLE;
+-  VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
++  VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;       // set 0: the texture
++  VkDescriptorSetLayout data_set_layout = VK_NULL_HANDLE;  // set 1: the frame's data
+   VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+   VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
+   VkSampler sampler = VK_NULL_HANDLE;
+-  std::unique_ptr<ui::vulkan::VulkanUploadBufferPool> buffer_pool;
+   std::unordered_map<uint64_t, VkPipeline> pipelines;
+ 
++  // The model
++  HostBuffer vertices, indices;
++  const ExternalModel* model_source = nullptr;
++  std::shared_ptr<const ExternalModel> model_held;
++  std::vector<HostBuffer> retired_buffers;
++
++  // The frames' data
++  HostBuffer data;
++  VkDescriptorSet data_set = VK_NULL_HANDLE;
++  uint64_t data_frame = UINT64_MAX;
++  VkDeviceSize data_used = 0;
++
+   struct Texture {
+     VkImage image = VK_NULL_HANDLE;
+     VkDeviceMemory memory = VK_NULL_HANDLE;
+@@ -131,20 +238,30 @@ void VulkanCommandProcessor::ExternalDrawPrepare() {
+     set_layout_info.bindingCount = 1;
+     set_layout_info.pBindings = &binding;
+     dfn.vkCreateDescriptorSetLayout(device, &set_layout_info, nullptr, &s.set_layout);
+-    VkPushConstantRange push_range = {VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(float) * 8};
++    VkDescriptorSetLayoutBinding data_binding = {};
++    data_binding.binding = 0;
++    data_binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
++    data_binding.descriptorCount = 1;
++    data_binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
++    set_layout_info.pBindings = &data_binding;
++    dfn.vkCreateDescriptorSetLayout(device, &set_layout_info, nullptr, &s.data_set_layout);
++    const VkDescriptorSetLayout set_layouts[2] = {s.set_layout, s.data_set_layout};
++    VkPushConstantRange push_range = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
++                                      kPushBytes};
+     VkPipelineLayoutCreateInfo layout_info = {};
+     layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+-    layout_info.setLayoutCount = 1;
+-    layout_info.pSetLayouts = &s.set_layout;
++    layout_info.setLayoutCount = 2;
++    layout_info.pSetLayouts = set_layouts;
+     layout_info.pushConstantRangeCount = 1;
+     layout_info.pPushConstantRanges = &push_range;
+     dfn.vkCreatePipelineLayout(device, &layout_info, nullptr, &s.pipeline_layout);
+-    VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8};
++    VkDescriptorPoolSize pool_sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8},
++                                          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1}};
+     VkDescriptorPoolCreateInfo pool_info = {};
+     pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+-    pool_info.maxSets = 8;
+-    pool_info.poolSizeCount = 1;
+-    pool_info.pPoolSizes = &pool_size;
++    pool_info.maxSets = 9;
++    pool_info.poolSizeCount = 2;
++    pool_info.pPoolSizes = pool_sizes;
+     dfn.vkCreateDescriptorPool(device, &pool_info, nullptr, &s.descriptor_pool);
+     VkSamplerCreateInfo sampler_info = {};
+     sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+@@ -156,12 +273,31 @@ void VulkanCommandProcessor::ExternalDrawPrepare() {
+     sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+     sampler_info.maxLod = 0.0f;
+     dfn.vkCreateSampler(device, &sampler_info, nullptr, &s.sampler);
+-    s.buffer_pool = std::make_unique<ui::vulkan::VulkanUploadBufferPool>(
+-        vulkan_device, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+-        size_t(4) << 20);
+-    if (s.vertex_shader == VK_NULL_HANDLE || s.fragment_shader == VK_NULL_HANDLE ||
+-        s.set_layout == VK_NULL_HANDLE || s.pipeline_layout == VK_NULL_HANDLE ||
+-        s.descriptor_pool == VK_NULL_HANDLE || s.sampler == VK_NULL_HANDLE) {
++    bool ok = s.vertex_shader != VK_NULL_HANDLE && s.fragment_shader != VK_NULL_HANDLE &&
++              s.set_layout != VK_NULL_HANDLE && s.data_set_layout != VK_NULL_HANDLE &&
++              s.pipeline_layout != VK_NULL_HANDLE && s.descriptor_pool != VK_NULL_HANDLE &&
++              s.sampler != VK_NULL_HANDLE;
++    ok = ok && MakeHostBuffer(vulkan_device, kDataSlotBytes * kDataSlots,
++                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, s.data);
++    if (ok) {
++      VkDescriptorSetAllocateInfo alloc_info = {};
++      alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
++      alloc_info.descriptorPool = s.descriptor_pool;
++      alloc_info.descriptorSetCount = 1;
++      alloc_info.pSetLayouts = &s.data_set_layout;
++      ok = dfn.vkAllocateDescriptorSets(device, &alloc_info, &s.data_set) == VK_SUCCESS;
++    }
++    if (ok) {
++      VkDescriptorBufferInfo buffer_info = {s.data.buffer, 0, kDataSlotBytes};
++      VkWriteDescriptorSet write = {};
++      write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++      write.dstSet = s.data_set;
++      write.descriptorCount = 1;
++      write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
++      write.pBufferInfo = &buffer_info;
++      dfn.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
++    }
++    if (!ok) {
+       REXGPU_ERROR("External draw: could not create its objects");
+       s.failed = true;
+       return;
+@@ -171,6 +307,35 @@ void VulkanCommandProcessor::ExternalDrawPrepare() {
+   ExternalDrawState& s = *external_draw_;
+   if (s.failed) return;
+ 
++  // A new model: its own buffers (the old ones go once the frames using them are done).
++  std::shared_ptr<const ExternalModel> model = GetExternalModel();
++  if (model && model.get() != s.model_source && !model->vertices.empty() &&
++      !model->indices.empty()) {
++    HostBuffer v, i;
++    const VkDeviceSize vb = model->vertices.size() * sizeof(ExternalSkinVertex);
++    const VkDeviceSize ib = model->indices.size() * sizeof(uint32_t);
++    if (MakeHostBuffer(vulkan_device, vb, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, v) &&
++        MakeHostBuffer(vulkan_device, ib, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, i)) {
++      std::memcpy(v.mapping, model->vertices.data(), size_t(vb));
++      std::memcpy(i.mapping, model->indices.data(), size_t(ib));
++      Flush(vulkan_device, v);
++      Flush(vulkan_device, i);
++      if (s.vertices.buffer != VK_NULL_HANDLE) s.retired_buffers.push_back(s.vertices);
++      if (s.indices.buffer != VK_NULL_HANDLE) s.retired_buffers.push_back(s.indices);
++      s.vertices = v;
++      s.indices = i;
++      s.vertices.last_frame = s.indices.last_frame = frame_current_;
++      REXGPU_INFO("External draw: model of {} vertices, {} triangles", model->vertices.size(),
++                  model->indices.size() / 3);
++    } else {
++      REXGPU_ERROR("External draw: no room for a model of {} vertices", model->vertices.size());
++      DestroyHostBuffer(vulkan_device, v);
++      DestroyHostBuffer(vulkan_device, i);
++    }
++    s.model_source = model.get();
++    s.model_held = std::move(model);
++  }
++
+   // A new texture: upload it now, outside the render pass.
+   std::shared_ptr<const ExternalTexture> source = GetExternalTexture();
+   if (!source || source.get() == s.texture_source || !source->width || !source->height ||
+@@ -273,27 +438,58 @@ void VulkanCommandProcessor::ExternalDraw(const draw_util::ViewportInfo& viewpor
+                                           reg::RB_DEPTHCONTROL depth_control) {
+   if (!external_draw_ || external_draw_->failed) return;
+   ExternalDrawState& s = *external_draw_;
+-  if (s.texture.set == VK_NULL_HANDLE) return;
+-  std::shared_ptr<const ExternalMesh> mesh = GetExternalMesh();
+-  if (!mesh || mesh->vertices.empty() || mesh->indices.empty()) return;
++  if (s.texture.set == VK_NULL_HANDLE || s.vertices.buffer == VK_NULL_HANDLE) return;
++  std::shared_ptr<const ExternalScene> scene = GetExternalScene();
++  if (!scene || scene->items.empty() || scene->looks.empty()) return;
++  const uint32_t vertex_count = uint32_t(s.model_held ? s.model_held->vertices.size() : 0);
++  const uint32_t index_total = uint32_t(s.model_held ? s.model_held->indices.size() : 0);
+ 
+   const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
+   const auto& dfn = vulkan_device->functions();
+   const VkDevice device = vulkan_device->device();
+ 
+-  // One pipeline per render target setup and depth test.
++  // The frame's data: its slot of the ring (a frame kDataSlots back is long done - the command
++  // processor keeps far fewer in flight), after what this frame put there already.
++  if (frame_current_ >= kDataSlots && frame_completed_ + kDataSlots <= frame_current_) {
++    return;  // (can't happen with the frames in flight bounded; don't overwrite in use)
++  }
++  if (s.data_frame != frame_current_) {
++    s.data_frame = frame_current_;
++    s.data_used = 0;
++  }
++  const VkDeviceSize look_bytes = scene->looks.size() * sizeof(ExternalLook);
++  const VkDeviceSize matrix_bytes = scene->matrices.size() * sizeof(float);
++  const VkDeviceSize need = (look_bytes + matrix_bytes + 255) & ~VkDeviceSize(255);
++  if (s.data_used + need > kDataSlotBytes) {
++    static bool warned = false;
++    if (!warned) {
++      warned = true;
++      REXGPU_WARN("External draw: {} bytes of bones and looks is too many for a frame", need);
++    }
++    return;
++  }
++  const VkDeviceSize slot = (frame_current_ % kDataSlots) * kDataSlotBytes;
++  const uint32_t dynamic_offset = uint32_t(slot + s.data_used);
++  uint8_t* out = static_cast<uint8_t*>(s.data.mapping) + dynamic_offset;
++  std::memcpy(out, scene->looks.data(), size_t(look_bytes));
++  std::memcpy(out + look_bytes, scene->matrices.data(), size_t(matrix_bytes));
++  s.data_used += need;
++  Flush(vulkan_device, s.data);
++  const uint32_t matrices_at = uint32_t(look_bytes / 16);  // in vec4s
++
++  // One pipeline per render target setup, depth test, and opaque or blended.
+   const VulkanRenderTargetCache::RenderPassKey key =
+       render_target_cache_->last_update_render_pass_key();
+   const bool depth_test = depth_control.z_enable;
+   const xenos::CompareFunction compare =
+       depth_test ? depth_control.zfunc : xenos::CompareFunction::kAlways;
+   const bool depth_write = depth_test && depth_control.z_write_enable;
+-  const uint64_t pipeline_key = uint64_t(key.key) | (uint64_t(compare) << 32) |
+-                                (uint64_t(depth_write) << 36);
+-  VkPipeline pipeline = VK_NULL_HANDLE;
+-  if (auto it = s.pipelines.find(pipeline_key); it != s.pipelines.end()) {
+-    pipeline = it->second;
+-  } else {
++  auto get_pipeline = [&](bool blended) -> VkPipeline {
++    const uint64_t pipeline_key = uint64_t(key.key) | (uint64_t(compare) << 32) |
++                                  (uint64_t(depth_write) << 36) | (uint64_t(blended) << 37);
++    if (auto it = s.pipelines.find(pipeline_key); it != s.pipelines.end()) {
++      return it->second;
++    }
+     VkPipelineShaderStageCreateInfo stages[2] = {};
+     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+@@ -302,18 +498,20 @@ void VulkanCommandProcessor::ExternalDraw(const draw_util::ViewportInfo& viewpor
+     stages[1] = stages[0];
+     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+     stages[1].module = s.fragment_shader;
+-    VkVertexInputBindingDescription vertex_binding = {0, sizeof(ExternalVertex),
++    VkVertexInputBindingDescription vertex_binding = {0, sizeof(ExternalSkinVertex),
+                                                       VK_VERTEX_INPUT_RATE_VERTEX};
+-    VkVertexInputAttributeDescription attributes[3] = {
+-        {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(ExternalVertex, clip)},
+-        {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(ExternalVertex, uv)},
+-        {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(ExternalVertex, colour)},
++    VkVertexInputAttributeDescription attributes[5] = {
++        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(ExternalSkinVertex, position)},
++        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(ExternalSkinVertex, normal)},
++        {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(ExternalSkinVertex, uv)},
++        {3, 0, VK_FORMAT_R8G8B8A8_UINT, offsetof(ExternalSkinVertex, bone)},
++        {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(ExternalSkinVertex, weight)},
+     };
+     VkPipelineVertexInputStateCreateInfo vertex_input = {};
+     vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+     vertex_input.vertexBindingDescriptionCount = 1;
+     vertex_input.pVertexBindingDescriptions = &vertex_binding;
+-    vertex_input.vertexAttributeDescriptionCount = 3;
++    vertex_input.vertexAttributeDescriptionCount = 5;
+     vertex_input.pVertexAttributeDescriptions = attributes;
+     VkPipelineInputAssemblyStateCreateInfo input_assembly = {};
+     input_assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+@@ -347,8 +545,9 @@ void VulkanCommandProcessor::ExternalDraw(const draw_util::ViewportInfo& viewpor
+     VkPipelineDepthStencilStateCreateInfo depth_stencil = {};
+     depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+     depth_stencil.depthTestEnable = (key.depth_and_color_used & 1) ? VK_TRUE : VK_FALSE;
++    // blended ones are tested but leave the depth alone
+     depth_stencil.depthWriteEnable =
+-        (key.depth_and_color_used & 1) && depth_write ? VK_TRUE : VK_FALSE;
++        (key.depth_and_color_used & 1) && depth_write && !blended ? VK_TRUE : VK_FALSE;
+     depth_stencil.depthCompareOp = kCompare[uint32_t(compare) & 7];
+     VkPipelineColorBlendAttachmentState blend[xenos::kMaxColorRenderTargets] = {};
+     uint32_t color_count = 0;
+@@ -365,7 +564,17 @@ void VulkanCommandProcessor::ExternalDraw(const draw_util::ViewportInfo& viewpor
+     // Only the first render target is written.
+     if (color_count) {
+       blend[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+-                                VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
++                                VK_COLOR_COMPONENT_B_BIT |
++                                (blended ? 0 : VK_COLOR_COMPONENT_A_BIT);
++      if (blended) {
++        blend[0].blendEnable = VK_TRUE;
++        blend[0].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
++        blend[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
++        blend[0].colorBlendOp = VK_BLEND_OP_ADD;
++        blend[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
++        blend[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
++        blend[0].alphaBlendOp = VK_BLEND_OP_ADD;
++      }
+     }
+     VkPipelineColorBlendStateCreateInfo color_blend = {};
+     color_blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+@@ -404,62 +613,63 @@ void VulkanCommandProcessor::ExternalDraw(const draw_util::ViewportInfo& viewpor
+     info.renderPass =
+         use_dynamic_rendering ? VK_NULL_HANDLE : render_target_cache_->last_update_render_pass();
+     info.basePipelineIndex = -1;
++    VkPipeline pipeline = VK_NULL_HANDLE;
+     if (dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) !=
+         VK_SUCCESS) {
+       pipeline = VK_NULL_HANDLE;
+     }
+     REXGPU_INFO(
+-        "External draw: pipeline for render pass key {:08X} (depth {}, compare {}, write {}) {}",
+-        key.key, (key.depth_and_color_used & 1) != 0, uint32_t(compare), depth_write,
++        "External draw: pipeline for render pass key {:08X} (depth {}, compare {}, write {}, "
++        "blended {}) {}",
++        key.key, (key.depth_and_color_used & 1) != 0, uint32_t(compare), depth_write, blended,
+         pipeline != VK_NULL_HANDLE ? "made" : "FAILED");
+     s.pipelines.emplace(pipeline_key, pipeline);
+-  }
+-  if (pipeline == VK_NULL_HANDLE) return;
+-
+-  // The vertices and indices, for this frame.
+-  const size_t vertex_bytes = mesh->vertices.size() * sizeof(ExternalVertex);
+-  const size_t index_bytes = mesh->indices.size() * sizeof(uint32_t);
+-  VkBuffer vertex_buffer, index_buffer;
+-  VkDeviceSize vertex_offset, index_offset;
+-  uint8_t* vertex_mapping = s.buffer_pool->Request(frame_current_, vertex_bytes, 16,
+-                                                   vertex_buffer, vertex_offset);
+-  uint8_t* index_mapping =
+-      vertex_mapping ? s.buffer_pool->Request(frame_current_, index_bytes, 16, index_buffer,
+-                                              index_offset)
+-                     : nullptr;
+-  if (!vertex_mapping || !index_mapping) {
+-    static bool warned = false;
+-    if (!warned) {
+-      warned = true;
+-      REXGPU_WARN("External draw: no room for {} + {} bytes", vertex_bytes, index_bytes);
++    return pipeline;
++  };
++
++  const VkDeviceSize zero = 0;
++  deferred_command_buffer_.CmdVkBindVertexBuffers(0, 1, &s.vertices.buffer, &zero);
++  deferred_command_buffer_.CmdVkBindIndexBuffer(s.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
++  int bound = -1;  // 0 opaque, 1 blended
++  for (const ExternalItem& item : scene->items) {
++    if (item.look >= scene->looks.size() || !item.index_count ||
++        uint64_t(item.first_index) + item.index_count > index_total || !vertex_count) {
++      continue;
+     }
+-    return;
++    const int blended = scene->looks[item.look].opacity[0] < 1.0f ? 1 : 0;
++    if (blended != bound) {
++      const VkPipeline pipeline = get_pipeline(blended != 0);
++      if (pipeline == VK_NULL_HANDLE) return;
++      BindExternalGraphicsPipeline(pipeline);
++      const VkDescriptorSet sets[2] = {s.texture.set, s.data_set};
++      deferred_command_buffer_.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS,
++                                                       s.pipeline_layout, 0, 2, sets, 1,
++                                                       &dynamic_offset);
++      bound = blended;
++    }
++    struct {
++      float ndc_scale[4], ndc_offset[4];
++      uint32_t at[4];
++    } constants = {{viewport_info.ndc_scale[0], viewport_info.ndc_scale[1],
++                    viewport_info.ndc_scale[2], 0.0f},
++                   {viewport_info.ndc_offset[0], viewport_info.ndc_offset[1],
++                    viewport_info.ndc_offset[2], 0.0f},
++                   {item.look * kLookVec4s, matrices_at + item.first_matrix * 3, 0, 0}};
++    static_assert(sizeof(constants) == kPushBytes);
++    deferred_command_buffer_.CmdVkPushConstants(
++        s.pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
++        kPushBytes, &constants);
++    deferred_command_buffer_.CmdVkDrawIndexed(item.index_count, 1, item.first_index, 0, 0);
+   }
+-  std::memcpy(vertex_mapping, mesh->vertices.data(), vertex_bytes);
+-  std::memcpy(index_mapping, mesh->indices.data(), index_bytes);
+-
+-  BindExternalGraphicsPipeline(pipeline);
+-  deferred_command_buffer_.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS,
+-                                                   s.pipeline_layout, 0, 1, &s.texture.set, 0,
+-                                                   nullptr);
+-  const float constants[8] = {viewport_info.ndc_scale[0],  viewport_info.ndc_scale[1],
+-                              viewport_info.ndc_scale[2],  0.0f,
+-                              viewport_info.ndc_offset[0], viewport_info.ndc_offset[1],
+-                              viewport_info.ndc_offset[2], 0.0f};
+-  deferred_command_buffer_.CmdVkPushConstants(s.pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
+-                                              sizeof(constants), constants);
+-  deferred_command_buffer_.CmdVkBindVertexBuffers(0, 1, &vertex_buffer, &vertex_offset);
+-  deferred_command_buffer_.CmdVkBindIndexBuffer(index_buffer, index_offset, VK_INDEX_TYPE_UINT32);
+-  deferred_command_buffer_.CmdVkDrawIndexed(uint32_t(mesh->indices.size()), 1, 0, 0, 0);
+   s.texture.last_frame = frame_current_;
+-  // The guest's next draw binds its own descriptor sets again.
++  s.vertices.last_frame = s.indices.last_frame = frame_current_;
++  // The guest's next draw binds its own descriptor sets and buffers again.
+   current_graphics_descriptor_sets_bound_up_to_date_ = 0;
+ }
+ 
+ void VulkanCommandProcessor::ExternalDrawReclaim(uint64_t frame_completed) {
+   if (!external_draw_) return;
+   ExternalDrawState& s = *external_draw_;
+-  if (s.buffer_pool) s.buffer_pool->Reclaim(frame_completed);
+   const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
+   for (size_t i = 0; i < s.retired.size();) {
+     ExternalDrawState::Texture& t = s.retired[i];
+@@ -471,6 +681,14 @@ void VulkanCommandProcessor::ExternalDrawReclaim(uint64_t frame_completed) {
+       ++i;
+     }
+   }
++  for (size_t i = 0; i < s.retired_buffers.size();) {
++    if (s.retired_buffers[i].last_frame <= frame_completed) {
++      DestroyHostBuffer(vulkan_device, s.retired_buffers[i]);
++      s.retired_buffers.erase(s.retired_buffers.begin() + i);
++    } else {
++      ++i;
++    }
++  }
+   // The staging copy of the current texture is no longer needed once its upload is done.
+   if (s.texture.staging != VK_NULL_HANDLE && s.texture.last_frame <= frame_completed) {
+     const auto& dfn = vulkan_device->functions();
+@@ -494,14 +712,19 @@ void VulkanCommandProcessor::ExternalDrawShutdown() {
+   ExternalDrawState::Texture& t = s.texture;
+   DestroyTexture(vulkan_device, s.free_sets, t.image, t.memory, t.view, t.set,
+                  t.staging, t.staging_memory);
++  for (HostBuffer& b : s.retired_buffers) DestroyHostBuffer(vulkan_device, b);
++  DestroyHostBuffer(vulkan_device, s.vertices);
++  DestroyHostBuffer(vulkan_device, s.indices);
++  DestroyHostBuffer(vulkan_device, s.data);
+   for (auto& [k, pipeline] : s.pipelines) {
+     if (pipeline != VK_NULL_HANDLE) dfn.vkDestroyPipeline(device, pipeline, nullptr);
+   }
+-  s.buffer_pool.reset();
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroySampler, device, s.sampler);
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device, s.descriptor_pool);
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device, s.pipeline_layout);
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device, s.set_layout);
++  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device,
++                                         s.data_set_layout);
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyShaderModule, device, s.vertex_shader);
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyShaderModule, device, s.fragment_shader);
+   delete external_draw_;
+diff --git a/src/system/gpu_plugin_loader.cpp b/src/system/gpu_plugin_loader.cpp
+index 2e8fec2..7a288f6 100644
+--- a/src/system/gpu_plugin_loader.cpp
++++ b/src/system/gpu_plugin_loader.cpp
+@@ -33,7 +33,8 @@ namespace rex::graphics {
+ namespace {
+ std::atomic<GuestDrawObserver> g_guest_draw_observer{nullptr};
+ std::mutex g_external_lock;
+-std::shared_ptr<const ExternalMesh> g_external_mesh;
++std::shared_ptr<const ExternalModel> g_external_model;
++std::shared_ptr<const ExternalScene> g_external_scene;
+ std::shared_ptr<const ExternalTexture> g_external_texture;
+ std::atomic<bool> g_external_supported{false};
+ }  // namespace
+@@ -41,13 +42,21 @@ void SetExternalDrawSupported(bool supported) { g_external_supported = supported
+ bool ExternalDrawSupported() { return g_external_supported.load(); }
+ void SetGuestDrawObserver(GuestDrawObserver observer) { g_guest_draw_observer = observer; }
+ GuestDrawObserver GetGuestDrawObserver() { return g_guest_draw_observer.load(); }
+-void SetExternalMesh(std::shared_ptr<const ExternalMesh> mesh) {
++void SetExternalModel(std::shared_ptr<const ExternalModel> model) {
+   std::lock_guard<std::mutex> lock(g_external_lock);
+-  g_external_mesh = std::move(mesh);
++  g_external_model = std::move(model);
+ }
+-std::shared_ptr<const ExternalMesh> GetExternalMesh() {
++std::shared_ptr<const ExternalModel> GetExternalModel() {
+   std::lock_guard<std::mutex> lock(g_external_lock);
+-  return g_external_mesh;
++  return g_external_model;
++}
++void SetExternalScene(std::shared_ptr<const ExternalScene> scene) {
++  std::lock_guard<std::mutex> lock(g_external_lock);
++  g_external_scene = std::move(scene);
++}
++std::shared_ptr<const ExternalScene> GetExternalScene() {
++  std::lock_guard<std::mutex> lock(g_external_lock);
++  return g_external_scene;
+ }
+ void SetExternalTexture(std::shared_ptr<const ExternalTexture> texture) {
+   std::lock_guard<std::mutex> lock(g_external_lock);

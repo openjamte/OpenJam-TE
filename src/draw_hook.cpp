@@ -69,32 +69,32 @@ constexpr uint64_t kPlayerShaders[] = {
 };
 bool g_last_was_player = false;
 
-// Lettering: a jersey draw's, until the body draw after it says whose it is
-std::mutex g_letter_lock;
-std::map<uint32_t, NbaJerseyLettering> g_letterings;   // by body texture
-NbaJerseyLettering g_letter_pending;
-bool g_letter_waiting = false;
+// A player's draws: gathered jersey, body, shoes in turn, kept by his body texture
+std::mutex g_seen_lock;
+std::map<uint32_t, NbaPlayerDraws> g_player_draws;   // by body texture
+NbaPlayerDraws g_pending;
+int g_pending_next = 0;   // the part expected next
 
-void Letters(const rex::graphics::GuestDrawInfo& d) {
+void Gather(const rex::graphics::GuestDrawInfo& d, int part) {
+  if (part != g_pending_next) {   // out of turn: start again at a jersey
+    g_pending_next = 0;
+    if (part != 0) return;
+  }
   const uint32_t* r = d.registers;
-  if (d.vertex_shader_hash == kPlayerShaders[0]) {
-    NbaJerseyLettering& l = g_letter_pending;
-    std::memcpy(l.name_fetch, r + 0x4800 + 3 * 6, sizeof(l.name_fetch));
-    std::memcpy(l.number_fetch, r + 0x4800 + 4 * 6, sizeof(l.number_fetch));
-    // pixel shader constants are c256 on in the register file
-    std::memcpy(l.c195, r + 0x4000 + (256 + 195) * 4, 16);
-    std::memcpy(l.c196, r + 0x4000 + (256 + 196) * 4, 16);
-    std::memcpy(l.c197, r + 0x4000 + (256 + 197) * 4, 16);
-    std::memcpy(l.c198, r + 0x4000 + (256 + 198) * 4, 16);
-    l.arched = (r[0x4904] & 2) != 0;
-    g_letter_waiting = (l.name_fetch[0] & 3) == 2 && (l.number_fetch[0] & 3) == 2;
-  } else if (d.vertex_shader_hash == kPlayerShaders[1] && g_letter_waiting) {
-    g_letter_waiting = false;
-    g_letter_pending.body_texture = r[0x4800 + 1 * 6 + 1] & 0x1FFFF000u;
-    std::lock_guard<std::mutex> g(g_letter_lock);
-    g_letterings[g_letter_pending.body_texture] = g_letter_pending;
-  } else {
-    g_letter_waiting = false;
+  NbaPlayerPartDraw& p = g_pending.part[part];
+  p.seen = true;
+  // vertex constants c0.., pixel constants c256.. in the register file
+  std::memcpy(p.vs, r + 0x4000 + 192 * 4, sizeof(p.vs));
+  std::memcpy(p.ps, r + 0x4000 + (256 + 192) * 4, sizeof(p.ps));
+  std::memcpy(p.ps255, r + 0x4000 + (256 + 255) * 4, sizeof(p.ps255));
+  p.ps_bools = r[0x4904];
+  std::memcpy(p.fetch, r + 0x4800, sizeof(p.fetch));
+  if (part == 1) g_pending.body_texture = r[0x4800 + 1 * 6 + 1] & 0x1FFFF000u;
+  g_pending_next = part + 1;
+  if (part == 2) {
+    g_pending_next = 0;
+    std::lock_guard<std::mutex> g(g_seen_lock);
+    g_player_draws[g_pending.body_texture] = g_pending;
   }
 }
 
@@ -102,8 +102,11 @@ using Action = rex::graphics::GuestDrawAction;
 
 Action Players(const rex::graphics::GuestDrawInfo& d) {
   bool player = false;
-  for (uint64_t vs : kPlayerShaders) player |= d.vertex_shader_hash == vs;
-  if (player) Letters(d);
+  for (int i = 0; i < 3; ++i)
+    if (d.vertex_shader_hash == kPlayerShaders[i]) {
+      player = true;
+      Gather(d, i);
+    }
   const bool first = player && !g_last_was_player;
   g_last_was_player = player;
   if (!player) return Action::kKeep;
@@ -187,10 +190,10 @@ Action Observe(const rex::graphics::GuestDrawInfo& d) {
 
 }  // namespace
 
-std::vector<NbaJerseyLettering> NbaJerseyLetterings() {
-  std::lock_guard<std::mutex> g(g_letter_lock);
-  std::vector<NbaJerseyLettering> out;
-  for (const auto& [k, l] : g_letterings) out.push_back(l);
+std::vector<NbaPlayerDraws> NbaPlayerDrawsSeen() {
+  std::lock_guard<std::mutex> g(g_seen_lock);
+  std::vector<NbaPlayerDraws> out;
+  for (const auto& [k, l] : g_player_draws) out.push_back(l);
   return out;
 }
 

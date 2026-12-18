@@ -189,10 +189,13 @@ float Clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 //
 // Each player's own kit: the match team's jersey, his shoes, and his skin tone (from his face
 // photo; the body texture is a mask the game tints). The pictures come out of ge_player_big.ast
-// (player_swap reads and decodes them) into one atlas, so all players stay one sorted draw:
-// a 512 x 1024 column per player - jersey on top, shoes under it - and a white patch for skin.
-constexpr int kAtlasW = 2048, kAtlasH = 1024, kDressed = 4;
-constexpr float kWhiteU = 2044.0f / kAtlasW, kWhiteV = 1020.0f / kAtlasH;   // (2040-2047, 1016-1023)
+// (player_swap reads and decodes them) into one atlas: a 512-wide column per player - his
+// jersey (y 0), his body tinted as the game tints it (y 512; in the pass), his shoes (y 1024,
+// 256 square) - then a row of the game's matcaps (y 1536; in the pass), and a white patch for
+// skin in the corner.
+constexpr int kAtlasW = 2048, kAtlasH = 2048, kDressed = 4;
+constexpr int kJerseyY = 0, kBodyY = 512, kShoesY = 1024;
+constexpr float kWhiteU = (kAtlasW - 4.0f) / kAtlasW, kWhiteV = (kAtlasH - 4.0f) / kAtlasH;
 
 rex::ui::ImmediateDrawer* g_drawer = nullptr;
 std::unique_ptr<rex::ui::ImmediateTexture> g_atlas;
@@ -217,7 +220,15 @@ struct Dressed {
   enum { kLook, kAsked, kLettered, kNoLetters } letters = kLook;
   int letter_tries = 0;
   uint64_t letter_at = 0;
-  NbaJerseyLettering lettering;
+  NbaPlayerPartDraw lettering;   // his jersey draw (its name/number textures and placement)
+  // his draws (draw_hook.h), found by his body texture's address
+  uint32_t body_texture = 0;
+  uint64_t body_looked = 0;
+  // the game's tints, baked into his pictures: the body mask's three colours (body pixel shader
+  // c199..c201, saturated) and the shoes' (lerp to picture * c198 by c197.x)
+  float body_tint[3][3] = {};
+  float shoe_tint[4] = {};
+  bool tints = false;
   std::vector<uint8_t> name_raw, number_raw;   // as read, until both are in
   Pic name, number;
   std::vector<uint8_t> jersey;                 // his jersey's 512 x 512 square, lettered
@@ -292,20 +303,21 @@ void Sample(const Pic& p, float u, float v, float out[4]) {
 // the two numbers (tf4): (uv - c197.xy) * c197.zw and (uv - c198.xy) * c198.zw, added together
 // and laid over the jersey's colour by their alpha.
 void Lettered(const Dressed& d, float u, float v, float out[4]) {
-  const NbaJerseyLettering& l = d.lettering;
+  const NbaPlayerPartDraw& l = d.lettering;
+  const float *c195 = l.Ps(195), *c196 = l.Ps(196), *c197 = l.Ps(197), *c198 = l.Ps(198);
   float a[4], b[4], c[4];
-  Sample(d.number, (u - l.c197[0]) * l.c197[2], (v - l.c197[1]) * l.c197[3], a);
-  Sample(d.number, (u - l.c198[0]) * l.c198[2], (v - l.c198[1]) * l.c198[3], b);
+  Sample(d.number, (u - c197[0]) * c197[2], (v - c197[1]) * c197[3], a);
+  Sample(d.number, (u - c198[0]) * c198[2], (v - c198[1]) * c198[3], b);
   float nu, nv;
-  if (!l.arched) {
-    nu = (1 - l.c195[0] - u) * l.c195[2];
-    nv = (1 - l.c195[1] - v) * l.c195[3];
+  if (!(l.ps_bools & 2)) {   // b129: arched
+    nu = (1 - c195[0] - u) * c195[2];
+    nv = (1 - c195[1] - v) * c195[3];
   } else {
-    const float du = u - l.c196[0], dv = v - l.c196[1];
+    const float du = u - c196[0], dv = v - c196[1];
     const float angle = std::atan2(du, std::fabs(dv));   // from the v axis, signed by du
     const float radius = std::sqrt(du * du + dv * dv) * (dv < 0 ? -1.0f : 1.0f);
-    nu = 1 - ((l.c196[0] - l.c195[2]) + angle * std::fabs(l.c195[1] - l.c196[1])) / (l.c195[0] - l.c195[2]);
-    nv = 1 - (radius + (l.c196[1] - l.c195[3])) / (l.c195[1] - l.c195[3]);
+    nu = 1 - ((c196[0] - c195[2]) + angle * std::fabs(c195[1] - c196[1])) / (c195[0] - c195[2]);
+    nv = 1 - (radius + (c196[1] - c195[3])) / (c195[1] - c195[3]);
   }
   Sample(d.name, nu, nv, c);
   for (int k = 0; k < 4; ++k) out[k] = a[k] + b[k] + c[k];
@@ -331,23 +343,109 @@ void Letter(Dressed& d, const std::vector<uint8_t>& atlas, int x0, int y0) {
     }
 }
 
+// The game's draws this frame (draw_hook.h), by body texture - taken once a Dress()
+std::map<uint32_t, NbaPlayerDraws> g_draws;
+
+const NbaPlayerDraws* DrawsOf(const Dressed& d) {
+  if (!d.body_texture) return nullptr;
+  auto it = g_draws.find(d.body_texture);
+  return it != g_draws.end() ? &it->second : nullptr;
+}
+
+// Whose draws are his: the ones with his body texture (asked of player_swap now and then); and
+// the tints the game gives his pictures, when they change
+void MatchDraws(Dressed& d, uint64_t now) {
+  if (!d.have) return;
+  if (!d.body_texture && now - d.body_looked > 500) {
+    d.body_looked = now;
+    for (const auto& [at, draws] : g_draws)
+      if (NbaPlayerSwapBodyAt(d.who, at)) {
+        d.body_texture = at;
+        REXLOG_INFO("live render: {}'s draws have body texture {:08X}", d.who, at);
+        break;
+      }
+  }
+  const NbaPlayerDraws* draws = DrawsOf(d);
+  if (!draws || !draws->part[1].seen || !draws->part[2].seen) return;
+  float body[3][3], shoe[4];
+  for (int c = 0; c < 3; ++c)
+    for (int k = 0; k < 3; ++k) body[c][k] = std::clamp(draws->part[1].Ps(199 + c)[k], 0.0f, 1.0f);
+  for (int k = 0; k < 3; ++k) shoe[k] = draws->part[2].Ps(198)[k];
+  shoe[3] = draws->part[2].Ps(197)[0];
+  if (!d.tints || std::memcmp(body, d.body_tint, sizeof(body)) != 0 || std::memcmp(shoe, d.shoe_tint, sizeof(shoe)) != 0) {
+    std::memcpy(d.body_tint, body, sizeof(body));
+    std::memcpy(d.shoe_tint, shoe, sizeof(shoe));
+    if (!d.tints) {
+      REXLOG_INFO("live render: {}'s body tints {:.2f} {:.2f} {:.2f} / {:.2f} {:.2f} {:.2f} / {:.2f} {:.2f} {:.2f}", d.who,
+                  body[0][0], body[0][1], body[0][2], body[1][0], body[1][1], body[1][2], body[2][0], body[2][1], body[2][2]);
+      const NbaPlayerPartDraw& b = draws->part[1];
+      auto v = [](const float* f) { return fmt::format("{:.3f} {:.3f} {:.3f} {:.3f}", f[0], f[1], f[2], f[3]); };
+      REXLOG_INFO("live render: body draw: normal c200 {} c201 {} c202 {}; lights c197 {} c198 {}; colours c193 {} "
+                  "c194 {}; c255 {}; flash c195 {} c196 {}",
+                  v(b.Vs(200)), v(b.Vs(201)), v(b.Vs(202)), v(b.Ps(197)), v(b.Ps(198)), v(b.Ps(193)), v(b.Ps(194)),
+                  v(b.ps255), v(b.Ps(195)), v(b.Ps(196)));
+    }
+    d.tints = true;
+    g_atlas_dirty = true;
+  }
+}
+
+// The matcaps (each part's tf2: a lit sphere by the normal in the lights' space), read once
+// from the GPU and kept in the atlas's matcap row, by address
+struct Matcap {
+  int slot = -1;
+  bool asked = false, done = false;
+  Pic pic;
+};
+std::map<uint32_t, Matcap> g_matcaps;
+constexpr int kMatcapRow = 1536, kMatcapStep = 128, kMatcapSize = 64, kMatcaps = 8;
+
+void MatcapStep() {
+  for (const auto& [at, draws] : g_draws)
+    for (const NbaPlayerPartDraw& p : draws.part) {
+      if (!p.seen) continue;
+      const FetchInfo f = Fetch(p.fetch[2]);
+      if (!f.ok || f.w != kMatcapSize || f.h != kMatcapSize) continue;
+      Matcap& m = g_matcaps[f.at];
+      if (m.slot < 0) m.slot = std::min<int>(int(g_matcaps.size()) - 1, kMatcaps - 1);
+      if (!m.asked) {
+        m.asked = true;
+        rex::graphics::RequestGpuMemoryRead(f.at, f.bytes);
+      } else if (!m.done) {
+        std::vector<uint8_t> raw;
+        if (rex::graphics::TakeGpuMemoryRead(f.at, &raw)) {
+          m.done = Untile(raw, f, &m.pic);
+          if (!m.done) m.asked = false;   // blank: again
+          else {
+            g_atlas_dirty = true;
+            REXLOG_INFO("live render: matcap {:08X} read (slot {})", f.at, m.slot);
+          }
+        }
+      }
+    }
+}
+int MatcapSlot(const NbaPlayerPartDraw& p) {
+  auto it = g_matcaps.find(Fetch(p.fetch[2]).at);
+  return it != g_matcaps.end() && it->second.done ? it->second.slot : -1;
+}
+
 // Finds his lettering, asks for its textures, and takes them when read (a step a call)
 void LetterStep(Dressed& d, uint64_t now) {
   if (!d.have || !InPass() || d.letters == Dressed::kLettered || d.letters == Dressed::kNoLetters) return;
   if (d.letters == Dressed::kLook) {
     if (now - d.letter_at < 500) return;
     d.letter_at = now;
-    for (const NbaJerseyLettering& l : NbaJerseyLetterings()) {
-      if (!NbaPlayerSwapBodyAt(d.who, l.body_texture)) continue;
-      const FetchInfo n = Fetch(l.name_fetch), m = Fetch(l.number_fetch);
-      if (!n.ok || !m.ok) break;
-      d.lettering = l;
-      d.name_raw.clear();
-      d.number_raw.clear();
-      rex::graphics::RequestGpuMemoryRead(n.at, n.bytes);
-      rex::graphics::RequestGpuMemoryRead(m.at, m.bytes);
-      d.letters = Dressed::kAsked;
-      return;
+    if (const NbaPlayerDraws* draws = DrawsOf(d); draws && draws->part[0].seen) {
+      const FetchInfo n = Fetch(draws->part[0].fetch[3]), m = Fetch(draws->part[0].fetch[4]);
+      if (n.ok && m.ok) {
+        d.lettering = draws->part[0];
+        d.name_raw.clear();
+        d.number_raw.clear();
+        rex::graphics::RequestGpuMemoryRead(n.at, n.bytes);
+        rex::graphics::RequestGpuMemoryRead(m.at, m.bytes);
+        d.letters = Dressed::kAsked;
+        return;
+      }
     }
     if (++d.letter_tries > 60) {
       d.letters = Dressed::kNoLetters;
@@ -355,7 +453,7 @@ void LetterStep(Dressed& d, uint64_t now) {
     }
     return;
   }
-  const FetchInfo n = Fetch(d.lettering.name_fetch), m = Fetch(d.lettering.number_fetch);
+  const FetchInfo n = Fetch(d.lettering.fetch[3]), m = Fetch(d.lettering.fetch[4]);
   if (d.name_raw.empty()) rex::graphics::TakeGpuMemoryRead(n.at, &d.name_raw);
   if (d.number_raw.empty()) rex::graphics::TakeGpuMemoryRead(m.at, &d.number_raw);
   if (d.name_raw.empty() || d.number_raw.empty()) {
@@ -374,7 +472,7 @@ void LetterStep(Dressed& d, uint64_t now) {
   d.jersey.clear();
   g_atlas_dirty = true;
   REXLOG_INFO("live render: {}'s name ({}x{}{}) and number ({}x{}) read, {} name", d.who, n.w, n.h,
-              name_ok ? "" : ", blank", m.w, m.h, d.lettering.arched ? "arched" : "straight");
+              name_ok ? "" : ", blank", m.w, m.h, (d.lettering.ps_bools & 2) ? "arched" : "straight");
 }
 
 // The face photo's skin: the median of its front cell's (column 2 of 4, top row) skin-ish pixels
@@ -398,14 +496,43 @@ bool SkinTone(const Pic& face, float out[3]) {
   return true;
 }
 
-// A picture into the atlas's (x, y, size x size) square, resampled nearest
-void Blit(std::vector<uint8_t>& atlas, const Pic& p, int x0, int y0, int size) {
+// A picture into the atlas's (x, y, size x size) square, resampled nearest; opaque unless
+// keep_alpha (the matcaps: theirs is the lights' mask)
+void Blit(std::vector<uint8_t>& atlas, const Pic& p, int x0, int y0, int size, bool keep_alpha = false) {
   if (p.rgba.empty()) return;
   for (int y = 0; y < size; ++y)
     for (int x = 0; x < size; ++x) {
       const int sx = x * p.w / size, sy = y * p.h / size;
       uint8_t* o = &atlas[(size_t(y0 + y) * kAtlasW + x0 + x) * 4];
       std::memcpy(o, &p.rgba[(size_t(sy) * p.w + sx) * 4], 4);
+      if (!keep_alpha) o[3] = 255;
+    }
+}
+
+// A picture into the atlas as the game's shaders colour it (before lighting), resampled nearest:
+// the body - a mask: lerp(T.rgb, T.r C0 + T.g C1 + T.b C2, T.a), C = the three tints (body pixel
+// shader 9C0D8EA6); the shoes - lerp(T, T * c198, c197.x) (1BD7C786). Untinted until known.
+void BlitTinted(std::vector<uint8_t>& atlas, const Pic& p, int x0, int y0, int size, const Dressed& d, bool body) {
+  if (p.rgba.empty()) return;
+  for (int y = 0; y < size; ++y)
+    for (int x = 0; x < size; ++x) {
+      const int sx = x * p.w / size, sy = y * p.h / size;
+      const uint8_t* s = &p.rgba[(size_t(sy) * p.w + sx) * 4];
+      float t[4];
+      for (int k = 0; k < 4; ++k) t[k] = s[k] / 255.0f;
+      float out[3] = {t[0], t[1], t[2]};
+      if (d.tints) {
+        for (int k = 0; k < 3; ++k) {
+          if (body) {
+            const float tinted = t[0] * d.body_tint[0][k] + t[1] * d.body_tint[1][k] + t[2] * d.body_tint[2][k];
+            out[k] = t[k] + (tinted - t[k]) * t[3];
+          } else {
+            out[k] = t[k] + (t[k] * d.shoe_tint[k] - t[k]) * d.shoe_tint[3];
+          }
+        }
+      }
+      uint8_t* o = &atlas[(size_t(y0 + y) * kAtlasW + x0 + x) * 4];
+      for (int k = 0; k < 3; ++k) o[k] = uint8_t(std::lround(Clamp01(out[k]) * 255));
       o[3] = 255;
     }
 }
@@ -415,6 +542,10 @@ void Blit(std::vector<uint8_t>& atlas, const Pic& p, int x0, int y0, int size) {
 void Dress() {
   static uint64_t looked = 0;
   const uint64_t now = NbaNowMs();
+  if (InPass()) {
+    g_draws.clear();
+    for (NbaPlayerDraws& d : NbaPlayerDrawsSeen()) g_draws[d.body_texture] = std::move(d);
+  }
   if (now - looked > 500) {
     looked = now;
     const auto players = NbaCameraPlayerList();
@@ -451,7 +582,7 @@ void Dress() {
   }
   for (Dressed& d : g_dressed) {
     if (!d.have) continue;
-    for (const std::string* name : {&d.kit.jersey, &d.kit.shoes, &d.kit.face}) {
+    for (const std::string* name : {&d.kit.jersey, &d.kit.shoes, &d.kit.face, &d.kit.body}) {
       if (name->empty() || g_pics.count(*name)) continue;
       Pic p;
       p.rgba = NbaPlayerSwapPicture(*name, &p.w, &p.h);
@@ -471,7 +602,11 @@ void Dress() {
         REXLOG_INFO("live render: {}'s skin {:.2f} {:.2f} {:.2f}", d.who, d.skin[0], d.skin[1], d.skin[2]);
     }
   }
-  for (Dressed& d : g_dressed) LetterStep(d, now);
+  if (InPass()) {
+    for (Dressed& d : g_dressed) MatchDraws(d, now);
+    for (Dressed& d : g_dressed) LetterStep(d, now);
+    MatcapStep();
+  }
   static bool first = true;   // in the pass, the white patch is needed before any kit
   if (InPass() && first) { first = false; g_atlas_dirty = true; }
   if (!g_atlas_dirty || (!g_drawer && !InPass())) return;
@@ -482,17 +617,21 @@ void Dress() {
   for (int i = 0; i < kDressed; ++i) {
     Dressed& d = g_dressed[i];
     if (!d.have) continue;
-    auto jersey = g_pics.find(d.kit.jersey), shoes = g_pics.find(d.kit.shoes);
+    auto jersey = g_pics.find(d.kit.jersey), shoes = g_pics.find(d.kit.shoes), body = g_pics.find(d.kit.body);
     if (jersey != g_pics.end()) {
-      Blit(atlas, jersey->second, i * 512, 0, 512);
+      Blit(atlas, jersey->second, i * 512, kJerseyY, 512);
       if (d.letters == Dressed::kLettered && !jersey->second.rgba.empty()) {
-        if (d.jersey.empty()) Letter(d, atlas, i * 512, 0);
+        if (d.jersey.empty()) Letter(d, atlas, i * 512, kJerseyY);
         for (int y = 0; y < 512; ++y)
-          std::memcpy(&atlas[(size_t(y) * kAtlasW + i * 512) * 4], &d.jersey[size_t(y) * 512 * 4], 512 * 4);
+          std::memcpy(&atlas[(size_t(kJerseyY + y) * kAtlasW + i * 512) * 4], &d.jersey[size_t(y) * 512 * 4], 512 * 4);
       }
     }
-    if (shoes != g_pics.end()) Blit(atlas, shoes->second, i * 512, 512, 256);
+    // the shoes, and in the pass the body, as the game's pixel shaders tint them
+    if (shoes != g_pics.end()) BlitTinted(atlas, shoes->second, i * 512, kShoesY, 256, d, false);
+    if (InPass() && body != g_pics.end()) BlitTinted(atlas, body->second, i * 512, kBodyY, 512, d, true);
   }
+  for (const auto& [at, m] : g_matcaps)
+    if (m.done) Blit(atlas, m.pic, m.slot * kMatcapStep, kMatcapRow, kMatcapSize, true);
   // NBAJAM_LIVE_ATLAS_DUMP=file.ppm: the atlas each time it's made (to look at)
   static const std::string dump = NbaEnv("NBAJAM_LIVE_ATLAS_DUMP");
   if (!dump.empty())
@@ -544,7 +683,7 @@ int NbaLiveRenderPassMode() {
 }
 
 static void MeshOff() {
-  if (g_mesh_live.exchange(false)) rex::graphics::SetExternalMesh(nullptr);
+  if (g_mesh_live.exchange(false)) rex::graphics::SetExternalScene(nullptr);
 }
 void NbaLiveRenderHideGame(bool hide) { g_hide_game = hide; }
 bool NbaLiveRenderHidesGame() { return g_hide_game; }
@@ -621,7 +760,7 @@ void NbaLiveRenderDraw() {
   static const bool none = NbaEnvOn("NBAJAM_LIVE_RENDER_NONE");
   if (none) {
     if (InPass()) {
-      rex::graphics::SetExternalMesh(std::make_shared<rex::graphics::ExternalMesh>());
+      rex::graphics::SetExternalScene(std::make_shared<rex::graphics::ExternalScene>());
       g_mesh_live = true;
     }
     return;
@@ -630,9 +769,161 @@ void NbaLiveRenderDraw() {
   DrawPoses(Back(delay.empty() ? kDelay : std::atoi(delay.c_str())), 0);
 }
 
+// ---- in the game's pass: posed and lit on the GPU (rex/graphics/draw_observer.h)
+
+struct ModelPart {
+  uint32_t first_index = 0, index_count = 0;
+};
+std::vector<ModelPart> g_model_parts;   // as g_parts
+
+// The rest-pose model, every part of every build, to the backend once
+static void SendModel() {
+  auto model = std::make_shared<rex::graphics::ExternalModel>();
+  g_model_parts.clear();
+  for (const Part& part : g_parts) {
+    const uint32_t base = uint32_t(model->vertices.size());
+    ModelPart mp;
+    mp.first_index = uint32_t(model->indices.size());
+    mp.index_count = uint32_t(part.tris.size());
+    for (const Vertex& v : part.verts) {
+      rex::graphics::ExternalSkinVertex o;
+      std::memcpy(o.position, v.pos, sizeof(o.position));
+      std::memcpy(o.normal, v.nrm, sizeof(o.normal));
+      std::memcpy(o.uv, v.uv, sizeof(o.uv));
+      std::memcpy(o.bone, v.bone, sizeof(o.bone));
+      std::memcpy(o.weight, v.w, sizeof(o.weight));
+      model->vertices.push_back(o);
+    }
+    for (uint16_t t : part.tris) model->indices.push_back(base + t);
+    g_model_parts.push_back(mp);
+  }
+  REXLOG_INFO("live render: model of {} vertices to the backend", model->vertices.size());
+  rex::graphics::SetExternalModel(std::move(model));
+}
+
+// A part's look: the game's lighting for that part (its draw's constants - his own, else any
+// player's), his picture in the atlas, else a flat colour
+static void FillLook(rex::graphics::ExternalLook& look, const float VP[16], const float V[16], int role, int dressed,
+                     const NbaPlayerDraws* own, const NbaPlayerDraws* any, const float flat[3]) {
+  for (int r = 0; r < 4; ++r)
+    for (int c = 0; c < 4; ++c) look.view_proj[r][c] = VP[r * 4 + c];
+  const int which = role == 1 ? 0 : role == 0 ? 1 : 2;   // jersey, body, shoes draws
+  const NbaPlayerPartDraw* pd = own && own->part[which].seen ? &own->part[which]
+                                : any && any->part[which].seen ? &any->part[which] : nullptr;
+  // The game's bone matrices are in view space (its c200..c202 are the identity, its matcaps a
+  // view-space lit sphere with a rim mask in the alpha): ours are in world space, so the normal is
+  // turned by the view first (row-vector: n_view = n * V), then by c200..c202
+  for (int i = 0; i < 3; ++i)
+    for (int k = 0; k < 3; ++k) {
+      float sum = 0;
+      for (int j = 0; j < 3; ++j) sum += V[i * 4 + j] * (pd ? pd->Vs(200 + j)[k] : (j == k ? 1.0f : 0.0f));
+      look.normal_to_light[i][k] = sum;
+    }
+  // the picture
+  bool pictured = false;
+  if (dressed >= 0) {
+    const Dressed& d = g_dressed[dressed];
+    const int y = role == 1 ? kJerseyY : role == 0 ? kBodyY : kShoesY, size = role == 2 ? 256 : 512;
+    const std::string& name = role == 1 ? d.kit.jersey : role == 0 ? d.kit.body : d.kit.shoes;
+    auto it = g_pics.find(name);
+    pictured = it != g_pics.end() && !it->second.rgba.empty() && (role != 0 || d.tints);
+    if (pictured) {
+      look.albedo_rect[0] = (dressed * 512 + 0.5f) / kAtlasW;
+      look.albedo_rect[1] = (y + 0.5f) / kAtlasH;
+      look.albedo_rect[2] = (size - 1.0f) / kAtlasW;
+      look.albedo_rect[3] = (size - 1.0f) / kAtlasH;
+    }
+  }
+  if (!pictured) {
+    look.albedo_rect[0] = kWhiteU;
+    look.albedo_rect[1] = kWhiteV;
+    for (int k = 0; k < 3; ++k) look.tint[k] = flat[k];
+    look.tint[3] = 1;
+  }
+  // the matcap and lights (none known: the matcap is the white patch, no lights - flat)
+  const int slot = pd ? MatcapSlot(*pd) : -1;
+  if (slot >= 0) {
+    look.matcap_rect[0] = (slot * kMatcapStep + 0.5f) / kAtlasW;
+    look.matcap_rect[1] = (kMatcapRow + 0.5f) / kAtlasH;
+    look.matcap_rect[2] = (kMatcapSize - 1.0f) / kAtlasW;
+    look.matcap_rect[3] = (kMatcapSize - 1.0f) / kAtlasH;
+  } else {
+    look.matcap_rect[0] = kWhiteU;
+    look.matcap_rect[1] = kWhiteV;
+  }
+  if (pd) {
+    static const int kLights[3][2] = {{201, 202}, {197, 198}, {199, 200}};
+    for (int l = 0; l < 2; ++l) {
+      std::memcpy(look.light_dir[l], pd->Ps(kLights[which][l]), 16);
+      std::memcpy(look.light_colour[l], pd->Ps(193 + l), 16);
+    }
+    // the flash: towards c200 by c199.x (jersey), c196 by c195.x (body, shoes); his own only
+    if (pictured && own && own->part[which].seen) {
+      const NbaPlayerPartDraw& o = own->part[which];
+      const float* colour = o.Ps(which == 0 ? 200 : 196);
+      for (int k = 0; k < 3; ++k) look.tint[k] = colour[k];
+      look.tint[3] = std::clamp(o.Ps(which == 0 ? 199 : 195)[0], 0.0f, 1.0f);
+    }
+  }
+  look.opacity[0] = 1;
+}
+
+static void PassScene(const Seen& seen) {
+  if (g_model_parts.size() != g_parts.size()) SendModel();
+  float VP[16];   // row-vector: clip = [p 1] V P
+  for (int r = 0; r < 4; ++r)
+    for (int c = 0; c < 4; ++c)
+      VP[r * 4 + c] = seen.V[r * 4] * seen.P[c] + seen.V[r * 4 + 1] * seen.P[4 + c] + seen.V[r * 4 + 2] * seen.P[8 + c] +
+                      seen.V[r * 4 + 3] * seen.P[12 + c];
+  const NbaPlayerDraws* any = g_draws.empty() ? nullptr : &g_draws.begin()->second;
+  static const float kFlat[3][3] = {{0.55f, 0.38f, 0.28f}, {0.85f, 0.85f, 0.88f}, {0.15f, 0.15f, 0.17f}};
+  static const float kJersey[2][3] = {{0.12f, 0.35f, 0.85f}, {0.9f, 0.9f, 0.92f}};
+  auto scene = std::make_shared<rex::graphics::ExternalScene>();
+  for (int s = 0; s < seen.n; ++s) {
+    const NbaLiveSkeleton& k = seen.skels[s];
+    const int which = k.joints == 61 ? 1 : 0;
+    const int dressed = DressedAt(k.skeleton);
+    const NbaPlayerDraws* own = dressed >= 0 ? DrawsOf(g_dressed[dressed]) : nullptr;
+    Mat jm[61];
+    for (int j = 0; j < k.joints; ++j) jm[j] = JointMatrix(k, j);
+    int build = dressed >= 0 ? BuildOf(g_dressed[dressed].kit.build) : 0;
+    if (!g_have_build[build]) build = 0;
+    for (size_t pi = 0; pi < g_parts.size(); ++pi) {
+      const Part& part = g_parts[pi];
+      if (part.build != build || part.role > 2) continue;
+      const uint32_t first_matrix = uint32_t(scene->matrices.size() / 12);
+      for (const Bone& b : part.bones) {
+        const int j = b.joint[which];
+        const Mat m = Mul(j >= 0 && j < k.joints ? jm[j] : jm[0], b.inv);
+        scene->matrices.insert(scene->matrices.end(), &m.m[0][0], &m.m[0][0] + 12);
+      }
+      float flat[3];
+      std::memcpy(flat, part.role == 1 ? kJersey[s & 1] : kFlat[part.role], sizeof(flat));
+      if (part.role == 0 && dressed >= 0) std::memcpy(flat, g_dressed[dressed].skin, sizeof(flat));
+      rex::graphics::ExternalLook look{};
+      FillLook(look, VP, seen.V, int(part.role), dressed, own, any, flat);
+      scene->looks.push_back(look);
+      scene->items.push_back({g_model_parts[pi].first_index, g_model_parts[pi].index_count, first_matrix,
+                              uint32_t(scene->looks.size() - 1)});
+    }
+  }
+  rex::graphics::SetExternalScene(std::move(scene));
+  g_mesh_live = true;
+  static uint64_t logged = 0;
+  if (NbaNowMs() - logged > 5000) {
+    logged = NbaNowMs();
+    REXLOG_INFO("live render: {} skeletons to the game's pass (posed on the GPU; {} with their draws' lighting)",
+                seen.n, g_draws.size());
+  }
+}
+
 // The players as one draw saw them; tint (not 0): one flat colour instead
 static void DrawPoses(const Seen& seen, ImU32 tint) {
   if (!seen.ok || !seen.n) return;
+  if (InPass() && !tint) {
+    PassScene(seen);
+    return;
+  }
   const float* V = seen.V;
   const float* P = seen.P;
   const NbaLiveSkeleton* skels = seen.skels;
@@ -654,9 +945,6 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
   g_tris.clear();
   // textured from the atlas when it's there (vertex colours multiply it), else flat colours
   const bool textured = Textured();
-  const bool in_pass = InPass() && !tint;
-  static std::vector<uint32_t> all;   // in the pass: every triangle, the depth buffer sorts them
-  all.clear();
   const ImVec2 white = textured ? ImVec2(kWhiteU, kWhiteV) : ImGui::GetFontTexUvWhitePixel();
   for (int s = 0; s < n; ++s) {
     const NbaLiveSkeleton& k = skels[s];
@@ -684,7 +972,7 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
       if (pictured) {
         for (float& a : albedo) a = 0.8f;
         u0 = dressed * 512.0f / kAtlasW;
-        v0 = part.role == 1 ? 0.0f : 512.0f / kAtlasH;
+        v0 = float(part.role == 1 ? kJerseyY : kShoesY) / kAtlasH;
         us = (part.role == 1 ? 512.0f : 256.0f);
       } else if (dressed >= 0 && part.role == 0) {
         std::memcpy(albedo, g_dressed[dressed].skin, sizeof(albedo));
@@ -738,10 +1026,6 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
         o.colour = tint ? tint : IM_COL32(int(rgb[0] * 255), int(rgb[1] * 255), int(rgb[2] * 255), alpha);
         g_out.push_back(o);
       }
-      if (in_pass) {
-        for (uint16_t t : part.tris) all.push_back(first + t);
-        continue;
-      }
       for (size_t t = 0; t + 2 < part.tris.size(); t += 3) {
         const uint32_t a = first + part.tris[t], b = first + part.tris[t + 1], c = first + part.tris[t + 2];
         const Out &A = g_out[a], &B = g_out[b], &C = g_out[c];
@@ -753,26 +1037,6 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
         g_tris.push_back({a, b, c, A.depth + B.depth + C.depth});
       }
     }
-  }
-  if (in_pass) {
-    auto mesh = std::make_shared<rex::graphics::ExternalMesh>();
-    mesh->vertices.resize(g_out.size());
-    for (size_t i = 0; i < g_out.size(); ++i) {
-      rex::graphics::ExternalVertex& v = mesh->vertices[i];
-      std::memcpy(v.clip, g_out[i].clip, sizeof(v.clip));
-      v.uv[0] = g_out[i].uv.x;
-      v.uv[1] = g_out[i].uv.y;
-      v.colour = g_out[i].colour;   // IM_COL32: red in the low byte, as the backend reads it
-    }
-    mesh->indices = all;
-    rex::graphics::SetExternalMesh(std::move(mesh));
-    g_mesh_live = true;
-    static uint64_t logged = 0;
-    if (NbaNowMs() - logged > 5000) {
-      logged = NbaNowMs();
-      REXLOG_INFO("live render: {} skeletons, {} triangles to the game's pass", n, all.size() / 3);
-    }
-    return;
   }
   std::sort(g_tris.begin(), g_tris.end(), [](const Tri& x, const Tri& y) { return x.depth > y.depth; });
   // Every vertex once, the sorted triangles as indices into them. ImGui's indices are 16-bit and
