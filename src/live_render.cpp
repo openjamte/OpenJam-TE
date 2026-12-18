@@ -1850,8 +1850,21 @@ static void PassScene(const Seen& seen) {
   const NbaLiveFx fx_now = NbaLiveRenderFx();
   if (fx_now.trails) TrailScene(*scene, VP, seen.V, seen, fx_now);
   const size_t players_begin = scene->items.size();
+  // the pose one update newer than the shown one (where the game put him, if it moved him
+  // somewhere else at once: an inbound after a basket - shown from the old place for an update,
+  // in the game's white fade-in flash, away from his head)
+  const ptrdiff_t ring_at = &seen - g_seen;
+  const Seen* newer = ring_at >= 0 && ring_at < kSeen && ring_at != g_seen_at ? &g_seen[(ring_at + 1) % kSeen] : nullptr;
+  if (newer && !newer->ok) newer = nullptr;   // (none yet)
   for (int s = 0; s < seen.n; ++s) {
-    const NbaLiveSkeleton& k = seen.skels[s];
+    const NbaLiveSkeleton* kp = &seen.skels[s];
+    for (int i = 0; newer && i < newer->n; ++i) {
+      const NbaLiveSkeleton& nk = newer->skels[i];
+      if (nk.skeleton != kp->skeleton || nk.joints != kp->joints) continue;
+      const float dx = nk.p[0][0] - kp->p[0][0], dz = nk.p[0][2] - kp->p[0][2];
+      if (dx * dx + dz * dz > 6.0f * 6.0f) kp = &nk;   // moved, not run: take where he is
+    }
+    const NbaLiveSkeleton& k = *kp;
     const int which = k.joints == 61 ? 1 : 0;
     const int dressed = DressedAt(k.skeleton);
     const NbaPlayerDraws* own = dressed >= 0 ? DrawsOf(g_dressed[dressed]) : nullptr;
