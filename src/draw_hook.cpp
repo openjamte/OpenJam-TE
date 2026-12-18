@@ -69,6 +69,14 @@ constexpr uint64_t kPlayerShaders[] = {
 };
 bool g_last_was_player = false;
 
+// The heads. The game draws its 3D world in three screen tiles (4x MSAA in EDRAM), each: the
+// arena (boards, crowd, hoops), the players, then their heads - pictures: the four heads are
+// drawn once a frame into a texture beforehand (in a pass of their own), and put in each tile as
+// a quad facing the camera - then a full-screen pass, and the tile's resolve. Our smoke and lasers
+// go in at the first draw after the heads' quads, in each tile (GuestDrawAction::kLateBefore).
+constexpr uint64_t kHeadShaders[] = {0x1C208A353DD8EE66ull};
+bool g_last_was_head = false;
+
 // A player's draws: gathered jersey, body, shoes in turn, kept by his body texture
 std::mutex g_seen_lock;
 std::map<uint32_t, NbaPlayerDraws> g_player_draws;   // by body texture
@@ -109,6 +117,11 @@ Action Players(const rex::graphics::GuestDrawInfo& d) {
     }
   const bool first = player && !g_last_was_player;
   g_last_was_player = player;
+  bool head = false;
+  for (uint64_t h : kHeadShaders) head |= d.vertex_shader_hash == h;
+  const bool after_heads = !head && g_last_was_head;
+  g_last_was_head = head;
+  if (after_heads && NbaLiveRenderPassMode() != 0) return Action::kLateBefore;
   if (!player) return Action::kKeep;
   // Ours go in at the first of the players' draws, all of them at once (the depth buffer sorts
   // them), with that draw's targets and depth test
@@ -131,9 +144,13 @@ Action Observe(const rex::graphics::GuestDrawInfo& d) {
       if (g_follow && d.index_count == g_follow && g_follow_left < 0) g_follow_left = g_follow_count;
       if (g_follow_left > 0) {
         --g_follow_left;
-        REXLOG_INFO("draw seq: vs {:016X} ps {:016X} indices {:6} prim {:2} at {:08X} vf0 {:08X}", d.vertex_shader_hash,
-                    d.pixel_shader_hash, d.index_count, d.primitive_type, d.index_base,
-                    d.registers[0x4800] & ~3u);
+        // and where it draws: RB_SURFACE_INFO, RB_COLOR_INFO, RB_DEPTH_INFO, PA_SC_WINDOW_OFFSET,
+        // RB_DEPTHCONTROL, RB_BLENDCONTROL0
+        const uint32_t* r = d.registers;
+        REXLOG_INFO("draw seq: vs {:016X} ps {:016X} indices {:6} prim {:2} at {:08X} vf0 {:08X} surf {:08X} col {:08X} "
+                    "dep {:08X} off {:08X} dc {:08X} bl {:08X}",
+                    d.vertex_shader_hash, d.pixel_shader_hash, d.index_count, d.primitive_type, d.index_base,
+                    r[0x4800] & ~3u, r[0x2000], r[0x2001], r[0x2002], r[0x2080], r[0x2200], r[0x2201]);
         // NBAJAM_DRAW_TEXTURES=1: and the textures bound (fetch constants of type 2)
         static const bool textures = NbaEnvOn("NBAJAM_DRAW_TEXTURES");
         // and the pixel shader's c192..c200 (pixel constants are c256+ in the register file) and

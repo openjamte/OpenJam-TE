@@ -1306,6 +1306,9 @@ static void PassScene(const Seen& seen) {
                               uint32_t(scene->looks.size() - 1)});
     }
   }
+  // The show is late: drawn once, after the heads (draw_hook), not with the players - those go in
+  // each of the game's screen tiles, and the heads, the boards' glow and more after them
+  scene->late_from = uint32_t(scene->items.size());
   {   // the show: the smoke (blended far to near), then the lasers (added, any order)
     const NbaLiveFx fx = NbaLiveRenderFx();
     static uint64_t last = 0;
