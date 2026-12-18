@@ -926,6 +926,10 @@ NbaLiveFx NbaLiveRenderFx() {
       fx.trail_when = trails[0] == 'j' ? 1 : trails[0] == 'a' ? 2 : 0;
     }
     if (NbaEnv("NBAJAM_LIVE_FIRE") == "0") fx.fire_look = false;
+    // NBAJAM_LIVE_PARTICLES=0 (none), r (confetti falling all the time)
+    const std::string particles = NbaEnv("NBAJAM_LIVE_PARTICLES");
+    if (particles == "0") fx.particles = false;
+    if (particles == "r") fx.confetti = 2;
     NbaLiveRenderSetFx(fx);
     return true;
   }();
@@ -971,6 +975,8 @@ void NbaLiveRenderSetFx(const NbaLiveFx& in) {
   fx.trail_gap = std::clamp(fx.trail_gap, 1, 3);
   fx.trail_strength = std::clamp(fx.trail_strength, 0.0f, 3.0f);
   for (float& c : fx.trail_colour) c = std::clamp(c, 0.0f, 1.0f);
+  fx.particle_amount = std::clamp(fx.particle_amount, 0.0f, 3.0f);
+  fx.confetti = std::clamp(fx.confetti, 0, 2);
   std::lock_guard<std::mutex> g(g_fx_lock);
   g_fx = fx;
 }
@@ -1017,6 +1023,10 @@ void NbaLiveRenderSettings(bool save) {
   NbaSettingF(save, "live_render.trail_strength", fx.trail_strength);
   rgb("live_render.trail_colour", fx.trail_colour);
   NbaSettingB(save, "live_render.fire_look", fx.fire_look);
+  NbaSettingB(save, "live_render.particles", fx.particles);
+  NbaSettingF(save, "live_render.particle_amount", fx.particle_amount);
+  NbaSettingI(save, "live_render.confetti", fx.confetti);
+  NbaSettingB(save, "live_render.dust", fx.dust);
   if (!save) NbaLiveRenderSetFx(fx);
 }
 
@@ -1060,6 +1070,16 @@ void NbaLiveRenderFxPanel() {
   if (ImGui::IsItemHovered())
     ImGui::SetTooltip("A player on fire (the game's, or EFFECTS' shoe fire / fire trails) glows at his\n"
                       "edges and trails afterimages: orange, blue for team fire");
+  set |= ImGui::Checkbox("Particles", &fx.particles);
+  if (ImGui::IsItemHovered())
+    ImGui::SetTooltip("Embers and sparks off a player on fire, sparks and confetti at a dunk,\n"
+                      "dust where the dunker lands");
+  if (fx.particles && ImGui::TreeNode("Particles##particles")) {
+    set |= ImGui::SliderFloat("Amount##particles", &fx.particle_amount, 0.0f, 3.0f, "%.2f");
+    set |= ImGui::Combo("Confetti", &fx.confetti, "Off\0At dunks\0Falling all the time\0");
+    set |= ImGui::Checkbox("Dust at landings", &fx.dust);
+    ImGui::TreePop();
+  }
   set |= ImGui::Checkbox("Smoke on the court", &fx.smoke);
   if (fx.smoke && ImGui::TreeNode("Smoke")) {
     set |= ImGui::SliderFloat("Thickness", &fx.smoke_thick, 0.5f, 10.0f, "%.1f");
@@ -1177,6 +1197,8 @@ struct ModelPart {
 };
 std::vector<ModelPart> g_model_parts;   // as g_parts
 uint32_t g_quad_first = 0;              // a unit quad in the floor's plane, after them (smoke)
+constexpr size_t kBatch = 256;          // quads to a batch (bone indices are bytes)
+uint32_t g_batch_first = 0;             // kBatch unit quads, quad i on bone i (particles)
 
 // The rest-pose model, every part of every build, to the backend once
 static void SendModel() {
@@ -1214,6 +1236,26 @@ static void SendModel() {
     }
     g_quad_first = uint32_t(model->indices.size());
     for (uint32_t t : {0u, 1u, 2u, 0u, 2u, 3u}) model->indices.push_back(base + t);
+  }
+  {   // the batch: the same quad kBatch times, each on its own bone - an item draws that many
+    // particles, each placed by its own matrix
+    g_batch_first = uint32_t(model->indices.size());
+    static const float kCorner[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    for (size_t q = 0; q < kBatch; ++q) {
+      const uint32_t base = uint32_t(model->vertices.size());
+      for (const auto& c : kCorner) {
+        rex::graphics::ExternalSkinVertex o{};
+        o.position[0] = c[0];
+        o.position[2] = c[1];
+        o.normal[1] = 1;
+        o.uv[0] = (c[0] + 1) / 2;
+        o.uv[1] = (c[1] + 1) / 2;
+        o.bone[0] = uint8_t(q);
+        o.weight[0] = 1;
+        model->vertices.push_back(o);
+      }
+      for (uint32_t t : {0u, 1u, 2u, 0u, 2u, 3u}) model->indices.push_back(base + t);
+    }
   }
   REXLOG_INFO("live render: model of {} vertices to the backend", model->vertices.size());
   rex::graphics::SetExternalModel(std::move(model));
@@ -1869,6 +1911,369 @@ static void TrailScene(rex::graphics::ExternalScene& scene, const float VP[16], 
   }
 }
 
+// ---- particles: a pool simulated here, drawn as batches of quads (g_batch_first: 256 to an
+// item, each on its own matrix), one look per colour step
+//   embers  - off a player on fire: rising, swirling, white-hot to dark red (blue: team fire)
+//   sparks  - streaks along their motion, falling and bouncing: off a burning player's feet, and
+//             a burst at the rim when a player dunks
+//   confetti - paper tumbling down after a dunk (or all the time), lit by how it faces
+//   dust    - a ring of puffs spreading from where the dunker lands
+enum PKind : uint8_t { kEmber, kSpark, kConfetti, kDust };
+struct Particle {
+  float p[3], v[3];
+  float age = 0, life = 1, size = 0.2f;
+  PKind kind = kEmber;
+  uint8_t colour = 0;    // embers/sparks: 0 fire, 1 team fire; confetti: which of its colours
+  float seed = 0;        // swirl and flutter phase
+  float axis[3] = {0, 1, 0}, turn = 0, spin = 0;   // confetti's tumbling
+};
+std::vector<Particle> g_particles;
+constexpr size_t kMaxParticles = 4096;
+
+static float Rand01() {   // xorshift: no need for more
+  static uint32_t s = 0x9E3779B9u;
+  s ^= s << 13;
+  s ^= s >> 17;
+  s ^= s << 5;
+  return float(s >> 8) / 16777216.0f;
+}
+static float RandIn(float lo, float hi) { return lo + (hi - lo) * Rand01(); }
+
+static Particle& Emit(PKind kind) {
+  if (g_particles.size() >= kMaxParticles) g_particles.erase(g_particles.begin());   // (the oldest)
+  g_particles.emplace_back();
+  Particle& q = g_particles.back();
+  q.kind = kind;
+  q.seed = RandIn(0, 6.2832f);
+  return q;
+}
+
+static void BurstSparks(const float at[3], int n, uint8_t colour, float speed) {
+  for (int i = 0; i < n; ++i) {
+    Particle& q = Emit(kSpark);
+    std::memcpy(q.p, at, sizeof(q.p));
+    const float a = RandIn(0, 6.2832f), up = RandIn(-0.3f, 1.0f), s = speed * RandIn(0.4f, 1.0f);
+    const float h = std::sqrt(std::max(0.0f, 1 - up * up));
+    q.v[0] = std::cos(a) * h * s;
+    q.v[1] = up * s;
+    q.v[2] = std::sin(a) * h * s;
+    q.life = RandIn(0.4f, 0.9f);
+    q.size = RandIn(0.05f, 0.09f);
+    q.colour = colour;
+  }
+}
+
+static void BurstConfetti(const float at[3], int n, float spread) {
+  for (int i = 0; i < n; ++i) {
+    Particle& q = Emit(kConfetti);
+    q.p[0] = at[0] + RandIn(-spread, spread);
+    q.p[1] = at[1] + RandIn(-1, 2);
+    q.p[2] = at[2] + RandIn(-spread, spread);
+    q.v[0] = RandIn(-7, 7);
+    q.v[1] = RandIn(2, 12);
+    q.v[2] = RandIn(-7, 7);
+    q.life = RandIn(5, 8);
+    q.size = RandIn(0.16f, 0.24f);
+    q.colour = uint8_t(Rand01() * 6) % 6;
+    const float ax[3] = {RandIn(-1, 1), RandIn(-1, 1), RandIn(-1, 1)};
+    const float l = std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]) + 1e-4f;
+    for (int k = 0; k < 3; ++k) q.axis[k] = ax[k] / l;
+    q.turn = RandIn(0, 6.2832f);
+    q.spin = RandIn(5, 12) * (Rand01() < 0.5f ? -1 : 1);
+  }
+}
+
+static void BurstDust(const float at[3], int n) {
+  for (int i = 0; i < n; ++i) {
+    Particle& q = Emit(kDust);
+    const float a = 6.2832f * (i + RandIn(0, 0.8f)) / n, r = RandIn(0.3f, 0.9f), s = RandIn(5, 9);
+    q.p[0] = at[0] + std::cos(a) * r;
+    q.p[1] = RandIn(0.2f, 0.6f);
+    q.p[2] = at[2] + std::sin(a) * r;
+    q.v[0] = std::cos(a) * s;
+    q.v[1] = RandIn(0.3f, 1.6f);
+    q.v[2] = std::sin(a) * s;
+    q.life = RandIn(0.9f, 1.5f);
+    q.size = RandIn(0.7f, 1.1f);
+    q.turn = RandIn(0, 6.2832f);
+  }
+}
+
+// Who is dunking (up near a rim), to burst at the rim and again when he lands
+struct DunkWatch {
+  bool up = false;
+  float rim_x = 0;
+};
+std::map<uint32_t, DunkWatch> g_dunks;
+
+static void ParticlesStep(const Seen& seen, const NbaLiveFx& fx, float dt) {
+  constexpr int kHips = 0;
+  constexpr float kRimY = 13.45f, kRimX = 38.1f;
+  const float amount = fx.particle_amount;
+  static float carry_ember = 0, carry_spark = 0, carry_rain = 0;
+  if (dt > 0) {
+    for (int s = 0; s < seen.n; ++s) {
+      const NbaLiveSkeleton& k = seen.skels[s];
+      if (k.joints <= 16) continue;
+      const float* hips = k.p[kHips];
+      float low = 1e9f;
+      int low_j = 0;
+      for (int j = 0; j < k.joints; ++j)
+        if (k.p[j][1] < low) low = k.p[j][1], low_j = j;
+      // on fire: embers from all over him, sparks from his feet as he moves
+      const auto b = g_burn.find(k.skeleton);
+      if (b != g_burn.end() && b->second.level > 0) {
+        const uint8_t colour = b->second.kind == 2 ? 1 : 0;
+        carry_ember += 110 * amount * b->second.level * dt;
+        for (; carry_ember >= 1; carry_ember -= 1) {
+          Particle& q = Emit(kEmber);
+          const float* at = k.p[int(Rand01() * k.joints) % k.joints];
+          for (int c = 0; c < 3; ++c) q.p[c] = at[c] + RandIn(-0.35f, 0.35f);
+          q.v[0] = RandIn(-1.2f, 1.2f);
+          q.v[1] = RandIn(1.5f, 4.5f);
+          q.v[2] = RandIn(-1.2f, 1.2f);
+          q.life = RandIn(0.5f, 1.2f);
+          q.size = RandIn(0.09f, 0.2f);
+          q.colour = colour;
+        }
+        carry_spark += 18 * amount * b->second.level * dt;
+        for (; carry_spark >= 1; carry_spark -= 1) {
+          float at[3];
+          std::memcpy(at, k.p[low_j], sizeof(at));
+          at[1] = std::max(at[1], 0.15f);
+          BurstSparks(at, 1, colour, 9);
+        }
+      }
+      // dunks: up near a rim - sparks and confetti at the rim; landing - dust at his feet
+      DunkWatch& d = g_dunks[k.skeleton];
+      bool at_rim = false;
+      for (float rx : {-kRimX, kRimX}) {
+        const float dx = hips[0] - rx, dz = hips[2];
+        if (hips[1] > 8.0f && dx * dx + dz * dz < 16.0f * 16.0f) at_rim = true, d.rim_x = rx;
+      }
+      if (at_rim && !d.up) {
+        d.up = true;
+        const float rim[3] = {d.rim_x - (d.rim_x > 0 ? 0.9f : -0.9f), kRimY, 0};
+        const bool burning = b != g_burn.end() && b->second.level > 0.5f;
+        BurstSparks(rim, int((burning ? 160 : 70) * amount), burning && b->second.kind == 2 ? 1 : 0, 16);
+        if (fx.confetti == 1) {
+          const float over[3] = {rim[0] - (d.rim_x > 0 ? 3.0f : -3.0f), kRimY + 6, 0};
+          BurstConfetti(over, int(320 * amount), 5);
+        }
+      } else if (d.up && low < 0.6f && hips[1] < 6.0f) {
+        d.up = false;
+        if (fx.dust) {
+          const float at[3] = {hips[0], 0, hips[2]};
+          BurstDust(at, std::max(6, int(22 * amount)));
+        }
+      }
+    }
+    if (fx.confetti == 2) {   // falling all the time, over the court
+      carry_rain += 45 * amount * dt;
+      for (; carry_rain >= 1; carry_rain -= 1) {
+        const float at[3] = {RandIn(-44, 44), 34, RandIn(-26, 26)};
+        BurstConfetti(at, 1, 0);
+        g_particles.back().v[1] = RandIn(-2, 0);
+      }
+    }
+  }
+  // move them
+  static float t = 0;
+  t += dt;
+  for (Particle& q : g_particles) {
+    q.age += dt;
+    switch (q.kind) {
+      case kEmber: {   // rising, slowing, swirling
+        q.v[1] += 3.0f * dt;
+        q.v[0] += std::sin(t * 6.0f + q.seed) * 9.0f * dt;
+        q.v[2] += std::cos(t * 5.3f + q.seed * 1.7f) * 9.0f * dt;
+        const float drag = std::exp(-2.2f * dt);
+        for (float& v : q.v) v *= drag;
+        break;
+      }
+      case kSpark: {   // falling, bouncing off the floor
+        q.v[1] -= 30.0f * dt;
+        if (q.p[1] < 0.05f && q.v[1] < 0) {
+          q.p[1] = 0.05f;
+          q.v[1] *= -0.35f;
+          q.v[0] *= 0.6f;
+          q.v[2] *= 0.6f;
+        }
+        break;
+      }
+      case kConfetti: {   // thrown up, then fluttering down slowly, tumbling
+        q.v[1] -= 18.0f * dt;
+        const float drag = std::exp(-2.6f * dt);
+        for (float& v : q.v) v *= drag;
+        q.v[0] += std::sin(t * 2.3f + q.seed) * 3.0f * dt;
+        q.v[2] += std::cos(t * 1.9f + q.seed) * 3.0f * dt;
+        q.turn += q.spin * dt;
+        if (q.p[1] < 0.04f) {   // landed: lies there
+          q.p[1] = 0.04f;
+          q.v[0] = q.v[1] = q.v[2] = 0;
+          q.spin = 0;
+        }
+        break;
+      }
+      case kDust: {   // spreading, slowing, growing
+        const float drag = std::exp(-3.5f * dt);
+        for (float& v : q.v) v *= drag;
+        q.size += 1.4f * dt;
+        break;
+      }
+    }
+    for (int c = 0; c < 3; ++c) q.p[c] += q.v[c] * dt;
+  }
+  g_particles.erase(std::remove_if(g_particles.begin(), g_particles.end(),
+                                   [](const Particle& q) { return q.age >= q.life; }),
+                    g_particles.end());
+}
+
+// Quads to the scene, kBatch to an item: x along a, z along b, the middle at p
+struct QuadAt {
+  float a[3], b[3], p[3];
+};
+static void PutQuads(rex::graphics::ExternalScene& scene, uint32_t look, const std::vector<QuadAt>& quads) {
+  for (size_t at = 0; at < quads.size(); at += kBatch) {
+    const size_t n = std::min(kBatch, quads.size() - at);
+    const uint32_t first_matrix = uint32_t(scene.matrices.size() / 12);
+    for (size_t i = 0; i < n; ++i) {
+      const QuadAt& q = quads[at + i];
+      const float nrm[3] = {q.a[1] * q.b[2] - q.a[2] * q.b[1], q.a[2] * q.b[0] - q.a[0] * q.b[2],
+                            q.a[0] * q.b[1] - q.a[1] * q.b[0]};
+      const float m[12] = {q.a[0], nrm[0], q.b[0], q.p[0], q.a[1], nrm[1], q.b[1], q.p[1],
+                           q.a[2], nrm[2], q.b[2], q.p[2]};
+      scene.matrices.insert(scene.matrices.end(), m, m + 12);
+    }
+    scene.items.push_back({g_batch_first, uint32_t(6 * n), first_matrix, look});
+  }
+}
+
+static void ParticleScene(rex::graphics::ExternalScene& scene, const float VP[16], const float V[16]) {
+  if (g_particles.empty()) return;
+  const float right[3] = {V[0], V[4], V[8]}, up[3] = {V[1], V[5], V[9]}, back[3] = {V[2], V[6], V[10]};
+  const bool blob = !g_court.blob.rgba.empty();
+  auto glow_look = [&](const float colour[3], float strength) {
+    rex::graphics::ExternalLook look = blob ? FxLook(VP, float(kBlobX), float(kBlobY), float(kBlobSize))
+                                            : FxLook(VP, float(kSmokeX), float(kSmokeY), float(kSmokeSize));
+    for (int c = 0; c < 3; ++c) look.tint[c] = colour[c];
+    look.tint[3] = 1;
+    look.opacity[0] = strength;
+    look.opacity[1] = 1;
+    look.opacity[2] = 1;   // added
+    scene.looks.push_back(look);
+    return uint32_t(scene.looks.size() - 1);
+  };
+  static std::vector<QuadAt> bins[48];
+  for (auto& b : bins) b.clear();
+  // the colour steps: embers / sparks by age (4 each, fire then team fire), confetti by colour and
+  // how much it faces the light (6 x 3), dust by how faded (4)
+  static const float kEmberCol[2][4][3] = {
+      {{1.0f, 0.92f, 0.65f}, {1.0f, 0.62f, 0.16f}, {1.0f, 0.32f, 0.05f}, {0.65f, 0.12f, 0.02f}},
+      {{0.85f, 0.95f, 1.0f}, {0.45f, 0.78f, 1.0f}, {0.2f, 0.45f, 1.0f}, {0.1f, 0.18f, 0.6f}}};
+  static const float kConfettiCol[6][3] = {{0.95f, 0.15f, 0.15f}, {1.0f, 0.8f, 0.1f}, {0.15f, 0.45f, 1.0f},
+                                           {0.2f, 0.85f, 0.3f},   {0.95f, 0.95f, 0.95f}, {0.85f, 0.3f, 0.9f}};
+  for (const Particle& q : g_particles) {
+    const float f = q.age / q.life;   // 0..1 through its life
+    const int step = std::min(3, int(f * 4));
+    QuadAt o;
+    std::memcpy(o.p, q.p, sizeof(o.p));
+    switch (q.kind) {
+      case kEmber: {
+        const float s = q.size * (1 - 0.6f * f);
+        for (int c = 0; c < 3; ++c) o.a[c] = right[c] * s, o.b[c] = up[c] * s;
+        bins[q.colour * 4 + step].push_back(o);
+        break;
+      }
+      case kSpark: {   // stretched along its motion (as seen), thin across it
+        const float sp = std::sqrt(q.v[0] * q.v[0] + q.v[1] * q.v[1] + q.v[2] * q.v[2]) + 1e-4f;
+        float d[3] = {q.v[0] / sp, q.v[1] / sp, q.v[2] / sp};
+        float w[3] = {d[1] * back[2] - d[2] * back[1], d[2] * back[0] - d[0] * back[2], d[0] * back[1] - d[1] * back[0]};
+        const float wl = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+        if (wl < 1e-3f) {   // coming straight at the camera: a dot
+          std::memcpy(w, right, sizeof(w));
+          std::memcpy(d, up, sizeof(d));
+        } else {
+          for (float& c : w) c /= wl;
+        }
+        const float len = std::max(q.size, sp * 0.035f), wid = q.size * (1 - 0.5f * f);
+        for (int c = 0; c < 3; ++c) o.a[c] = w[c] * wid, o.b[c] = d[c] * len;
+        bins[8 + q.colour * 4 + step].push_back(o);
+        break;
+      }
+      case kConfetti: {   // a small card, tumbling: its sides turned about its axis (Rodrigues)
+        const float c = std::cos(q.turn), s = std::sin(q.turn), *k = q.axis;
+        auto turn = [&](const float v[3], float out[3]) {
+          const float kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+          const float x[3] = {k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2], k[0] * v[1] - k[1] * v[0]};
+          for (int i = 0; i < 3; ++i) out[i] = v[i] * c + x[i] * s + k[i] * kv * (1 - c);
+        };
+        const float ax[3] = {q.size, 0, 0}, bz[3] = {0, 0, q.size * 0.6f};
+        if (q.spin == 0) {   // lying on the floor
+          std::memcpy(o.a, ax, sizeof(o.a));
+          std::memcpy(o.b, bz, sizeof(o.b));
+        } else {
+          turn(ax, o.a);
+          turn(bz, o.b);
+        }
+        // how it faces the camera: edge-on dark, flat-on bright
+        const float n[3] = {o.a[1] * o.b[2] - o.a[2] * o.b[1], o.a[2] * o.b[0] - o.a[0] * o.b[2], o.a[0] * o.b[1] - o.a[1] * o.b[0]};
+        const float nl = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) + 1e-6f;
+        const float facing = std::abs(n[0] * back[0] + n[1] * back[1] + n[2] * back[2]) / nl;
+        const int shade = facing > 0.66f ? 2 : facing > 0.33f ? 1 : 0;
+        bins[16 + q.colour * 3 + shade].push_back(o);
+        break;
+      }
+      case kDust: {
+        const float s = q.size, c = std::cos(q.turn), sn = std::sin(q.turn);
+        for (int i = 0; i < 3; ++i) {
+          o.a[i] = (c * right[i] + sn * up[i]) * s;
+          o.b[i] = (-sn * right[i] + c * up[i]) * s;
+        }
+        bins[34 + step].push_back(o);
+        break;
+      }
+    }
+  }
+  float light[3], rim;
+  NbaLiveRenderLight(light, &rim);
+  // confetti first (opaque), then the dust (blended), then what glows (added)
+  for (int col = 0; col < 6; ++col)
+    for (int shade = 0; shade < 3; ++shade) {
+      const auto& b = bins[16 + col * 3 + shade];
+      if (b.empty()) continue;
+      rex::graphics::ExternalLook look = FxLook(VP, 0, 0, 1);
+      look.albedo_rect[0] = kWhiteU;
+      look.albedo_rect[1] = kWhiteV;
+      look.albedo_rect[2] = look.albedo_rect[3] = 0;
+      const float bright = (0.45f + 0.3f * shade) * 1.1f;
+      for (int c = 0; c < 3; ++c) look.tint[c] = std::min(1.0f, kConfettiCol[col][c] * bright * (0.7f + 0.3f * light[c]));
+      look.tint[3] = 1;
+      look.opacity[0] = 1;
+      look.opacity[1] = 0;
+      scene.looks.push_back(look);
+      PutQuads(scene, uint32_t(scene.looks.size() - 1), b);
+    }
+  for (int step = 0; step < 4; ++step) {
+    const auto& b = bins[34 + step];
+    if (b.empty()) continue;
+    rex::graphics::ExternalLook look = FxLook(VP, float(kSmokeX), float(kSmokeY), float(kSmokeSize));
+    const float dust[3] = {0.62f, 0.55f, 0.46f};
+    for (int c = 0; c < 3; ++c) look.tint[c] = dust[c] * (0.75f + 0.25f * light[c]);
+    look.tint[3] = 0.6f;
+    look.opacity[0] = 0.5f * (1 - step / 4.0f);
+    scene.looks.push_back(look);
+    PutQuads(scene, uint32_t(scene.looks.size() - 1), b);
+  }
+  for (int i = 0; i < 16; ++i) {
+    const auto& b = bins[i];
+    if (b.empty()) continue;
+    const int palette = (i % 8) / 4, step = i % 4;
+    const float strength = i < 8 ? 0.9f - 0.15f * step : 1.0f - 0.2f * step;
+    PutQuads(scene, glow_look(kEmberCol[palette][step], strength), b);
+  }
+}
+
 static void PassScene(const Seen& seen) {
   if (g_model_parts.size() != g_parts.size()) SendModel();
   float VP[16];   // row-vector: clip = [p 1] V P
@@ -1939,6 +2344,18 @@ static void PassScene(const Seen& seen) {
   {   // the shadows: with the players (after them: blended), before anything late
     const NbaLiveFx fx = NbaLiveRenderFx();
     if (fx.shadows && fx.shadow_strength > 0) ShadowScene(*scene, VP, fx, players_begin, scene->items.size());
+  }
+  {   // the particles: with the players (their depth tests them), after the shadows
+    static uint64_t last = 0;
+    const uint64_t now = NbaNowMs();
+    const float dt = last ? std::min(0.1f, (now - last) / 1000.0f) : 0.0f;
+    last = now;
+    if (fx_now.particles) {
+      ParticlesStep(seen, fx_now, dt);
+      ParticleScene(*scene, VP, seen.V);
+    } else {
+      g_particles.clear();
+    }
   }
   // The show is late, after all the game's 3D world but its heads (draw_hook): the lasers just
   // before the heads (whose pictures cover the beams behind them), the smoke just after (fogging

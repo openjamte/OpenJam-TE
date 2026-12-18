@@ -57,6 +57,12 @@ struct NbaLiveFx {
   // on fire (the game's, or the EFFECTS page's): a flickering flame-coloured rim and a little heat
   // on the body, and afterimages all the while (orange; blue for team fire)
   bool fire_look = true;
+  // particles: embers and sparks off a player on fire, sparks and confetti at a dunk, dust where
+  // the dunker lands
+  bool particles = true;
+  float particle_amount = 1;   // 0..3
+  int confetti = 1;            // 0 off, 1 at dunks, 2 falling all the time
+  bool dust = true;
   // the court: the game's arena without its people (crowd, scorers, benches, cheerleaders, mascot)
   bool hide_crowd = false;
   // a street court: the arena gone too (stands, boards, scoreboards), a wire fence and a backdrop
