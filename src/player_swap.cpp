@@ -1786,6 +1786,7 @@ bool NbaPlayerSwapKitOf(const std::string& who, NbaPlayerKit* out) {
     out->shoes = TexOf(p, pack, kShoes);
     // the kit is the match team's (as loaded), not the one in his own pack
     out->jersey = !s.kit_own.empty() ? s.kit_own : TexOf(p, pack, kJersey);
+    out->build = p.model;
     return true;
   }
   return false;

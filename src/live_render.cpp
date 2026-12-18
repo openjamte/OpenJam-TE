@@ -52,12 +52,14 @@ struct Vertex {
 struct Part {
   std::string name;
   uint32_t role = 3;   // 0 skin, 1 jersey, 2 shoes
+  int build = 0;       // 0 average, 1 thin, 2 ripped (by name: THIN_BODY, RIPPED_SHOES, ...)
   std::vector<Bone> bones;
   std::vector<Vertex> verts;
   std::vector<uint16_t> tris;
 };
 
 std::vector<Part> g_parts;
+bool g_have_build[3] = {};   // which builds the model file has (an old one: average only)
 bool g_loaded = false, g_load_failed = false;
 std::atomic<bool> g_on{false};
 std::atomic<bool> g_cull{true};
@@ -105,6 +107,7 @@ bool Load() {
       return false;
     }
     p.name.assign(name, strnlen(name, 32));
+    p.build = p.name.rfind("THIN_", 0) == 0 ? 1 : p.name.rfind("RIPPED_", 0) == 0 ? 2 : 0;
     p.bones.resize(nb);
     for (Bone& b : p.bones)
       if (!Get(f, b.joint, 2) || !Get(f, b.inv, 16)) { g_load_failed = true; return false; }
@@ -125,6 +128,7 @@ bool Load() {
     g_parts.push_back(std::move(p));
   }
   g_loaded = true;
+  for (const Part& p : g_parts) g_have_build[p.build] = true;
   return true;
 }
 
@@ -278,8 +282,8 @@ void Dress() {
     asked = now;
     if (NbaPlayerSwapKitOf(d.who, &d.kit)) {
       d.have = true;
-      REXLOG_INFO("live render: {} (skeleton {:08X}) wears {}, {}; face {}", d.who, d.skeleton, d.kit.jersey, d.kit.shoes,
-                  d.kit.face);
+      REXLOG_INFO("live render: {} (skeleton {:08X}) wears {}, {}; face {}; build {}", d.who, d.skeleton, d.kit.jersey,
+                  d.kit.shoes, d.kit.face, d.kit.build.empty() ? "(not known)" : d.kit.build);
     }
   }
   for (Dressed& d : g_dressed) {
@@ -334,6 +338,10 @@ void Dress() {
 }
 
 bool Textured() { return InPass() || g_atlas != nullptr; }
+
+int BuildOf(const std::string& geo) {   // the index's body geometry name -> Part::build
+  return geo.rfind("THIN_", 0) == 0 ? 1 : geo.rfind("RIPPED_", 0) == 0 ? 2 : 0;
+}
 
 int DressedAt(uint32_t skeleton) {   // its place in the atlas, -1 = no kit (yet)
   for (int i = 0; i < kDressed; ++i)
@@ -477,7 +485,11 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
     const int dressed = textured && !tint ? DressedAt(k.skeleton) : -1;
     Mat jm[61];
     for (int j = 0; j < k.joints; ++j) jm[j] = JointMatrix(k, j);
+    // his build's body, jersey and shoes (average until his kit is known, or if the file lacks it)
+    int build = dressed >= 0 ? BuildOf(g_dressed[dressed].kit.build) : 0;
+    if (!g_have_build[build]) build = 0;
     for (const Part& part : g_parts) {
+      if (part.build != build) continue;
       std::vector<Mat> bm(part.bones.size());
       for (size_t b = 0; b < part.bones.size(); ++b) {
         const int j = part.bones[b].joint[which];

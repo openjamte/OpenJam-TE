@@ -29,6 +29,7 @@ std::string NbaPlayerSwapNameOf(int stat_id);
 // players, or not known yet (the index not loaded, or busy - ask again later).
 struct NbaPlayerKit {
   std::string face, body, shoes, jersey;   // texture names in ge_player_big.ast
+  std::string build;                       // body geometry: AVERAGE_BODY_GEO, THIN_.., RIPPED_..
 };
 bool NbaPlayerSwapKitOf(const std::string& who, NbaPlayerKit* out);
 // A texture of ge_player_big.ast as RGBA (its full-size image); empty if not there, not DXT, or busy.
