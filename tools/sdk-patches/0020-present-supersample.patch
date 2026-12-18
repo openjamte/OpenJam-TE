@@ -1,0 +1,305 @@
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index 4994e4f..e94e158 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -375,6 +375,7 @@ class VulkanCommandProcessor : public CommandProcessor {
+   };
+   struct SwapApplyGammaConstants {
+     uint32_t size[2];
++    uint32_t source_size[2];   // the supersampling resolve's source (the others don't read it)
+   };
+   enum SwapFxaaDescriptorSet : uint32_t {
+     kSwapFxaaDescriptorSetSource,
+@@ -702,6 +703,10 @@ class VulkanCommandProcessor : public CommandProcessor {
+   VkPipeline swap_apply_gamma_compute_pwl_fxaa_luma_rb_swap_pipeline_ = VK_NULL_HANDLE;
+   VkPipeline swap_fxaa_pipeline_ = VK_NULL_HANDLE;
+   VkPipeline swap_fxaa_extreme_pipeline_ = VK_NULL_HANDLE;
++  // Supersampling resolve (present_supersample): the gamma ramp applied while averaging every
++  // source texel under each destination pixel, when the game is drawn larger than the window.
++  VkPipeline swap_supersample_table_pipeline_ = VK_NULL_HANDLE;
++  VkPipeline swap_supersample_pwl_pipeline_ = VK_NULL_HANDLE;
+   VkPipelineLayout resolve_downscale_pipeline_layout_ = VK_NULL_HANDLE;
+   VkPipeline resolve_downscale_pipeline_ = VK_NULL_HANDLE;
+   VkBuffer resolve_downscale_buffer_ = VK_NULL_HANDLE;
+diff --git a/include/rex/ui/presenter.h b/include/rex/ui/presenter.h
+index afb4a30..13cbaf0 100644
+--- a/include/rex/ui/presenter.h
++++ b/include/rex/ui/presenter.h
+@@ -108,6 +108,12 @@ struct RawImage {
+   std::vector<uint8_t> data;
+ };
+ 
++// The final frame as shown - the game's picture with every UI layer (overlays) drawn on top.
++// Ask for one; the next presented frame is copied (where the surface allows reading it back)
++// and can then be taken, once. Vulkan only for now.
++void RequestPresentedFrameCapture();
++bool TakePresentedFrameCapture(RawImage& image_out);
++
+ // The presenter displays up to two layers of content on a host surface:
+ // - Guest output image, focusing on lowering latency and maintaining stable
+ //   frame pacing, with various scaling and sharpening methods and letterboxing;
+@@ -358,6 +364,14 @@ class Presenter {
+   bool RefreshGuestOutput(uint32_t frontbuffer_width, uint32_t frontbuffer_height,
+                           uint32_t display_aspect_ratio_x, uint32_t display_aspect_ratio_y,
+                           std::function<bool(GuestOutputRefreshContext& context)> refresher);
++  // The size of the surface (the window's client area) painting is connected to, from any thread:
++  // false if not connected. For a guest output made to the size it will be shown at.
++  bool GetSurfaceSizeAnyThread(uint32_t& width_out, uint32_t& height_out) const {
++    const uint64_t size = surface_size_any_thread_.load(std::memory_order_relaxed);
++    width_out = uint32_t(size >> 32);
++    height_out = uint32_t(size);
++    return width_out && height_out;
++  }
+   // The implementation must be callable from any thread, including from
+   // multiple at the same time, and it should acquire the latest guest output
+   // image via ConsumeGuestOutput.
+@@ -918,6 +932,8 @@ class Presenter {
+   // painting.
+   uint32_t surface_width_in_paint_connection_ = 0;
+   uint32_t surface_height_in_paint_connection_ = 0;
++  // The same, width << 32 | height, for any thread (0 = not connected).
++  std::atomic<uint64_t> surface_size_any_thread_{0};
+ 
+   // Can be set by both the UI thread and the guest output thread before doing
+   // window_->RequestPaint() - whether an extra painting (preceded by
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 4a57003..48dae51 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -69,6 +69,12 @@ REXCVAR_DEFINE_BOOL(vulkan_dynamic_rendering, true, "GPU/Vulkan",
+                     "device (falls back to render passes otherwise)")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
++REXCVAR_DEFINE_BOOL(present_supersample, true, "GPU/Vulkan",
++                    "When the game is drawn larger than the window (a resolution scale), average "
++                    "every drawn pixel into the window's (supersampling) instead of one filtered "
++                    "sample each")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
+ namespace rex::graphics::vulkan {
+ 
+ namespace {
+@@ -495,6 +501,82 @@ void main() {
+ )";
+ }
+ 
++// The supersampling resolve: the game drawn at a resolution scale, shown in a smaller window.
++// Each destination pixel averages every source texel its footprint covers, weighted by the area
++// covered (so any ratio, 1.5x as well as 2x or 3x, is filtered fully - not one bilinear tap, which
++// skips most of the texels drawn), in linear light (sRGB decoded, averaged, encoded), with the
++// gamma ramp applied to each texel first as the plain gamma pass does.
++std::string GetSwapSupersampleComputeSource(bool pwl) {
++  std::string s = R"(#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
++
++layout(push_constant) uniform XeApplyGammaRampConstants {
++  uvec2 xe_apply_gamma_size;
++  uvec2 xe_apply_gamma_source_size;
++};
++)";
++  s += pwl ? "layout(set = 0, binding = 0) uniform utextureBuffer xe_apply_gamma_ramp;\n"
++           : "layout(set = 0, binding = 0) uniform textureBuffer xe_apply_gamma_ramp;\n";
++  s += R"(layout(set = 1, binding = 0) uniform texture2D xe_apply_gamma_source;
++layout(set = 2, binding = 0, rgb10_a2) writeonly uniform image2D xe_apply_gamma_dest;
++)";
++  s += pwl ? R"(
++float ApplyPwl(uint source_value_10b, uint channel) {
++  uint source_value_base = source_value_10b >> 3u;
++  uvec4 pwl = texelFetch(xe_apply_gamma_ramp, int(source_value_base * 3u + channel));
++  float value = float(pwl.x) + float((source_value_10b & 7u) * pwl.y) * 0.125;
++  return clamp(value * 1.52737048e-05, 0.0, 1.0);
++}
++vec3 Ramp(ivec2 texel) {
++  uvec3 source = uvec3(texelFetch(xe_apply_gamma_source, texel, 0).rgb * 1023.0 + vec3(0.5));
++  return vec3(ApplyPwl(source.r, 0u), ApplyPwl(source.g, 1u), ApplyPwl(source.b, 2u));
++}
++)"
++           : R"(
++vec3 Ramp(ivec2 texel) {
++  uvec3 source = uvec3(texelFetch(xe_apply_gamma_source, texel, 0).rgb * 255.0 + vec3(0.5));
++  return vec3(texelFetch(xe_apply_gamma_ramp, int(source.r)).b,
++              texelFetch(xe_apply_gamma_ramp, int(source.g)).g,
++              texelFetch(xe_apply_gamma_ramp, int(source.b)).r);
++}
++)";
++  s += R"(
++vec3 ToLinear(vec3 c) {
++  return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
++}
++vec3 FromLinear(vec3 c) {
++  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
++}
++
++void main() {
++  ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
++  if (any(greaterThanEqual(uvec2(pixel), xe_apply_gamma_size))) {
++    return;
++  }
++  vec2 scale = vec2(xe_apply_gamma_source_size) / vec2(xe_apply_gamma_size);
++  vec2 lo = vec2(pixel) * scale, hi = lo + scale;
++  ivec2 first = ivec2(floor(lo));
++  ivec2 last = min(ivec2(ceil(hi)) - 1, ivec2(xe_apply_gamma_source_size) - 1);
++  last = min(last, first + 15);   // (8x at most each way is all a resolution scale gives)
++  vec3 sum = vec3(0.0);
++  float weight = 0.0;
++  for (int y = first.y; y <= last.y; ++y) {
++    float wy = min(hi.y, float(y + 1)) - max(lo.y, float(y));
++    for (int x = first.x; x <= last.x; ++x) {
++      float w = wy * (min(hi.x, float(x + 1)) - max(lo.x, float(x)));
++      if (w <= 0.0) continue;
++      sum += ToLinear(Ramp(ivec2(x, y))) * w;
++      weight += w;
++    }
++  }
++  vec3 rgb = weight > 0.0 ? FromLinear(clamp(sum / weight, 0.0, 1.0)) : Ramp(first);
++  imageStore(xe_apply_gamma_dest, pixel, vec4(rgb, 1.0));
++}
++)";
++  return s;
++}
++
+ bool CompileGlslToSpirvInternal(EShLanguage stage, std::string_view source,
+                                 std::vector<uint32_t>& spirv_out, std::string& error_out) {
+   static std::once_flag glslang_initialize_once;
+@@ -1862,6 +1944,24 @@ bool VulkanCommandProcessor::SetupContext() {
+     }
+   }
+ 
++  // The supersampling resolve, both gamma ramp kinds (same layout as the gamma pass).
++  for (bool pwl : {false, true}) {
++    std::vector<uint32_t> spirv;
++    std::string error;
++    VkPipeline& pipeline = pwl ? swap_supersample_pwl_pipeline_ : swap_supersample_table_pipeline_;
++    if (!CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, GetSwapSupersampleComputeSource(pwl), spirv,
++                            error)) {
++      REXGPU_WARN("Failed to compile the supersampling resolve shader to SPIR-V: {}", error);
++      continue;
++    }
++    pipeline = ui::vulkan::util::CreateComputePipeline(
++        vulkan_device, swap_apply_gamma_compute_pipeline_layout_, spirv.data(),
++        sizeof(uint32_t) * spirv.size());
++    if (pipeline == VK_NULL_HANDLE) {
++      REXGPU_WARN("Failed to create the supersampling resolve pipeline");
++    }
++  }
++
+   VkPipelineLayoutCreateInfo resolve_downscale_layout_create_info = {};
+   resolve_downscale_layout_create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+   VkDescriptorSetLayout resolve_downscale_set_layout =
+@@ -1958,6 +2058,10 @@ void VulkanCommandProcessor::ShutdownContext() {
+ 
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
+                                          swap_fxaa_extreme_pipeline_);
++  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
++                                         swap_supersample_table_pipeline_);
++  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
++                                         swap_supersample_pwl_pipeline_);
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, swap_fxaa_pipeline_);
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
+                                          swap_apply_gamma_compute_pwl_fxaa_luma_pipeline_);
+@@ -2411,10 +2515,48 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+   uint32_t display_width = std::max(uint32_t(1), uint32_t(video_mode.display_width));
+   uint32_t display_height = std::max(uint32_t(1), uint32_t(video_mode.display_height));
+ 
++  // Supersampling: drawn larger than the window, the guest output is made at the size it will be
++  // shown at (the window's, the display's shape kept when letterboxed), each pixel averaging all
++  // the drawn ones under it - not left to the presenter's one bilinear tap per pixel.
++  const uint32_t source_width = guest_output_width, source_height = guest_output_height;
++  bool supersample = false;
++  if (REXCVAR_GET(present_supersample) && swap_supersample_table_pipeline_ != VK_NULL_HANDLE &&
++      swap_supersample_pwl_pipeline_ != VK_NULL_HANDLE &&
++      !(swap_source_needs_rb_swap && !GetVulkanDevice()->properties().imageViewFormatSwizzle)) {
++    uint32_t surface_width, surface_height;
++    if (presenter->GetSurfaceSizeAnyThread(surface_width, surface_height)) {
++      uint32_t target_width = surface_width, target_height = surface_height;
++      if (REXCVAR_GET(present_letterbox)) {
++        if (uint64_t(surface_width) * display_height > uint64_t(surface_height) * display_width) {
++          target_width = uint32_t(uint64_t(surface_height) * display_width / display_height);
++        } else {
++          target_height = uint32_t(uint64_t(surface_width) * display_height / display_width);
++        }
++      }
++      if (target_width && target_height && target_width <= source_width &&
++          target_height <= source_height &&
++          (target_width < source_width || target_height < source_height)) {
++        guest_output_width = target_width;
++        guest_output_height = target_height;
++        supersample = true;
++      }
++    }
++  }
++  {
++    static uint64_t logged = UINT64_MAX;
++    const uint64_t state = (uint64_t(guest_output_width) << 32) | guest_output_height;
++    if (state != logged) {
++      logged = state;
++      REXGPU_INFO("Vulkan swap: {}x{} drawn, {}x{} to the presenter{}", source_width,
++                  source_height, guest_output_width, guest_output_height,
++                  supersample ? " (supersampled)" : "");
++    }
++  }
++
+   presenter->RefreshGuestOutput(
+       guest_output_width, guest_output_height, display_width, display_height,
+-      [this, guest_output_width, guest_output_height, frontbuffer_format, swap_texture_view,
+-       swap_post_effect,
++      [this, guest_output_width, guest_output_height, source_width, source_height, supersample,
++       frontbuffer_format, swap_texture_view, swap_post_effect,
+        swap_source_needs_rb_swap](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+         // In case the swap command is the only one in the frame.
+         if (!BeginSubmission(true)) {
+@@ -2430,8 +2572,9 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+         const VkDevice device = vulkan_device->device();
+ 
+         uint32_t swap_frame_index = uint32_t(frame_current_ % kMaxFramesInFlight);
+-        bool use_fxaa = swap_post_effect == SwapPostEffect::kFxaa ||
+-                        swap_post_effect == SwapPostEffect::kFxaaExtreme;
++        // (supersampled: no FXAA - the edges are already averaged)
++        bool use_fxaa = !supersample && (swap_post_effect == SwapPostEffect::kFxaa ||
++                                         swap_post_effect == SwapPostEffect::kFxaaExtreme);
+ 
+         // This is according to D3D::InitializePresentationParameters from a
+         // game executable, which initializes the 256-entry table gamma ramp for
+@@ -2502,6 +2645,11 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+           swap_apply_gamma_compute_pipeline =
+               select_swap_apply_gamma_compute_pipeline(use_pwl_gamma_ramp, false);
+         }
++        if (supersample) {
++          swap_apply_gamma_compute_pipeline = use_pwl_gamma_ramp
++                                                  ? swap_supersample_pwl_pipeline_
++                                                  : swap_supersample_table_pipeline_;
++        }
+         if (swap_source_requires_compute_rb_swap &&
+             swap_apply_gamma_compute_pipeline == VK_NULL_HANDLE) {
+           static bool compute_rb_swap_fallback_missing_logged = false;
+@@ -2674,7 +2822,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+               uint32_t(swap_apply_gamma_compute_descriptor_sets.size()),
+               swap_apply_gamma_compute_descriptor_sets.data(), 0, nullptr);
+           SwapApplyGammaConstants swap_apply_gamma_constants = {
+-              {guest_output_width, guest_output_height}};
++              {guest_output_width, guest_output_height}, {source_width, source_height}};
+           deferred_command_buffer_.CmdVkPushConstants(
+               swap_apply_gamma_compute_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+               sizeof(swap_apply_gamma_constants), &swap_apply_gamma_constants);
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+index 7360ed9..1cbbd6e 100644
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -1337,6 +1337,7 @@ void Presenter::DisconnectPaintingFromSurfaceFromUIThread(SurfacePaintConnection
+   surface_paint_connection_has_implicit_vsync_ = false;
+   surface_width_in_paint_connection_ = 0;
+   surface_height_in_paint_connection_ = 0;
++  surface_size_any_thread_.store(0, std::memory_order_relaxed);
+ }
+ 
+ void Presenter::UpdateSurfacePaintConnectionFromUIThread(bool* repaint_needed_out,
+@@ -1385,6 +1386,8 @@ void Presenter::UpdateSurfacePaintConnectionFromUIThread(bool* repaint_needed_ou
+           surface_paint_connection_has_implicit_vsync_ = is_vsync_implicit;
+           surface_width_in_paint_connection_ = surface_width;
+           surface_height_in_paint_connection_ = surface_height;
++          surface_size_any_thread_.store((uint64_t(surface_width) << 32) | surface_height,
++                                         std::memory_order_relaxed);
+           if (!is_reconnect) {
+             *repaint_needed_out = true;
+           }
