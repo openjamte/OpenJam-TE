@@ -15,6 +15,7 @@
 #include "live_render.h"
 
 #include "camera.h"
+#include "draw_hook.h"
 #include "host.h"
 #include "live_pose.h"
 #include "player_swap.h"
@@ -211,8 +212,170 @@ struct Dressed {
   NbaPlayerKit kit;
   float skin[3] = {0.55f, 0.38f, 0.28f};
   bool skin_done = false;
+  // his name and number as the game lettered them (draw_hook.h; in the pass only - the
+  // textures are read from the GPU's memory)
+  enum { kLook, kAsked, kLettered, kNoLetters } letters = kLook;
+  int letter_tries = 0;
+  uint64_t letter_at = 0;
+  NbaJerseyLettering lettering;
+  std::vector<uint8_t> name_raw, number_raw;   // as read, until both are in
+  Pic name, number;
+  std::vector<uint8_t> jersey;                 // his jersey's 512 x 512 square, lettered
 };
 Dressed g_dressed[kDressed];
+
+// ---- lettering: the game's name and number textures painted onto his jersey picture
+
+// A 32-bit texture's texel in the Xenos tiled layout: its byte offset (pitch in texels)
+uint32_t TiledOffset32(uint32_t x, uint32_t y, uint32_t pitch) {
+  constexpr uint32_t b = 2;   // log2 of 4 bytes
+  uint32_t macro = ((y >> 5) * (pitch >> 5)) << (b + 7);
+  uint32_t micro = ((y & 6) << 2) << b;
+  const uint32_t outer = macro + ((micro & ~0xFu) << 1) + (micro & 0xF) + ((y & 8) << (3 + b)) + ((y & 1) << 4);
+  macro = (x >> 5) << (b + 7);
+  micro = (x & 7) << b;
+  const uint32_t off = outer + macro + ((micro & ~0xFu) << 1) + (micro & 0xF);
+  return ((off & ~0x1FFu) << 3) + ((off & 0x1C0) << 2) + (off & 0x3F) + ((y & 16) << 7) +
+         (((((y & 8) >> 2) + (x >> 3)) & 3) << 6);
+}
+
+struct FetchInfo {
+  uint32_t at = 0, w = 0, h = 0, pitch = 0, bytes = 0;
+  bool ok = false;   // 2D, 8_8_8_8, tiled
+};
+FetchInfo Fetch(const uint32_t f[6]) {
+  FetchInfo i;
+  i.at = f[1] & 0x1FFFF000u;
+  i.w = (f[2] & 0x1FFF) + 1;
+  i.h = ((f[2] >> 13) & 0x1FFF) + 1;
+  i.pitch = ((f[0] >> 22) & 0x1FF) * 32;
+  i.bytes = i.pitch * ((i.h + 31) & ~31u) * 4;
+  i.ok = (f[0] & 3) == 2 && (f[1] & 0x3F) == 6 && (f[0] >> 31) && i.pitch >= i.w && i.w <= 2048 && i.h <= 2048;
+  return i;
+}
+
+// The bytes as in memory (big-endian ARGB words) -> RGBA; false if nothing is drawn in it
+bool Untile(const std::vector<uint8_t>& raw, const FetchInfo& f, Pic* out) {
+  if (raw.size() < f.bytes) return false;
+  out->w = int(f.w);
+  out->h = int(f.h);
+  out->rgba.assign(size_t(f.w) * f.h * 4, 0);
+  bool any = false;
+  for (uint32_t y = 0; y < f.h; ++y)
+    for (uint32_t x = 0; x < f.w; ++x) {
+      const uint8_t* s = &raw[TiledOffset32(x, y, f.pitch)];
+      uint8_t* o = &out->rgba[(size_t(y) * f.w + x) * 4];
+      o[0] = s[1], o[1] = s[2], o[2] = s[3], o[3] = s[0];
+      any |= s[0] != 0;
+    }
+  return any;
+}
+
+// Bilinear, transparent black outside (the game's clamp-to-border), 0..1
+void Sample(const Pic& p, float u, float v, float out[4]) {
+  const float x = u * p.w - 0.5f, y = v * p.h - 0.5f;
+  const int x0 = int(std::floor(x)), y0 = int(std::floor(y));
+  const float fx = x - x0, fy = y - y0;
+  for (int k = 0; k < 4; ++k) out[k] = 0;
+  for (int j = 0; j < 2; ++j)
+    for (int i = 0; i < 2; ++i) {
+      const int sx = x0 + i, sy = y0 + j;
+      if (sx < 0 || sy < 0 || sx >= p.w || sy >= p.h) continue;
+      const float wgt = (i ? fx : 1 - fx) * (j ? fy : 1 - fy);
+      const uint8_t* t = &p.rgba[(size_t(sy) * p.w + sx) * 4];
+      for (int k = 0; k < 4; ++k) out[k] += wgt * t[k] / 255.0f;
+    }
+}
+
+// The jersey pixel shader's lettering (ECE221FD, decoded): at the jersey's uv, the name (tf3)
+// - straight: (1 - c195.xy - uv) * c195.zw; arched: around c196.xy, by angle and radius - and
+// the two numbers (tf4): (uv - c197.xy) * c197.zw and (uv - c198.xy) * c198.zw, added together
+// and laid over the jersey's colour by their alpha.
+void Lettered(const Dressed& d, float u, float v, float out[4]) {
+  const NbaJerseyLettering& l = d.lettering;
+  float a[4], b[4], c[4];
+  Sample(d.number, (u - l.c197[0]) * l.c197[2], (v - l.c197[1]) * l.c197[3], a);
+  Sample(d.number, (u - l.c198[0]) * l.c198[2], (v - l.c198[1]) * l.c198[3], b);
+  float nu, nv;
+  if (!l.arched) {
+    nu = (1 - l.c195[0] - u) * l.c195[2];
+    nv = (1 - l.c195[1] - v) * l.c195[3];
+  } else {
+    const float du = u - l.c196[0], dv = v - l.c196[1];
+    const float angle = std::atan2(du, std::fabs(dv));   // from the v axis, signed by du
+    const float radius = std::sqrt(du * du + dv * dv) * (dv < 0 ? -1.0f : 1.0f);
+    nu = 1 - ((l.c196[0] - l.c195[2]) + angle * std::fabs(l.c195[1] - l.c196[1])) / (l.c195[0] - l.c195[2]);
+    nv = 1 - (radius + (l.c196[1] - l.c195[3])) / (l.c195[1] - l.c195[3]);
+  }
+  Sample(d.name, nu, nv, c);
+  for (int k = 0; k < 4; ++k) out[k] = a[k] + b[k] + c[k];
+}
+
+// His jersey square of the atlas (512 x 512 at x0, y0) lettered, into d.jersey
+void Letter(Dressed& d, const std::vector<uint8_t>& atlas, int x0, int y0) {
+  constexpr int kSize = 512;
+  d.jersey.assign(size_t(kSize) * kSize * 4, 0);
+  for (int y = 0; y < kSize; ++y)
+    for (int x = 0; x < kSize; ++x) {
+      const uint8_t* j = &atlas[(size_t(y0 + y) * kAtlasW + x0 + x) * 4];
+      float sum[3] = {};
+      for (int s = 0; s < 4; ++s) {   // 2 x 2 samples a texel (the name is finer than the square)
+        float o[4];
+        Lettered(d, (x + 0.25f + 0.5f * (s & 1)) / kSize, (y + 0.25f + 0.5f * (s >> 1)) / kSize, o);
+        const float alpha = std::clamp(o[3], 0.0f, 1.0f);
+        for (int k = 0; k < 3; ++k) sum[k] += j[k] / 255.0f * (1 - alpha) + std::clamp(o[k], 0.0f, 1.0f) * alpha;
+      }
+      uint8_t* out = &d.jersey[(size_t(y) * kSize + x) * 4];
+      for (int k = 0; k < 3; ++k) out[k] = uint8_t(std::lround(sum[k] / 4 * 255));
+      out[3] = 255;
+    }
+}
+
+// Finds his lettering, asks for its textures, and takes them when read (a step a call)
+void LetterStep(Dressed& d, uint64_t now) {
+  if (!d.have || !InPass() || d.letters == Dressed::kLettered || d.letters == Dressed::kNoLetters) return;
+  if (d.letters == Dressed::kLook) {
+    if (now - d.letter_at < 500) return;
+    d.letter_at = now;
+    for (const NbaJerseyLettering& l : NbaJerseyLetterings()) {
+      if (!NbaPlayerSwapBodyAt(d.who, l.body_texture)) continue;
+      const FetchInfo n = Fetch(l.name_fetch), m = Fetch(l.number_fetch);
+      if (!n.ok || !m.ok) break;
+      d.lettering = l;
+      d.name_raw.clear();
+      d.number_raw.clear();
+      rex::graphics::RequestGpuMemoryRead(n.at, n.bytes);
+      rex::graphics::RequestGpuMemoryRead(m.at, m.bytes);
+      d.letters = Dressed::kAsked;
+      return;
+    }
+    if (++d.letter_tries > 60) {
+      d.letters = Dressed::kNoLetters;
+      REXLOG_WARN("live render: no lettering found for {}", d.who);
+    }
+    return;
+  }
+  const FetchInfo n = Fetch(d.lettering.name_fetch), m = Fetch(d.lettering.number_fetch);
+  if (d.name_raw.empty()) rex::graphics::TakeGpuMemoryRead(n.at, &d.name_raw);
+  if (d.number_raw.empty()) rex::graphics::TakeGpuMemoryRead(m.at, &d.number_raw);
+  if (d.name_raw.empty() || d.number_raw.empty()) {
+    if (now - d.letter_at > 5000) d.letters = Dressed::kLook;   // not served: ask again
+    return;
+  }
+  const bool name_ok = Untile(d.name_raw, n, &d.name), number_ok = Untile(d.number_raw, m, &d.number);
+  d.name_raw.clear();
+  d.number_raw.clear();
+  // not drawn yet: again in a moment (a blank name, a few times - some are blank)
+  if (!number_ok || (!name_ok && d.letter_tries < 6)) {
+    d.letters = ++d.letter_tries > 60 ? Dressed::kNoLetters : Dressed::kLook;
+    return;
+  }
+  d.letters = Dressed::kLettered;
+  d.jersey.clear();
+  g_atlas_dirty = true;
+  REXLOG_INFO("live render: {}'s name ({}x{}{}) and number ({}x{}) read, {} name", d.who, n.w, n.h,
+              name_ok ? "" : ", blank", m.w, m.h, d.lettering.arched ? "arched" : "straight");
+}
 
 // The face photo's skin: the median of its front cell's (column 2 of 4, top row) skin-ish pixels
 // - opaque, not white, not dark.
@@ -308,6 +471,7 @@ void Dress() {
         REXLOG_INFO("live render: {}'s skin {:.2f} {:.2f} {:.2f}", d.who, d.skin[0], d.skin[1], d.skin[2]);
     }
   }
+  for (Dressed& d : g_dressed) LetterStep(d, now);
   static bool first = true;   // in the pass, the white patch is needed before any kit
   if (InPass() && first) { first = false; g_atlas_dirty = true; }
   if (!g_atlas_dirty || (!g_drawer && !InPass())) return;
@@ -316,12 +480,27 @@ void Dress() {
   for (int y = kAtlasH - 8; y < kAtlasH; ++y)
     std::memset(&atlas[(size_t(y) * kAtlasW + kAtlasW - 8) * 4], 255, 8 * 4);
   for (int i = 0; i < kDressed; ++i) {
-    const Dressed& d = g_dressed[i];
+    Dressed& d = g_dressed[i];
     if (!d.have) continue;
     auto jersey = g_pics.find(d.kit.jersey), shoes = g_pics.find(d.kit.shoes);
-    if (jersey != g_pics.end()) Blit(atlas, jersey->second, i * 512, 0, 512);
+    if (jersey != g_pics.end()) {
+      Blit(atlas, jersey->second, i * 512, 0, 512);
+      if (d.letters == Dressed::kLettered && !jersey->second.rgba.empty()) {
+        if (d.jersey.empty()) Letter(d, atlas, i * 512, 0);
+        for (int y = 0; y < 512; ++y)
+          std::memcpy(&atlas[(size_t(y) * kAtlasW + i * 512) * 4], &d.jersey[size_t(y) * 512 * 4], 512 * 4);
+      }
+    }
     if (shoes != g_pics.end()) Blit(atlas, shoes->second, i * 512, 512, 256);
   }
+  // NBAJAM_LIVE_ATLAS_DUMP=file.ppm: the atlas each time it's made (to look at)
+  static const std::string dump = NbaEnv("NBAJAM_LIVE_ATLAS_DUMP");
+  if (!dump.empty())
+    if (FILE* o = std::fopen(dump.c_str(), "wb")) {
+      std::fprintf(o, "P6\n%d %d\n255\n", kAtlasW, kAtlasH);
+      for (size_t i = 0; i < atlas.size(); i += 4) std::fwrite(&atlas[i], 1, 3, o);
+      std::fclose(o);
+    }
   if (InPass()) {
     auto texture = std::make_shared<rex::graphics::ExternalTexture>();
     texture->width = kAtlasW;

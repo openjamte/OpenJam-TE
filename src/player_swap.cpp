@@ -1792,6 +1792,21 @@ bool NbaPlayerSwapKitOf(const std::string& who, NbaPlayerKit* out) {
   return false;
 }
 
+bool NbaPlayerSwapBodyAt(const std::string& who, uint32_t physical) {
+  std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
+  if (!g.owns_lock() || !g_ready) return false;
+  const std::string want = Squashed(who);
+  for (const Slot& s : g_slots) {
+    if (s.original < 0 || s.tex[kBody] < 0 || size_t(s.tex[kBody]) >= g_loaded.size()) continue;
+    const Player& o = g_index[size_t(s.original)];
+    if (Squashed(o.key) != want && Squashed(o.Label()) != want) continue;
+    const Loaded& l = g_loaded[size_t(s.tex[kBody])];
+    const uint32_t at = l.at & 0x1FFFFFFFu;   // the 0xA0000000 view of physical memory
+    return physical >= at && physical < at + std::max<uint32_t>(l.layout.length, 0x1000);
+  }
+  return false;
+}
+
 std::vector<uint8_t> NbaPlayerSwapPicture(const std::string& name, int* w, int* h) {
   std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
   if (!g.owns_lock() || !g_ready || name.empty()) return {};

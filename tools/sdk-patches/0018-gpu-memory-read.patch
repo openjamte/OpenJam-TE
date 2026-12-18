@@ -1,0 +1,175 @@
+diff --git a/include/rex/graphics/draw_observer.h b/include/rex/graphics/draw_observer.h
+index ded313f..4b8de05 100644
+--- a/include/rex/graphics/draw_observer.h
++++ b/include/rex/graphics/draw_observer.h
+@@ -57,4 +57,15 @@ std::shared_ptr<const ExternalMesh> GetExternalMesh();
+ void SetExternalTexture(std::shared_ptr<const ExternalTexture> texture);
+ std::shared_ptr<const ExternalTexture> GetExternalTexture();
+ 
++// One-off reads of guest physical memory as the GPU has it: what the guest's render-to-texture
++// resolves wrote is there and not in the CPU's copy (without readback_resolve). Ask from any
++// thread; the backend (Vulkan) copies it at its next draw, waiting for the GPU, so ask rarely.
++void RequestGpuMemoryRead(uint32_t physical_address, uint32_t size);
++// The bytes once read (taken: a second call is false until asked again).
++bool TakeGpuMemoryRead(uint32_t physical_address, std::vector<uint8_t>* bytes);
++// For the backend: the asked-for ranges (taken), and each one's bytes.
++bool HasGpuMemoryReadRequests();
++std::vector<std::pair<uint32_t, uint32_t>> TakeGpuMemoryReadRequests();
++void DeliverGpuMemoryRead(uint32_t physical_address, std::vector<uint8_t> bytes);
++
+ }  // namespace rex::graphics
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index 2fe1839..bcabe46 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -439,6 +439,9 @@ class VulkanCommandProcessor : public CommandProcessor {
+                     reg::RB_DEPTHCONTROL depth_control);
+   void ExternalDrawReclaim(uint64_t frame_completed);
+   void ExternalDrawShutdown();
++  // Copies the asked-for ranges of the shared memory buffer out (draw_observer.h's
++  // RequestGpuMemoryRead), waiting for the GPU. Outside any draw's setup.
++  void ServiceGpuMemoryReads();
+ 
+   void SplitPendingBarrier();
+ 
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 40edce1..14faebe 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -3613,6 +3613,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+     return false;
+   };
+ 
++  // One-off reads of the GPU's copy of guest memory (see draw_observer.h), before this draw
++  // sets anything up.
++  if (HasGpuMemoryReadRequests()) {
++    ServiceGpuMemoryReads();
++  }
++
+   xenos::EdramMode edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
+   if (edram_mode == xenos::EdramMode::kCopy) {
+     // Special copy handling.
+diff --git a/src/graphics/vulkan/external_draw.cpp b/src/graphics/vulkan/external_draw.cpp
+index 57bf6e8..72e8891 100644
+--- a/src/graphics/vulkan/external_draw.cpp
++++ b/src/graphics/vulkan/external_draw.cpp
+@@ -508,4 +508,67 @@ void VulkanCommandProcessor::ExternalDrawShutdown() {
+   external_draw_ = nullptr;
+ }
+ 
++void VulkanCommandProcessor::ServiceGpuMemoryReads() {
++  std::vector<std::pair<uint32_t, uint32_t>> asks = TakeGpuMemoryReadRequests();
++  uint32_t total = 0;
++  for (auto& [at, size] : asks) {
++    at &= 0x1FFFFFFF;
++    if (uint64_t(at) + size > SharedMemory::kBufferSize) size = SharedMemory::kBufferSize - at;
++    total += size;
++  }
++  if (!total) return;
++  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  const auto& dfn = vulkan_device->functions();
++  const VkDevice device = vulkan_device->device();
++  VkBuffer buffer = VK_NULL_HANDLE;
++  VkDeviceMemory memory = VK_NULL_HANDLE;
++  uint32_t memory_type = UINT32_MAX;
++  VkDeviceSize memory_size = 0;
++  if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
++          vulkan_device, total, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++          ui::vulkan::util::MemoryPurpose::kReadback, buffer, memory, &memory_type, &memory_size)) {
++    REXGPU_ERROR("GPU memory read: no readback buffer");
++    return;
++  }
++  shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
++  SubmitBarriers(true);
++  VkDeviceSize offset = 0;
++  for (const auto& [at, size] : asks) {
++    if (!size) continue;
++    VkBufferCopy region = {};
++    region.srcOffset = at;
++    region.dstOffset = offset;
++    region.size = size;
++    deferred_command_buffer_.CmdVkCopyBuffer(shared_memory_->buffer(), buffer, 1, &region);
++    offset += size;
++  }
++  PushBufferMemoryBarrier(buffer, 0, total, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                          VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++                          VK_ACCESS_HOST_READ_BIT);
++  void* mapping = nullptr;
++  if (!AwaitAllQueueOperationsCompletion() ||
++      dfn.vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapping) != VK_SUCCESS) {
++    REXGPU_ERROR("GPU memory read: the copy failed");
++    dfn.vkDestroyBuffer(device, buffer, nullptr);
++    dfn.vkFreeMemory(device, memory, nullptr);
++    return;
++  }
++  if (!(vulkan_device->memory_types().host_coherent & (uint32_t(1) << memory_type))) {
++    VkMappedMemoryRange range = {};
++    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++    range.memory = memory;
++    range.size = VK_WHOLE_SIZE;
++    dfn.vkInvalidateMappedMemoryRanges(device, 1, &range);
++  }
++  const uint8_t* bytes = static_cast<const uint8_t*>(mapping);
++  for (const auto& [at, size] : asks) {
++    DeliverGpuMemoryRead(at, std::vector<uint8_t>(bytes, bytes + size));
++    bytes += size;
++  }
++  dfn.vkUnmapMemory(device, memory);
++  dfn.vkDestroyBuffer(device, buffer, nullptr);
++  dfn.vkFreeMemory(device, memory, nullptr);
++  REXGPU_INFO("GPU memory read: {} range(s), {} bytes", asks.size(), total);
++}
++
+ }  // namespace rex::graphics::vulkan
+diff --git a/src/system/gpu_plugin_loader.cpp b/src/system/gpu_plugin_loader.cpp
+index b3bb57a..2e8fec2 100644
+--- a/src/system/gpu_plugin_loader.cpp
++++ b/src/system/gpu_plugin_loader.cpp
+@@ -24,6 +24,7 @@
+ #include <rex/graphics/draw_observer.h>
+ 
+ #include <atomic>
++#include <map>
+ #include <mutex>
+ 
+ // Kept in the runtime, which the host and the GPU plugin both link: the plugin
+@@ -56,6 +57,39 @@ std::shared_ptr<const ExternalTexture> GetExternalTexture() {
+   std::lock_guard<std::mutex> lock(g_external_lock);
+   return g_external_texture;
+ }
++
++namespace {
++std::mutex g_read_lock;
++std::vector<std::pair<uint32_t, uint32_t>> g_read_asks;
++std::map<uint32_t, std::vector<uint8_t>> g_read_done;
++std::atomic<bool> g_read_asked{false};
++}  // namespace
++void RequestGpuMemoryRead(uint32_t physical_address, uint32_t size) {
++  std::lock_guard<std::mutex> lock(g_read_lock);
++  g_read_done.erase(physical_address);
++  g_read_asks.emplace_back(physical_address, size);
++  g_read_asked = true;
++}
++bool TakeGpuMemoryRead(uint32_t physical_address, std::vector<uint8_t>* bytes) {
++  std::lock_guard<std::mutex> lock(g_read_lock);
++  auto it = g_read_done.find(physical_address);
++  if (it == g_read_done.end()) return false;
++  *bytes = std::move(it->second);
++  g_read_done.erase(it);
++  return true;
++}
++bool HasGpuMemoryReadRequests() { return g_read_asked.load(std::memory_order_relaxed); }
++std::vector<std::pair<uint32_t, uint32_t>> TakeGpuMemoryReadRequests() {
++  std::lock_guard<std::mutex> lock(g_read_lock);
++  g_read_asked = false;
++  std::vector<std::pair<uint32_t, uint32_t>> out;
++  out.swap(g_read_asks);
++  return out;
++}
++void DeliverGpuMemoryRead(uint32_t physical_address, std::vector<uint8_t> bytes) {
++  std::lock_guard<std::mutex> lock(g_read_lock);
++  g_read_done[physical_address] = std::move(bytes);
++}
+ }  // namespace rex::graphics
+ 
+ namespace rex::system {

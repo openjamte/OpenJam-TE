@@ -10,6 +10,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <string>
 #include <map>
 #include <mutex>
 #include <set>
@@ -19,6 +22,7 @@
 #include <rex/graphics/draw_observer.h>
 #include <rex/logging.h>
 
+#include "guest_base.h"
 #include "host.h"
 #include "live_render.h"
 
@@ -65,11 +69,41 @@ constexpr uint64_t kPlayerShaders[] = {
 };
 bool g_last_was_player = false;
 
+// Lettering: a jersey draw's, until the body draw after it says whose it is
+std::mutex g_letter_lock;
+std::map<uint32_t, NbaJerseyLettering> g_letterings;   // by body texture
+NbaJerseyLettering g_letter_pending;
+bool g_letter_waiting = false;
+
+void Letters(const rex::graphics::GuestDrawInfo& d) {
+  const uint32_t* r = d.registers;
+  if (d.vertex_shader_hash == kPlayerShaders[0]) {
+    NbaJerseyLettering& l = g_letter_pending;
+    std::memcpy(l.name_fetch, r + 0x4800 + 3 * 6, sizeof(l.name_fetch));
+    std::memcpy(l.number_fetch, r + 0x4800 + 4 * 6, sizeof(l.number_fetch));
+    // pixel shader constants are c256 on in the register file
+    std::memcpy(l.c195, r + 0x4000 + (256 + 195) * 4, 16);
+    std::memcpy(l.c196, r + 0x4000 + (256 + 196) * 4, 16);
+    std::memcpy(l.c197, r + 0x4000 + (256 + 197) * 4, 16);
+    std::memcpy(l.c198, r + 0x4000 + (256 + 198) * 4, 16);
+    l.arched = (r[0x4904] & 2) != 0;
+    g_letter_waiting = (l.name_fetch[0] & 3) == 2 && (l.number_fetch[0] & 3) == 2;
+  } else if (d.vertex_shader_hash == kPlayerShaders[1] && g_letter_waiting) {
+    g_letter_waiting = false;
+    g_letter_pending.body_texture = r[0x4800 + 1 * 6 + 1] & 0x1FFFF000u;
+    std::lock_guard<std::mutex> g(g_letter_lock);
+    g_letterings[g_letter_pending.body_texture] = g_letter_pending;
+  } else {
+    g_letter_waiting = false;
+  }
+}
+
 using Action = rex::graphics::GuestDrawAction;
 
 Action Players(const rex::graphics::GuestDrawInfo& d) {
   bool player = false;
   for (uint64_t vs : kPlayerShaders) player |= d.vertex_shader_hash == vs;
+  if (player) Letters(d);
   const bool first = player && !g_last_was_player;
   g_last_was_player = player;
   if (!player) return Action::kKeep;
@@ -97,6 +131,38 @@ Action Observe(const rex::graphics::GuestDrawInfo& d) {
         REXLOG_INFO("draw seq: vs {:016X} ps {:016X} indices {:6} prim {:2} at {:08X} vf0 {:08X}", d.vertex_shader_hash,
                     d.pixel_shader_hash, d.index_count, d.primitive_type, d.index_base,
                     d.registers[0x4800] & ~3u);
+        // NBAJAM_DRAW_TEXTURES=1: and the textures bound (fetch constants of type 2)
+        static const bool textures = NbaEnvOn("NBAJAM_DRAW_TEXTURES");
+        // and the pixel shader's c192..c200 (pixel constants are c256+ in the register file) and
+        // bools b128.. (the jersey's name/number placement)
+        if (textures && d.vertex_shader_hash == 0x277BACA6F063FB8Cull) {
+          for (int c = 192; c <= 255; c = c == 200 ? 253 : c + 1) {
+            const float* v = reinterpret_cast<const float*>(d.registers + 0x4000 + (256 + c) * 4);
+            REXLOG_INFO("draw seq:   c{}: {} {} {} {}", c, v[0], v[1], v[2], v[3]);
+          }
+          REXLOG_INFO("draw seq:   b128..159: {:08X}", d.registers[0x4904]);
+        }
+        for (int slot = 0; textures && slot < 32; ++slot) {
+          const uint32_t* f = d.registers + 0x4800 + slot * 6;
+          if ((f[0] & 3) != 2) continue;
+          REXLOG_INFO("draw seq:   tex {:2}: {:08X} fmt {:2} {}x{} tiled {} ({:08X} {:08X} {:08X} {:08X})", slot,
+                      f[1] & 0xFFFFF000u, f[1] & 0x3F, (f[2] & 0x1FFF) + 1, ((f[2] >> 13) & 0x1FFF) + 1, f[0] >> 31,
+                      f[0], f[1], f[2], f[3]);
+          // NBAJAM_DRAW_DUMP=folder: each 32-bit texture's bytes as they are in memory (tiled,
+          // pitch x height rounded to 32), once per address, for tools to look at
+          static const std::string dump = NbaEnv("NBAJAM_DRAW_DUMP");
+          static std::set<uint32_t> dumped;
+          const uint32_t at = f[1] & 0xFFFFF000u;
+          if (!dump.empty() && (f[1] & 0x3F) == 6 && dumped.insert(at).second) {
+            const uint32_t pitch = ((f[0] >> 22) & 0x1FF) * 32, h = (((f[2] >> 13) & 0x1FFF) + 32) & ~31u;
+            char name[64];
+            std::snprintf(name, sizeof(name), "/%08X_%ux%u_p%u.raw", at, (f[2] & 0x1FFF) + 1, h, pitch);
+            if (FILE* o = std::fopen((dump + name).c_str(), "wb")) {
+              std::fwrite(reinterpret_cast<const uint8_t*>(NbaGuestBase()) + 0xA0000000ull + at, 1, size_t(pitch) * h * 4, o);
+              std::fclose(o);
+            }
+          }
+        }
       }
       Key k{d.vertex_shader_hash, d.pixel_shader_hash, d.index_count, d.primitive_type};
       auto [it, fresh] = g_window.try_emplace(k);
@@ -120,6 +186,13 @@ Action Observe(const rex::graphics::GuestDrawInfo& d) {
 }
 
 }  // namespace
+
+std::vector<NbaJerseyLettering> NbaJerseyLetterings() {
+  std::lock_guard<std::mutex> g(g_letter_lock);
+  std::vector<NbaJerseyLettering> out;
+  for (const auto& [k, l] : g_letterings) out.push_back(l);
+  return out;
+}
 
 void NbaDrawHookStart() {
   g_log = NbaEnvOn("NBAJAM_DRAW_LOG");
