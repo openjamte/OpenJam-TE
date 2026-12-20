@@ -182,7 +182,7 @@ bool Load() {
     return false;
   }
   for (const Part& p : g_parts) g_have_build[p.build] = true;
-  // the characters: the game folder's, then the exe's (the first of a name wins), 8 at most
+  // the characters: the game folder's, then the exe's (the first of a name wins), 16 at most
   std::vector<std::filesystem::path> dirs;
   const std::string root = REXCVAR_GET(game_data_root);
   if (!root.empty()) dirs.push_back(NbaPathFromUtf8(root) / "characters");
@@ -194,7 +194,7 @@ bool Load() {
       if (e.path().extension() == ".bin") files.push_back(e.path());
     std::sort(files.begin(), files.end());
     for (const auto& file : files) {
-      if (g_characters.size() >= 8) break;
+      if (g_characters.size() >= 16) break;
       Character c;
       c.name = file.stem().string();
       if (std::any_of(g_characters.begin(), g_characters.end(), [&](const Character& o) { return o.name == c.name; }))
