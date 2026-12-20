@@ -9,6 +9,14 @@
 void NbaLivePoseSeen(uint32_t skeleton, uint32_t joints);
 // ...and once the pose is written: kept for the renderer, then hidden from the game if asked.
 void NbaLivePoseDone(uint32_t skeleton);
+// The skeleton being posed on the calling thread just now, 0 if none.
+uint32_t NbaLivePosing();
+// A dunk or alley-oop animation playing (src/anim_probe.cpp): the latest seen in the last
+// `within_ms` - its skeleton (0 if it wasn't seen being posed), kind (1 dunk, 2 alley-oop) and
+// name. False if none.
+// How many dunks (and alley-oops) have started so far.
+uint32_t NbaDunkCount();
+bool NbaDunkClipPlaying(uint64_t within_ms, uint32_t* skeleton, int* kind, const char** name);
 
 // Hide the game's own players (their poses lose all size once we've kept them).
 void NbaLivePoseHide(bool hide);
@@ -46,3 +54,20 @@ uint32_t NbaLiveSkeletonOf(uint32_t player);
 
 // The game's camera as it renders: View and Projection, row-vector (clip = [p 1] * view * proj).
 bool NbaLiveCamera(float view[16], float proj[16]);
+
+// A whole frame of the game's: every skeleton as the frame left it (all its passes in), and the
+// camera then. NbaLiveSkeletons and NbaLiveCamera read whatever is there at the moment - some
+// players a frame on from the others, the camera from either.
+struct NbaLiveFrame {
+  uint64_t id = 0;   // counts up, a frame at a time
+  uint64_t ms = 0;   // NbaNowMs when it was complete
+  bool cam_ok = false;
+  float V[16] = {}, P[16] = {};
+  int n = 0;
+  NbaLiveSkeleton skels[8];
+};
+// The latest; false when there's none lately (not in a match, or the pose hook isn't there).
+bool NbaLiveLatestFrame(NbaLiveFrame* out);
+// A skeleton's newest finished pose, for a draw the game is making now: the frame being posed,
+// once all its skeletons are; till then the last one's (any thread).
+bool NbaLiveNewestPose(uint32_t skeleton, NbaLiveSkeleton* out);

@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -55,7 +56,7 @@ struct Vertex {
 };
 struct Part {
   std::string name;
-  uint32_t role = 3;   // 0 skin, 1 jersey, 2 shoes
+  uint32_t role = 3;   // 0 skin, 1 jersey, 2 shoes, 4 a character's own (its picture, its own head)
   int build = 0;       // 0 average, 1 thin, 2 ripped (by name: THIN_BODY, RIPPED_SHOES, ...)
   std::vector<Bone> bones;
   std::vector<Vertex> verts;
@@ -63,7 +64,11 @@ struct Part {
 };
 
 std::vector<Part> g_parts;
-bool g_have_build[3] = {};   // which builds the model file has (an old one: average only)
+bool g_have_build[3] = {};
+// a character brought in (import_model.py): its one picture, and whether its head replaces the game's
+int g_model_tex_w = 0, g_model_tex_h = 0;
+std::vector<uint8_t> g_model_tex;
+bool g_own_heads = false;   // which builds the model file has (an old one: average only)
 bool g_loaded = false, g_load_failed = false;
 std::atomic<bool> g_on{false};
 std::atomic<bool> g_cull{true};
@@ -82,6 +87,18 @@ struct Seen {
 constexpr int kSeen = 32;   // (the afterimages reach back up to 1 + 8 x 3)
 Seen g_seen[kSeen];
 int g_seen_at = 0;
+
+// What the game's player draw needs to pose the scene's bodies again (NbaLiveRenderAtPlayers):
+// the scene as made, and where each skeleton's bones are in it
+struct Repose {
+  uint32_t skeleton;
+  int joints;
+  std::vector<std::pair<size_t, uint32_t>> parts;   // the model's part, its first matrix
+};
+std::mutex g_repose_lock;
+std::shared_ptr<const rex::graphics::ExternalScene> g_repose_base;
+std::vector<Repose> g_repose;
+float g_repose_vp[16];
 
 template <typename T>
 bool Get(std::ifstream& f, T* v, size_t n = 1) {
@@ -131,8 +148,23 @@ bool Load() {
     REXLOG_INFO("live render: {} - {} vertices, {} triangles, {} bones", p.name, nv, nt, nb);
     g_parts.push_back(std::move(p));
   }
+  // the character's picture, after the parts: "TEXR" u32 w, h, RGBA
+  char tag[4];
+  uint32_t tw = 0, th = 0;
+  if (Get(f, tag, 4) && std::memcmp(tag, "TEXR", 4) == 0 && Get(f, &tw) && Get(f, &th) && tw <= 1024 && th <= 1024) {
+    g_model_tex.resize(size_t(tw) * th * 4);
+    if (Get(f, g_model_tex.data(), g_model_tex.size())) {
+      g_model_tex_w = int(tw);
+      g_model_tex_h = int(th);
+    } else {
+      g_model_tex.clear();
+    }
+  }
   g_loaded = true;
-  for (const Part& p : g_parts) g_have_build[p.build] = true;
+  for (const Part& p : g_parts) {
+    g_have_build[p.build] = true;
+    g_own_heads |= p.role == 4;
+  }
   return true;
 }
 
@@ -196,7 +228,8 @@ float Clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 // jersey (y 0), his body tinted as the game tints it (y 512; in the pass), his shoes (y 1024,
 // 256 square) - then a row of the game's matcaps (y 1536; in the pass), and a white patch for
 // skin in the corner.
-constexpr int kAtlasW = 2048, kAtlasH = 3328, kDressed = 4;   // (below 2048: the street court's)
+constexpr int kAtlasW = 2048, kAtlasH = 4352, kDressed = 4;   // (below 2048: the street court's)
+constexpr int kModelY = 3328;   // a character's own picture (1024 x 1024 at most), at the left
 constexpr int kJerseyY = 0, kBodyY = 512, kShoesY = 1024;
 constexpr float kWhiteU = (kAtlasW - 4.0f) / kAtlasW, kWhiteV = (kAtlasH - 4.0f) / kAtlasH;
 
@@ -523,9 +556,260 @@ void CopyPic(std::vector<uint8_t>& atlas, const Pic& p, int x0, int y0) {
   for (int y = 0; y < p.h && !p.rgba.empty(); ++y)
     std::memcpy(&atlas[(size_t(y0 + y) * kAtlasW + x0) * 4], &p.rgba[size_t(y) * p.w * 4], size_t(p.w) * 4);
 }
+// ---- the skies made here (NbaLiveFx::sky 2..5), in the backdrop's place in the atlas: the sky
+// (seamless across, so it repeats round the eye; its horizon kSkyHorizon rows down, the ground's
+// haze below), a sun or moon (blended over the sky), and a skyline strip (mountains, a city: its
+// foot on the horizon, blended over the sun). Drawn flat on the screen behind everything, at the
+// horizon our court's floor runs to (SkyScene).
+constexpr int kSkyX = 0, kSkyY = 2048, kSkyW = 1536, kSkyH = 576, kSkyHorizon = 440;
+constexpr int kRidgeX = 0, kRidgeY = 2624, kRidgeW = 1536, kRidgeH = 128;
+constexpr int kSunX = 1536, kSunY = 2048, kSunSize = 512;
+// the grid's and the neon lines' glow: across (x) a core and a glow, the same all along
+constexpr int kLineX = 1920, kLineY = 1536;
+struct SkyPics {
+  int sky = -1;
+  Pic sky_pic, sun, ridge;
+  bool has_sun = false, has_ridge = false;
+};
+SkyPics g_sky_pics;
+
+float Smooth01(float e0, float e1, float x) {
+  const float t = Clamp01((x - e0) / (e1 - e0));
+  return t * t * (3 - 2 * t);
+}
+void Mix3(float* o, const float* a, const float* b, float t) {
+  for (int k = 0; k < 3; ++k) o[k] = a[k] + (b[k] - a[k]) * t;
+}
+void PutPx(Pic& p, int x, int y, const float c[3], float a) {
+  uint8_t* o = &p.rgba[(size_t(y) * p.w + x) * 4];
+  for (int k = 0; k < 3; ++k) o[k] = uint8_t(std::lround(Clamp01(c[k]) * 255));
+  o[3] = uint8_t(std::lround(Clamp01(a) * 255));
+}
+void AddPx(Pic& p, int x, int y, const float c[3], float amount) {
+  x = ((x % p.w) + p.w) % p.w;   // across: round the seam
+  if (y < 0 || y >= p.h) return;
+  uint8_t* o = &p.rgba[(size_t(y) * p.w + x) * 4];
+  for (int k = 0; k < 3; ++k) o[k] = uint8_t(std::min(255L, o[k] + std::lround(Clamp01(c[k] * amount) * 255)));
+}
+// noise that repeats every `period` across (for the seamless sky)
+float WrapNoise(float x, float y, int period, int seed) {
+  const int x0 = int(std::floor(x)), y0 = int(std::floor(y));
+  float fx = x - x0, fy = y - y0;
+  fx = fx * fx * (3 - 2 * fx);
+  fy = fy * fy * (3 - 2 * fy);
+  auto h = [&](int i, int j) { return Hash2(((i % period) + period) % period, j, seed); };
+  const float a = h(x0, y0), b = h(x0 + 1, y0), c = h(x0, y0 + 1), d = h(x0 + 1, y0 + 1);
+  return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
+}
+
+void MakeSky(int sky, SkyPics& out) {
+  out.sky = sky;
+  out.sky_pic.w = kSkyW; out.sky_pic.h = kSkyH; out.sky_pic.rgba.assign(size_t(kSkyW) * kSkyH * 4, 255);
+  out.sun.w = out.sun.h = kSunSize; out.sun.rgba.assign(size_t(kSunSize) * kSunSize * 4, 0);
+  out.ridge.w = kRidgeW; out.ridge.h = kRidgeH; out.ridge.rgba.assign(size_t(kRidgeW) * kRidgeH * 4, 0);
+  out.has_sun = sky == 2 || sky == 3 || sky == 4;
+  out.has_ridge = sky == 2 || sky == 3;
+  // the sky: colours from the top down to the horizon, then the ground's, by sky
+  struct Stop { float at; float c[3]; };
+  std::vector<Stop> up, down;
+  float glow[3] = {0, 0, 0};   // the horizon's
+  int stars = 0;
+  switch (sky) {
+    case 2:   // synthwave sunset: navy to purple to magenta to orange at the horizon
+      up = {{0.0f, {0.02f, 0.01f, 0.09f}}, {0.45f, {0.16f, 0.03f, 0.30f}}, {0.78f, {0.62f, 0.10f, 0.50f}},
+            {1.0f, {1.0f, 0.42f, 0.34f}}};
+      down = {{0.0f, {0.30f, 0.04f, 0.30f}}, {0.25f, {0.07f, 0.01f, 0.12f}}, {1.0f, {0.02f, 0.0f, 0.05f}}};
+      glow[0] = 1.0f; glow[1] = 0.3f; glow[2] = 0.7f;
+      stars = 260;
+      break;
+    case 3:   // night city: deep blue to violet near the lights
+      up = {{0.0f, {0.01f, 0.02f, 0.07f}}, {0.6f, {0.05f, 0.06f, 0.20f}}, {1.0f, {0.30f, 0.12f, 0.38f}}};
+      down = {{0.0f, {0.10f, 0.05f, 0.18f}}, {0.3f, {0.03f, 0.02f, 0.08f}}, {1.0f, {0.01f, 0.01f, 0.03f}}};
+      glow[0] = 0.5f; glow[1] = 0.3f; glow[2] = 1.0f;
+      stars = 120;
+      break;
+    case 4:   // starfield: black-blue, a nebula
+      up = {{0.0f, {0.0f, 0.0f, 0.02f}}, {0.7f, {0.01f, 0.02f, 0.06f}}, {1.0f, {0.05f, 0.06f, 0.16f}}};
+      down = {{0.0f, {0.03f, 0.03f, 0.10f}}, {0.3f, {0.01f, 0.01f, 0.03f}}, {1.0f, {0.0f, 0.0f, 0.01f}}};
+      glow[0] = 0.3f; glow[1] = 0.5f; glow[2] = 1.0f;
+      stars = 1400;
+      break;
+    default:   // plain dark: nearly black, a faint purple glow on the horizon
+      up = {{0.0f, {0.0f, 0.0f, 0.01f}}, {0.8f, {0.02f, 0.01f, 0.05f}}, {1.0f, {0.10f, 0.03f, 0.16f}}};
+      down = {{0.0f, {0.06f, 0.02f, 0.10f}}, {0.3f, {0.01f, 0.0f, 0.03f}}, {1.0f, {0.0f, 0.0f, 0.01f}}};
+      glow[0] = 0.6f; glow[1] = 0.2f; glow[2] = 0.8f;
+      break;
+  }
+  auto ramp = [](const std::vector<Stop>& st, float t, float* c) {
+    for (size_t i = 1; i < st.size(); ++i)
+      if (t <= st[i].at || i + 1 == st.size()) {
+        Mix3(c, st[i - 1].c, st[i].c, Clamp01((t - st[i - 1].at) / std::max(1e-4f, st[i].at - st[i - 1].at)));
+        return;
+      }
+  };
+  for (int y = 0; y < kSkyH; ++y)
+    for (int x = 0; x < kSkyW; ++x) {
+      float c[3];
+      if (y < kSkyHorizon) {
+        ramp(up, float(y) / kSkyHorizon, c);
+        if (sky == 4) {   // the nebula: two colours of soft noise in a band
+          const float u = float(x) / kSkyW * 8, v = float(y) / kSkyHorizon * 4;
+          float n = 0, amp = 0.5f, f = 1;
+          for (int o = 0; o < 5; ++o, amp *= 0.5f, f *= 2) n += amp * WrapNoise(u * f, v * f, 8 * int(f), 11 + o);
+          const float band = Smooth01(0.5f, 0.0f, std::abs(float(y) / kSkyHorizon - 0.35f - 0.1f * std::sin(u * 0.785f)));
+          const float a = Clamp01((n - 0.45f) * 2.5f) * band;
+          const float c1[3] = {0.45f, 0.1f, 0.6f}, c2[3] = {0.1f, 0.5f, 0.7f};
+          float neb[3];
+          Mix3(neb, c1, c2, WrapNoise(u * 2, v * 2, 16, 99));
+          for (int k = 0; k < 3; ++k) c[k] += neb[k] * a * 0.7f;
+        }
+      } else {
+        ramp(down, float(y - kSkyHorizon) / (kSkyH - kSkyHorizon), c);
+      }
+      // the horizon's glow, both ways from it
+      const float d = std::abs(float(y - kSkyHorizon));
+      const float g = std::exp(-d / 6) * 0.9f + std::exp(-d / 40) * 0.25f;
+      for (int k = 0; k < 3; ++k) c[k] += glow[k] * g;
+      PutPx(out.sky_pic, x, y, c, 1);
+    }
+  for (int i = 0; i < stars; ++i) {   // stars: fewer and fainter toward the horizon
+    const int x = int(Hash2(i, 1, 5) * kSkyW), y = int(std::pow(Hash2(i, 2, 5), 1.6f) * kSkyHorizon * 0.92f);
+    const float b = (0.35f + 0.65f * Hash2(i, 3, 5)) * (1 - float(y) / kSkyHorizon);
+    const float white[3] = {0.9f + 0.1f * Hash2(i, 4, 5), 0.9f, 1.0f};
+    AddPx(out.sky_pic, x, y, white, b);
+    if (Hash2(i, 6, 5) > 0.85f) {   // a few bigger ones
+      AddPx(out.sky_pic, x + 1, y, white, b * 0.5f);
+      AddPx(out.sky_pic, x - 1, y, white, b * 0.5f);
+      AddPx(out.sky_pic, x, y + 1, white, b * 0.5f);
+      AddPx(out.sky_pic, x, y - 1, white, b * 0.5f);
+    }
+  }
+  // the sun / moon / planet: a disc in a soft halo
+  if (out.has_sun) {
+    const float R = kSunSize * 0.36f, cx = kSunSize / 2.0f, cy = kSunSize / 2.0f;
+    for (int y = 0; y < kSunSize; ++y)
+      for (int x = 0; x < kSunSize; ++x) {
+        const float dx = x + 0.5f - cx, dy = y + 0.5f - cy, r = std::sqrt(dx * dx + dy * dy);
+        const float t = Clamp01((dy + R) / (2 * R));   // 0 the top .. 1 the bottom
+        float c[3] = {0, 0, 0}, a = 0, halo_c[3] = {0, 0, 0};
+        float halo = 0;
+        if (sky == 2) {   // the synthwave sun: yellow to pink, cut by bands thicker toward its foot
+          const float top[3] = {1.0f, 0.93f, 0.35f}, bottom[3] = {1.0f, 0.18f, 0.55f};
+          Mix3(c, top, bottom, t);
+          a = Smooth01(R + 1.0f, R - 1.0f, r);
+          if (t > 0.45f) {
+            const float band = (t - 0.45f) / 0.55f;   // 0 .. 1 down the lower part
+            const float period = 0.11f, phase = std::fmod((t - 0.45f), period) / period;
+            if (phase < 0.15f + 0.45f * band) a = 0;
+          }
+          halo_c[0] = 1.0f; halo_c[1] = 0.3f; halo_c[2] = 0.6f;
+          halo = 0.55f * std::exp(-std::max(0.0f, r - R) / (R * 0.18f));
+        } else if (sky == 3) {   // the moon: pale, a few darker seas
+          const float pale[3] = {0.92f, 0.92f, 1.0f};
+          std::memcpy(c, pale, sizeof(c));
+          const float sea = Clamp01((ValueNoise(x / 40.0f, y / 40.0f, 3) - 0.55f) * 3);
+          for (float& k : c) k *= 1 - 0.25f * sea;
+          a = Smooth01(R * 0.62f + 1, R * 0.62f - 1, r);
+          halo_c[0] = 0.6f; halo_c[1] = 0.65f; halo_c[2] = 1.0f;
+          halo = 0.35f * std::exp(-std::max(0.0f, r - R * 0.62f) / (R * 0.25f));
+        } else {   // the planet: blue to violet, lit from one side, a thin atmosphere
+          const float lit = Clamp01(0.25f + 0.9f * (-dx - dy * 0.5f) / R);
+          const float c1[3] = {0.15f, 0.35f, 0.85f}, c2[3] = {0.5f, 0.15f, 0.7f};
+          Mix3(c, c1, c2, Clamp01(ValueNoise(x / 30.0f, y / 10.0f, 7)));
+          for (float& k : c) k *= 0.2f + 0.8f * lit;
+          a = Smooth01(R * 0.8f + 1, R * 0.8f - 1, r);
+          halo_c[0] = 0.4f; halo_c[1] = 0.7f; halo_c[2] = 1.0f;
+          halo = 0.6f * std::exp(-std::abs(r - R * 0.8f) / (R * 0.05f));
+        }
+        // the halo under the disc, blended as one picture: colour by how much is disc
+        const float aa = a + halo * (1 - a);
+        float o[3];
+        for (int k = 0; k < 3; ++k) o[k] = aa > 0 ? (c[k] * a + halo_c[k] * halo * (1 - a)) / aa : 0;
+        PutPx(out.sun, x, y, o, aa);
+      }
+  }
+  // the skyline: mountains (synthwave) or a city (night city), its foot the strip's last row
+  if (out.has_ridge) {
+    std::vector<float> top(kRidgeW, float(kRidgeH));   // rows from the top where it starts
+    std::vector<int> building(kRidgeW, -1);
+    if (sky == 2) {
+      for (int x = 0; x < kRidgeW; ++x) {
+        const float u = float(x) / kRidgeW * 6.2832f;
+        float h = 0.35f + 0.22f * std::sin(u * 3 + 1) + 0.15f * std::sin(u * 7 + 2) + 0.08f * std::sin(u * 17 + 0.5f) +
+                  0.05f * std::sin(u * 31);
+        top[size_t(x)] = kRidgeH * (1 - Clamp01(h) * 0.85f);
+      }
+    } else {
+      int x = 0, id = 0;
+      while (x < kRidgeW) {
+        const int w = 14 + int(Hash2(id, 1, 9) * 40);
+        const float h = 0.15f + 0.8f * std::pow(Hash2(id, 2, 9), 1.5f);
+        for (int i = x; i < std::min(kRidgeW, x + w); ++i) { top[size_t(i)] = kRidgeH * (1 - h); building[size_t(i)] = id; }
+        x += w + int(Hash2(id, 3, 9) * 4);
+        ++id;
+      }
+    }
+    for (int y = 0; y < kRidgeH; ++y)
+      for (int x = 0; x < kRidgeW; ++x) {
+        const float t = top[size_t(x)];
+        if (y + 0.5f < t - 2.5f) continue;
+        float c[3], a = 1;
+        if (sky == 2) {
+          // dark violet rock; a hot pink edge on the ridge, and wire lines down its slopes
+          const float rock[3] = {0.07f, 0.01f, 0.13f}, edge[3] = {1.0f, 0.25f, 0.8f};
+          const float e = std::exp(-std::abs(y + 0.5f - t) / 1.2f);
+          const float wire = (x % 48 < 2) ? 0.35f * Clamp01((y - t) / 30) : 0;
+          Mix3(c, rock, edge, Clamp01(e + wire));
+          a = Clamp01(t - (y + 0.5f) < 0 ? 1 : 1 - (t - (y + 0.5f)) / 2.5f) ;
+          if (y + 0.5f < t) a = e;   // only the glow above the edge
+        } else {
+          // dark buildings, a lit window here and there, a neon line on some roofs
+          const int id = building[size_t(x)];
+          const float wall[3] = {0.02f, 0.02f, 0.05f};
+          std::memcpy(c, wall, sizeof(c));
+          if (id < 0) continue;
+          if (y + 0.5f < t) {   // a roof line's glow
+            if (Hash2(id, 4, 9) < 0.35f) {
+              const float neon[3] = {Hash2(id, 5, 9) < 0.5f ? 1.0f : 0.2f, 0.3f, 1.0f};
+              std::memcpy(c, neon, sizeof(c));
+              a = std::exp(-(t - (y + 0.5f)) / 1.0f);
+            } else {
+              continue;
+            }
+          } else if ((x % 4) < 2 && (y % 5) < 2 && y > t + 3 && Hash2(x / 4, y / 5, id + 17) < 0.28f) {
+            const float lit[3] = {1.0f, 0.85f, 0.5f}, cyan[3] = {0.4f, 0.9f, 1.0f};
+            std::memcpy(c, Hash2(id, 6, 9) < 0.3f ? cyan : lit, sizeof(c));
+            for (float& k : c) k *= 0.6f + 0.4f * Hash2(x, y, 3);
+          }
+        }
+        PutPx(out.ridge, x, y, c, a);
+      }
+  }
+}
+
+void LineGlowInto(std::vector<uint8_t>& atlas) {
+  for (int y = 0; y < kGlowSize; ++y)
+    for (int x = 0; x < kGlowSize; ++x) {
+      const float u = (x + 0.5f) / kGlowSize * 2 - 1;
+      const float a = (std::exp(-u * u * 90) + 0.45f * std::exp(-u * u * 9)) * Clamp01(1 - std::abs(u));
+      uint8_t* o = &atlas[(size_t(kLineY + y) * kAtlasW + kLineX + x) * 4];
+      o[0] = o[1] = o[2] = 255;
+      o[3] = uint8_t(std::lround(Clamp01(a) * 255));
+    }
+}
+
 void CourtInto(std::vector<uint8_t>& atlas) {
   CourtLoad();
-  CopyPic(atlas, g_court.backdrop, 0, kBackdropY);
+  LineGlowInto(atlas);
+  const int sky = NbaLiveSkyOf(NbaLiveRenderFx());
+  if (sky != 1) {   // a sky made here in the backdrop's place
+    if (g_sky_pics.sky != sky) MakeSky(sky, g_sky_pics);
+    CopyPic(atlas, g_sky_pics.sky_pic, kSkyX, kSkyY);
+    CopyPic(atlas, g_sky_pics.ridge, kRidgeX, kRidgeY);
+    CopyPic(atlas, g_sky_pics.sun, kSunX, kSunY);
+  } else {
+    CopyPic(atlas, g_court.backdrop, 0, kBackdropY);
+  }
   CopyPic(atlas, g_court.asphalt, kAsphaltX, kAsphaltY);
   CopyPic(atlas, g_court.fence, kFenceX, kFenceY);
   CopyPic(atlas, g_court.chain, kChainX, kChainY);
@@ -751,10 +1035,13 @@ void Dress() {
         if (id >= 0) d.stat_id = id;
       }
   }
+  // one asked at a time, in turn: one the swap can't place mustn't keep the rest waiting
   static uint64_t asked = 0;
-  for (Dressed& d : g_dressed) {
+  static int ask_next = 0;
+  for (int n = 0; n < kDressed && now - asked >= 250; ++n) {
+    Dressed& d = g_dressed[ask_next];
+    ask_next = (ask_next + 1) % kDressed;
     if (!d.skeleton || d.have) continue;
-    if (now - asked < 250) break;
     asked = now;
     if (NbaPlayerSwapKitOf(d.who, &d.kit)) {
       d.have = true;
@@ -804,6 +1091,9 @@ void Dress() {
   std::vector<uint8_t> atlas(size_t(kAtlasW) * kAtlasH * 4, 0);
   for (int y = kAtlasH - 8; y < kAtlasH; ++y)
     std::memset(&atlas[(size_t(y) * kAtlasW + kAtlasW - 8) * 4], 255, 8 * 4);
+  for (int y = 0; y < g_model_tex_h; ++y)
+    std::memcpy(&atlas[(size_t(kModelY + y) * kAtlasW) * 4], &g_model_tex[size_t(y) * g_model_tex_w * 4],
+                size_t(g_model_tex_w) * 4);
   for (int i = 0; i < kDressed; ++i) {
     Dressed& d = g_dressed[i];
     if (!d.have) continue;
@@ -880,13 +1170,22 @@ void NbaLiveRenderSet(bool on) {
   if (!on) NbaLivePoseHide(false);
 }
 
+// Until every player on court is dressed (his kit found: the first second or two of a match, as
+// "tonight's matchup" shows them) ours aren't drawn and the game's stay
+std::atomic<bool> g_all_dressed{false};
+bool NbaLiveRenderOwnHeads() { return g_loaded && g_own_heads; }
+
 int NbaLiveRenderPassMode() {
   if (!g_on || !InPass() || !g_mesh_live) return 0;
   static const bool show_game = NbaEnvOn("NBAJAM_LIVE_RENDER_SHOW_GAME");
-  return show_game || !g_hide_game ? 2 : 1;
+  return show_game || !g_hide_game || !g_all_dressed ? 2 : 1;
 }
 
 static void MeshOff() {
+  {
+    std::lock_guard<std::mutex> g(g_repose_lock);
+    g_repose_base.reset();
+  }
   if (g_mesh_live.exchange(false)) rex::graphics::SetExternalScene(nullptr);
 }
 void NbaLiveRenderHideGame(bool hide) { g_hide_game = hide; }
@@ -899,6 +1198,13 @@ NbaLiveFx NbaLiveRenderFx() {
                       lasers = NbaEnv("NBAJAM_LIVE_LASERS"), shadows = NbaEnv("NBAJAM_LIVE_SHADOWS");
     if (NbaEnvOn("NBAJAM_COURT_NO_CROWD")) fx.hide_crowd = true;
     if (NbaEnvOn("NBAJAM_COURT_STREET")) fx.street = true;
+    // NBAJAM_COURT_NEON=1 (the neon court, grid on); NBAJAM_COURT_SKY=n; NBAJAM_GRID=height[,speed]
+    if (NbaEnvOn("NBAJAM_COURT_NEON")) { fx.neon = true; fx.grid = true; }
+    if (!NbaEnv("NBAJAM_COURT_SKY").empty()) fx.sky = std::atoi(NbaEnv("NBAJAM_COURT_SKY").c_str());
+    if (const std::string g = NbaEnv("NBAJAM_GRID"); !g.empty()) {
+      fx.grid = true;
+      std::sscanf(g.c_str(), "%f,%f", &fx.grid_height, &fx.grid_speed);
+    }
     if (!shadows.empty()) {
       const float t = float(std::atof(shadows.c_str()));
       fx.shadows = t > 0;
@@ -942,11 +1248,17 @@ bool NbaLiveHideCrowd() {
   (void)NbaLiveRenderFx();   // (the test variables, once)
   return g_hide_crowd.load(std::memory_order_relaxed);
 }
-bool NbaCourtOwnFloor() { return g_own_floor; }
+static std::atomic<bool> g_neon{false};
+bool NbaCourtOwnFloor() { return g_own_floor || g_neon.load(std::memory_order_relaxed); }
 bool NbaLiveStreetCourt() {
   (void)NbaLiveRenderFx();
-  return g_street.load(std::memory_order_relaxed);
+  return g_street.load(std::memory_order_relaxed) || g_neon.load(std::memory_order_relaxed);
 }
+bool NbaLiveNeonCourt() {
+  (void)NbaLiveRenderFx();
+  return g_neon.load(std::memory_order_relaxed);
+}
+int NbaLiveSkyOf(const NbaLiveFx& fx) { return fx.sky > 0 ? fx.sky : fx.neon ? 2 : 1; }
 void NbaLiveRenderSetFx(const NbaLiveFx& in) {
   NbaLiveFx fx = in;
   for (int k = 0; k < 3; ++k) {
@@ -965,7 +1277,23 @@ void NbaLiveRenderSetFx(const NbaLiveFx& in) {
   fx.laser_bright = std::clamp(fx.laser_bright, 0.0f, 4.0f);
   fx.laser_speed = std::clamp(fx.laser_speed, 0.0f, 10.0f);
   g_hide_crowd.store(fx.hide_crowd, std::memory_order_relaxed);
+  if (fx.neon) fx.street = false;   // one court of ours
+  fx.sky = std::clamp(fx.sky, 0, 5);
+  fx.grid_height = std::clamp(fx.grid_height, -30.0f, 30.0f);
+  fx.grid_spacing = std::clamp(fx.grid_spacing, 2.0f, 30.0f);
+  fx.grid_bright = std::clamp(fx.grid_bright, 0.0f, 4.0f);
+  for (float* o : {&fx.smoke_opacity, &fx.laser_opacity, &fx.particle_opacity, &fx.trail_opacity, &fx.grid_opacity,
+                   &fx.neon_line_opacity})
+    *o = std::clamp(*o, 0.0f, 1.0f);
+  fx.grid_speed = std::clamp(fx.grid_speed, 0.0f, 80.0f);
+  for (float& c : fx.grid_colour) c = std::clamp(c, 0.0f, 1.0f);
+  for (float& c : fx.neon_line_colour) c = std::clamp(c, 0.0f, 1.0f);
+  {   // a new sky: the atlas again (its pictures are made then)
+    std::lock_guard<std::mutex> g(g_fx_lock);
+    if (NbaLiveSkyOf(fx) != NbaLiveSkyOf(g_fx)) g_atlas_dirty = true;
+  }
   g_street.store(fx.street, std::memory_order_relaxed);
+  g_neon.store(fx.neon, std::memory_order_relaxed);
   fx.shadow_lights = std::clamp(fx.shadow_lights, 1, 4);
   fx.shadow_strength = std::clamp(fx.shadow_strength, 0.0f, 0.95f);
   fx.shadow_height = std::clamp(fx.shadow_height, 15.0f, 150.0f);
@@ -987,6 +1315,15 @@ void NbaLiveRenderLight(float rgb[3], float* rim) {
 }
 
 void NbaLiveRenderSettings(bool save) {
+  {   // on / off, and in place of the game's players (the panel's two ticks; the demo sets them)
+    bool on = g_on, hide = g_hide_game;
+    NbaSettingB(save, "live_render.on", on);
+    NbaSettingB(save, "live_render.hide_game", hide);
+    if (!save) {
+      if (on != g_on) NbaLiveRenderSet(on);
+      g_hide_game = hide;
+    }
+  }
   NbaLiveFx fx = NbaLiveRenderFx();
   auto rgb = [&](const std::string& key, float* c) {
     NbaSettingF(save, key + "_r", c[0]);
@@ -1011,6 +1348,22 @@ void NbaLiveRenderSettings(bool save) {
   NbaSettingF(save, "live_render.laser_speed", fx.laser_speed);
   NbaSettingB(save, "court.hide_crowd", fx.hide_crowd);
   NbaSettingB(save, "court.street", fx.street);
+  NbaSettingB(save, "court.neon", fx.neon);
+  NbaSettingB(save, "court.neon_lines", fx.neon_lines);
+  rgb("court.neon_line_colour", fx.neon_line_colour);
+  NbaSettingI(save, "court.sky", fx.sky);
+  NbaSettingB(save, "grid.on", fx.grid);
+  NbaSettingF(save, "grid.height", fx.grid_height);
+  NbaSettingF(save, "grid.spacing", fx.grid_spacing);
+  rgb("grid.colour", fx.grid_colour);
+  NbaSettingF(save, "grid.brightness", fx.grid_bright);
+  NbaSettingF(save, "grid.opacity", fx.grid_opacity);
+  NbaSettingF(save, "live_render.smoke_opacity", fx.smoke_opacity);
+  NbaSettingF(save, "live_render.laser_opacity", fx.laser_opacity);
+  NbaSettingF(save, "live_render.particle_opacity", fx.particle_opacity);
+  NbaSettingF(save, "live_render.trail_opacity", fx.trail_opacity);
+  NbaSettingF(save, "court.neon_line_opacity", fx.neon_line_opacity);
+  NbaSettingF(save, "grid.speed", fx.grid_speed);
   NbaSettingB(save, "live_render.shadows", fx.shadows);
   NbaSettingI(save, "live_render.shadow_lights", fx.shadow_lights);
   NbaSettingF(save, "live_render.shadow_strength", fx.shadow_strength);
@@ -1030,11 +1383,92 @@ void NbaLiveRenderSettings(bool save) {
   if (!save) NbaLiveRenderSetFx(fx);
 }
 
-void NbaLiveRenderFxPanel() {
+// 0..1 shown as a percentage
+static bool OpacitySlider(const char* label, float* v) {
+  float pct = *v * 100.0f;
+  if (!ImGui::SliderFloat(label, &pct, 0.0f, 100.0f, "%.0f%%")) return false;
+  *v = pct / 100.0f;
+  return true;
+}
+
+// The ARENA page (src/live_tweaks.cpp): the new player look on or off, then the court, sky,
+// grid, light and shadows.
+void NbaLiveRenderArenaUi() {
+  bool live = NbaLiveRenderOn();
+  if (ImGui::Checkbox("New player look (experimental)", &live)) NbaLiveRenderSet(live);
+  ImGui::TextDisabled("Redraws the players, with real light and the show.");
+  if (!live) {
+    ImGui::TextDisabled("Turn it on for courts, skies, the grid and lighting.");
+    return;
+  }
+  bool hide = NbaLiveRenderHidesGame();
+  if (ImGui::Checkbox("Hide the game's own players", &hide)) NbaLiveRenderHideGame(hide);
+  NbaLiveRenderArenaPanel();
+}
+
+// The EFFECTS page's show: afterimages, the burning look, particles, smoke, lasers.
+void NbaLiveRenderShowUi() {
+  if (!NbaLiveRenderOn()) {
+    ImGui::TextDisabled("Need the new player look (ARENA page).");
+    return;
+  }
+  NbaLiveRenderShowPanel();
+}
+
+void NbaLiveRenderArenaPanel() {
   NbaLiveFx fx = NbaLiveRenderFx();
   bool set = false;
   const ImGuiColorEditFlags kColour = ImGuiColorEditFlags_NoInputs;
-  if (ImGui::TreeNode("Light")) {
+  ImGui::SeparatorText("COURT");
+  set |= ImGui::Checkbox("No crowd (empty arena)", &fx.hide_crowd);
+  {
+    int court = fx.neon ? 2 : fx.street ? 1 : 0;
+    const int was = court;
+    ImGui::TextUnformatted("Court");
+    ImGui::SameLine();
+    ImGui::RadioButton("Arena", &court, 0);
+    ImGui::SameLine();
+    ImGui::RadioButton("Street", &court, 1);
+    ImGui::SameLine();
+    ImGui::RadioButton("Neon grid", &court, 2);
+    if (court != was) {
+      fx.street = court == 1;
+      fx.neon = court == 2;
+      if (court == 2) fx.grid = true;   // the neon court's floor is the grid
+      set = true;
+    }
+    if (court != 0) {
+      ImGui::Indent();
+      set |= ImGui::Combo("Sky", &fx.sky, "The court's own\0Rooftop (photo)\0Synthwave sunset\0Night city\0Starfield\0Plain dark\0");
+      if (court == 2) {
+        set |= ImGui::Checkbox("Court lines", &fx.neon_lines);
+        ImGui::SameLine();
+        set |= ImGui::ColorEdit3("##neonlines", fx.neon_line_colour, kColour);
+        if (fx.neon_lines) set |= OpacitySlider("Lines' opacity", &fx.neon_line_opacity);
+      }
+      ImGui::Unindent();
+    }
+  }
+  set |= ImGui::Checkbox("Grid", &fx.grid);
+  if (fx.grid && ImGui::TreeNode("Grid##grid")) {
+    set |= ImGui::SliderFloat("Height", &fx.grid_height, -30.0f, 30.0f, "%.1f ft");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Floor")) { fx.grid_height = 0; set = true; }
+    set |= ImGui::SliderFloat("Spacing", &fx.grid_spacing, 2.0f, 30.0f, "%.1f ft");
+    set |= ImGui::ColorEdit3("Colour##grid", fx.grid_colour, kColour);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Pink")) { fx.grid_colour[0] = 1; fx.grid_colour[1] = 0.2f; fx.grid_colour[2] = 0.8f; set = true; }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Cyan")) { fx.grid_colour[0] = 0.15f; fx.grid_colour[1] = 0.9f; fx.grid_colour[2] = 1; set = true; }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Purple")) { fx.grid_colour[0] = 0.6f; fx.grid_colour[1] = 0.25f; fx.grid_colour[2] = 1; set = true; }
+    set |= ImGui::SliderFloat("Brightness##grid", &fx.grid_bright, 0.0f, 3.0f, "%.2f");
+    set |= OpacitySlider("Opacity##grid", &fx.grid_opacity);
+    set |= ImGui::SliderFloat("Scroll speed", &fx.grid_speed, 0.0f, 60.0f, "%.0f ft/s");
+    ImGui::TreePop();
+  }
+  ImGui::SeparatorText("LIGHT");
+  if (ImGui::TreeNode("Colour and rim lights")) {
     set |= ImGui::ColorEdit3("Colour##light", fx.light, kColour);
     ImGui::SameLine();
     if (ImGui::SmallButton("Red")) { fx.light[0] = 1; fx.light[1] = 0.25f; fx.light[2] = 0.15f; fx.rim = 1.6f; set = true; }
@@ -1043,8 +1477,6 @@ void NbaLiveRenderFxPanel() {
     set |= ImGui::SliderFloat("Rim lights", &fx.rim, 0.0f, 4.0f, "%.2f");
     ImGui::TreePop();
   }
-  set |= ImGui::Checkbox("No crowd (empty arena)", &fx.hide_crowd);
-  set |= ImGui::Checkbox("Street court (fence, backdrop)", &fx.street);
   set |= ImGui::Checkbox("Shadows", &fx.shadows);
   if (fx.shadows && ImGui::TreeNode("Player shadows")) {
     set |= ImGui::SliderInt("Lights", &fx.shadow_lights, 1, 4);
@@ -1053,12 +1485,20 @@ void NbaLiveRenderFxPanel() {
     set |= ImGui::SliderFloat("Lights apart", &fx.shadow_spread, 0.0f, 3.0f, "%.2f");
     ImGui::TreePop();
   }
+  if (set) NbaLiveRenderSetFx(fx);
+}
+
+void NbaLiveRenderShowPanel() {
+  NbaLiveFx fx = NbaLiveRenderFx();
+  bool set = false;
+  const ImGuiColorEditFlags kColour = ImGuiColorEditFlags_NoInputs;
   set |= ImGui::Checkbox("Afterimages", &fx.trails);
   if (fx.trails && ImGui::TreeNode("Afterimages##trails")) {
     set |= ImGui::Combo("When", &fx.trail_when, "Dunks\0Any jump\0Moving fast\0");
     set |= ImGui::SliderInt("Ghosts", &fx.trail_count, 1, 8);
     set |= ImGui::SliderInt("Spacing", &fx.trail_gap, 1, 3);
     set |= ImGui::SliderFloat("Brightness", &fx.trail_strength, 0.0f, 3.0f, "%.2f");
+    set |= OpacitySlider("Opacity##trails", &fx.trail_opacity);
     set |= ImGui::ColorEdit3("Colour##trails", fx.trail_colour, kColour);
     ImGui::SameLine();
     if (ImGui::SmallButton("Fire")) { fx.trail_colour[0] = 1; fx.trail_colour[1] = 0.45f; fx.trail_colour[2] = 0.1f; set = true; }
@@ -1076,6 +1516,7 @@ void NbaLiveRenderFxPanel() {
                       "dust where the dunker lands");
   if (fx.particles && ImGui::TreeNode("Particles##particles")) {
     set |= ImGui::SliderFloat("Amount##particles", &fx.particle_amount, 0.0f, 3.0f, "%.2f");
+    set |= OpacitySlider("Opacity##particles", &fx.particle_opacity);
     set |= ImGui::Combo("Confetti", &fx.confetti, "Off\0At dunks\0Falling all the time\0");
     set |= ImGui::Checkbox("Dust at landings", &fx.dust);
     ImGui::TreePop();
@@ -1083,6 +1524,7 @@ void NbaLiveRenderFxPanel() {
   set |= ImGui::Checkbox("Smoke on the court", &fx.smoke);
   if (fx.smoke && ImGui::TreeNode("Smoke")) {
     set |= ImGui::SliderFloat("Thickness", &fx.smoke_thick, 0.5f, 10.0f, "%.1f");
+    set |= OpacitySlider("Opacity##smoke", &fx.smoke_opacity);
     set |= ImGui::SliderFloat("Height", &fx.smoke_height, 2.0f, 30.0f, "%.1f");
     ImGui::SameLine();
     ImGui::TextDisabled("(rims 13.4)");
@@ -1102,6 +1544,7 @@ void NbaLiveRenderFxPanel() {
     }
     set |= ImGui::SliderFloat("Width", &fx.laser_width, 0.05f, 2.0f, "%.2f");
     set |= ImGui::SliderFloat("Brightness", &fx.laser_bright, 0.0f, 3.0f, "%.2f");
+    set |= OpacitySlider("Opacity##lasers", &fx.laser_opacity);
     set |= ImGui::SliderFloat("Sweep speed", &fx.laser_speed, 0.0f, 5.0f, "%.2f");
     ImGui::TreePop();
   }
@@ -1128,17 +1571,34 @@ void NbaLiveRenderDraw() {
   // by their sizes
   NbaLivePoseHide(g_hide_game && !show_game && !InPass());
   Dress();
-  {   // the game as it is now - a new entry only when it has moved on (we draw far more often
-      // than it updates), so "back" counts the game's updates
+  {   // the game's frames, whole (live_pose.cpp): a new entry for each, so "back" counts frames.
+      // NBAJAM_LIVE_FRAMES=0 (tests): the old way - whatever is there when we draw, a new entry
+      // whenever any of it has changed (players caught mid-frame, the camera from either side)
+    static const bool frames = NbaEnv("NBAJAM_LIVE_FRAMES") != "0";
+    static NbaLiveFrame frame;
+    static uint64_t frame_id = 0;
     static Seen now;
-    now.ok = NbaLiveCamera(now.V, now.P);
-    now.n = now.ok ? NbaLiveSkeletons(now.skels, 8) : 0;
-    const Seen& last = g_seen[g_seen_at];
-    bool moved = now.ok != last.ok || now.n != last.n || std::memcmp(now.V, last.V, sizeof(now.V)) != 0;
-    for (int k = 0; k < now.n && !moved; ++k)
-      moved = now.skels[k].skeleton != last.skels[k].skeleton ||
-              std::memcmp(now.skels[k].p, last.skels[k].p, sizeof(float) * 3 * size_t(now.skels[k].joints)) != 0 ||
-              std::memcmp(now.skels[k].q, last.skels[k].q, sizeof(float) * 4 * size_t(now.skels[k].joints)) != 0;
+    bool moved = false;
+    if (frames && NbaLiveLatestFrame(&frame)) {
+      if (frame.id != frame_id) {
+        frame_id = frame.id;
+        now.ok = frame.cam_ok;
+        std::memcpy(now.V, frame.V, sizeof(now.V));
+        std::memcpy(now.P, frame.P, sizeof(now.P));
+        now.n = now.ok ? frame.n : 0;
+        for (int k = 0; k < now.n; ++k) now.skels[k] = frame.skels[k];
+        moved = true;
+      }
+    } else {
+      now.ok = NbaLiveCamera(now.V, now.P);
+      now.n = now.ok ? NbaLiveSkeletons(now.skels, 8) : 0;
+      const Seen& last = g_seen[g_seen_at];
+      moved = now.ok != last.ok || now.n != last.n || std::memcmp(now.V, last.V, sizeof(now.V)) != 0;
+      for (int k = 0; k < now.n && !moved; ++k)
+        moved = now.skels[k].skeleton != last.skels[k].skeleton ||
+                std::memcmp(now.skels[k].p, last.skels[k].p, sizeof(float) * 3 * size_t(now.skels[k].joints)) != 0 ||
+                std::memcmp(now.skels[k].q, last.skels[k].q, sizeof(float) * 4 * size_t(now.skels[k].joints)) != 0;
+    }
     if (moved) {
       g_seen_at = (g_seen_at + 1) % kSeen;
       g_seen[g_seen_at] = now;
@@ -1181,6 +1641,10 @@ void NbaLiveRenderDraw() {
   static const bool none = NbaEnvOn("NBAJAM_LIVE_RENDER_NONE");
   if (none) {
     if (InPass()) {
+      {
+        std::lock_guard<std::mutex> g(g_repose_lock);
+        g_repose_base.reset();
+      }
       rex::graphics::SetExternalScene(std::make_shared<rex::graphics::ExternalScene>());
       g_mesh_live = true;
     }
@@ -1267,7 +1731,7 @@ static void FillLook(rex::graphics::ExternalLook& look, const float VP[16], cons
                      const NbaPlayerDraws* own, const NbaPlayerDraws* any, const float flat[3]) {
   for (int r = 0; r < 4; ++r)
     for (int c = 0; c < 4; ++c) look.view_proj[r][c] = VP[r * 4 + c];
-  const int which = role == 1 ? 0 : role == 0 ? 1 : 2;   // jersey, body, shoes draws
+  const int which = role == 1 ? 0 : role == 0 || role == 4 ? 1 : 2;   // jersey, body, shoes draws
   const NbaPlayerPartDraw* pd = own && own->part[which].seen ? &own->part[which]
                                 : any && any->part[which].seen ? &any->part[which] : nullptr;
   // The game's bone matrices are in view space (its c200..c202 are the identity, its matcaps a
@@ -1281,7 +1745,15 @@ static void FillLook(rex::graphics::ExternalLook& look, const float VP[16], cons
     }
   // the picture
   bool pictured = false;
-  if (dressed >= 0) {
+  if (role == 4) {   // a character's own picture
+    pictured = g_model_tex_w > 0;
+    if (pictured) {
+      look.albedo_rect[0] = 0.5f / kAtlasW;
+      look.albedo_rect[1] = (kModelY + 0.5f) / kAtlasH;
+      look.albedo_rect[2] = (g_model_tex_w - 1.0f) / kAtlasW;
+      look.albedo_rect[3] = (g_model_tex_h - 1.0f) / kAtlasH;
+    }
+  } else if (dressed >= 0) {
     const Dressed& d = g_dressed[dressed];
     const int y = role == 1 ? kJerseyY : role == 0 ? kBodyY : kShoesY, size = role == 2 ? 256 : 512;
     const std::string& name = role == 1 ? d.kit.jersey : role == 0 ? d.kit.body : d.kit.shoes;
@@ -1507,8 +1979,34 @@ static void CourtFloorScene(rex::graphics::ExternalScene& scene, const float VP[
 
 // The street court's backdrop and fence (opaque backdrop and posts, blended wire), with the
 // players: the game's arena is gone (draw_hook), so behind the court is ours.
-static void CourtScene(rex::graphics::ExternalScene& scene, const float VP[16], const float eye[3]) {
+static void SkyScene(rex::graphics::ExternalScene& scene, const float VP[16], const float V[16], const float P[16],
+                     const float eye[3], int sky);
+static void StreetLines(rex::graphics::ExternalScene& scene, const float VP[16]);
+static void GridScene(rex::graphics::ExternalScene& scene, const float VP[16], const NbaLiveFx& fx, const float eye[3]);
+static void NeonLinesScene(rex::graphics::ExternalScene& scene, const float VP[16], const NbaLiveFx& fx);
+static void FadeLooks(rex::graphics::ExternalScene& scene, size_t from, float k);
+static rex::graphics::ExternalLook GlowLook(const float VP[16], const float colour[3], float strength);
+float g_horizon_r = 200;   // how far our floor runs from the eye (SkyScene; the grid goes as far)
+float g_horizon_f[2] = {0, -1}, g_horizon_rt[2] = {1, 0};   // the camera's forward and right on the floor then
+float g_grid_t = 0;   // the grid's clock, seconds (GridScene; the painted floor scrolls with it)
+float g_horizon_y = 0.35f, g_join_u = 100;   // our horizon on the screen; the floor ahead at the floors' join row (SkyScene)
+bool g_wide_lens = false;   // the camera's lens is wide (ours: dunk cam, behind, first person): real perspective
+constexpr float kJoinUnder = 0.35f;   // the join row, this far under the horizon
+
+static void CourtScene(rex::graphics::ExternalScene& scene, const float VP[16], const float V[16], const float P[16],
+                       const float eye[3]) {
   CourtLoad();
+  const NbaLiveFx fx = NbaLiveRenderFx();
+  const int sky = NbaLiveSkyOf(fx);
+  if (sky != 1) SkyScene(scene, VP, V, P, eye, sky);
+  if (fx.neon) {   // the neon court: the sky, the court's lines in neon - and the void
+    if (fx.neon_lines) {
+      const size_t from = scene.looks.size();
+      NeonLinesScene(scene, VP, fx);
+      FadeLooks(scene, from, fx.neon_line_opacity);
+    }
+    return;
+  }
   // which side the camera watches from: the fence and the backdrop on the others
   const float side = eye[2] >= 0 ? 1.0f : -1.0f;
   const float up[3] = {0, 1, 0};
@@ -1522,7 +2020,7 @@ static void CourtScene(rex::graphics::ExternalScene& scene, const float VP[16], 
   };
   // the backdrop: half a cylinder round the eye, facing the far side, its rows evenly in height
   // from 12 degrees below its horizon to 50 above (as the picture is made)
-  if (!g_court.backdrop.rgba.empty()) {
+  if (!g_court.backdrop.rgba.empty() && sky == 1) {
     constexpr int kSegments = 48;
     static const float kR = [] {
       const std::string r = NbaEnv("NBAJAM_COURT_BACKDROP_R");
@@ -1630,23 +2128,13 @@ static void CourtFloorScene(rex::graphics::ExternalScene& scene, const float VP[
     }
   }
   // the lines (on the game's floor too with NBAJAM_COURT_KEEP_FLOOR, to line them up)
-  rex::graphics::ExternalLook paint = FxLook(VP, kAtlasW - 6.0f, kAtlasH - 6.0f, 4);   // the white patch
-  paint.opacity[0] = 1;
-  paint.opacity[1] = 0;
-  paint.tint[0] = 0.78f;
-  paint.tint[1] = 0.78f;
-  paint.tint[2] = 0.74f;
-  paint.tint[3] = 1;
-  scene.looks.push_back(paint);
-  const uint32_t line_look = uint32_t(scene.looks.size() - 1);
-  constexpr float kY = 0.05f, kW = 0.35f;   // a hair above the floor; the paint's width
-  auto line = [&](float x0, float z0, float x1, float z1) {
-    const float dx = x1 - x0, dz = z1 - z0, l = std::sqrt(dx * dx + dz * dz);
-    if (l < 1e-4f) return;
-    const float a[3] = {dx / 2, 0, dz / 2}, b[3] = {-dz / l * kW / 2, 0, dx / l * kW / 2};
-    const float mid[3] = {(x0 + x1) / 2, kY, (z0 + z1) / 2};
-    PutQuad(scene, line_look, a, b, mid);
-  };
+  StreetLines(scene, VP);
+}
+
+// The game's court's lines, as segments for `put` (x0, z0, x1, z1): its outline, the halfway
+// line and circle, each end's key, free throw circle and three-point line
+template <class Put>
+static void CourtLines(Put&& line) {
   auto arc = [&](float cx, float cz, float r, float t0, float t1, int n) {   // angles from +x, toward +z
     for (int i = 0; i < n; ++i) {
       const float a0 = t0 + (t1 - t0) * i / n, a1 = t0 + (t1 - t0) * (i + 1) / n;
@@ -1675,12 +2163,10 @@ static void CourtFloorScene(rex::graphics::ExternalScene& scene, const float VP[
   arc(0, 0, 6, 0, 2 * kPi, 40);
   for (int side = -1; side <= 1; side += 2) {
     const float s = float(side);
-    // the key and the free throw circle
     line(s * L, -key, s * ft, -key);
     line(s * L, key, s * ft, key);
     line(s * ft, -key, s * ft, key);
     arc(s * ft, 0, 6, 0, 2 * kPi, 32);
-    // the three: straight from the baseline at the corners, then round the hoop
     const float t = std::asin(std::min(1.0f, corner / three));   // where the arc meets the corners
     const float join = s * hoop - s * three * std::cos(t);
     line(s * L, -corner, join, -corner);
@@ -1688,6 +2174,27 @@ static void CourtFloorScene(rex::graphics::ExternalScene& scene, const float VP[
     if (side < 0) arc(-hoop, 0, three, -t, t, 36);
     else arc(hoop, 0, three, kPi - t, kPi + t, 36);
   }
+}
+
+static void StreetLines(rex::graphics::ExternalScene& scene, const float VP[16]) {
+  rex::graphics::ExternalLook paint = FxLook(VP, kAtlasW - 6.0f, kAtlasH - 6.0f, 4);   // the white patch
+  paint.opacity[0] = 1;
+  paint.opacity[1] = 0;
+  paint.tint[0] = 0.78f;
+  paint.tint[1] = 0.78f;
+  paint.tint[2] = 0.74f;
+  paint.tint[3] = 1;
+  scene.looks.push_back(paint);
+  const uint32_t line_look = uint32_t(scene.looks.size() - 1);
+  constexpr float kY = 0.05f, kW = 0.35f;   // a hair above the floor; the paint's width
+  auto line = [&](float x0, float z0, float x1, float z1) {
+    const float dx = x1 - x0, dz = z1 - z0, l = std::sqrt(dx * dx + dz * dz);
+    if (l < 1e-4f) return;
+    const float a[3] = {dx / 2, 0, dz / 2}, b[3] = {-dz / l * kW / 2, 0, dx / l * kW / 2};
+    const float mid[3] = {(x0 + x1) / 2, kY, (z0 + z1) / 2};
+    PutQuad(scene, line_look, a, b, mid);
+  };
+  CourtLines(line);
 }
 
 // Soft shadows under the players on our floor (the game's went with its floor): a blob round the
@@ -1863,7 +2370,7 @@ static void TrailScene(rex::graphics::ExternalScene& scene, const float VP[16], 
       for (int j = 0; j < ghost->joints; ++j) jm[j] = JointMatrix(*ghost, j);
       for (size_t pi = 0; pi < g_parts.size(); ++pi) {
         const Part& part = g_parts[pi];
-        if (part.build != build || part.role > 2) continue;
+        if (part.build != build || part.role == 3) continue;
         const uint32_t first_matrix = uint32_t(scene.matrices.size() / 12);
         for (const Bone& b : part.bones) {
           const int j = b.joint[which];
@@ -2274,7 +2781,477 @@ static void ParticleScene(rex::graphics::ExternalScene& scene, const float VP[16
   }
 }
 
+// A look for something laid flat on the screen (clip x, y in -1..1): no camera, at a depth just
+// short of the far plane's (the game's projection puts its far plane, ~1150 feet off, at 1), so
+// everything in the world is in front.
+static rex::graphics::ExternalLook ScreenLook(float x, float y, float w, float h) {
+  rex::graphics::ExternalLook look{};
+  for (int i = 0; i < 4; ++i) look.view_proj[i][i] = 1;
+  for (int i = 0; i < 3; ++i) look.normal_to_light[i][i] = 1;
+  look.albedo_rect[0] = x / kAtlasW;
+  look.albedo_rect[1] = y / kAtlasH;
+  look.albedo_rect[2] = w / kAtlasW;
+  look.albedo_rect[3] = h / kAtlasH;
+  look.matcap_rect[0] = kWhiteU;
+  look.matcap_rect[1] = kWhiteV;
+  look.opacity[0] = 1;
+  return look;
+}
+// The screen rect x0..x1, y0 (bottom)..y1 (top) with that look, the picture's top at the top
+static void ScreenQuad(rex::graphics::ExternalScene& scene, const rex::graphics::ExternalLook& look, float x0, float y0,
+                       float x1, float y1, float depth) {
+  scene.looks.push_back(look);
+  const float a[3] = {(x1 - x0) / 2, 0, 0}, b[3] = {0, -(y1 - y0) / 2, 0}, mid[3] = {(x0 + x1) / 2, (y0 + y1) / 2, depth};
+  PutQuad(scene, uint32_t(scene.looks.size() - 1), a, b, mid);
+}
+
+// Where a point on the floor (y = ground) straight ahead of the eye at distance r is on the screen
+static float GroundAheadY(const float VP[16], const float eye[3], const float f[2], float r, float ground) {
+  const float p[3] = {eye[0] + f[0] * r, ground, eye[2] + f[1] * r};
+  const float y = p[0] * VP[1] + p[1] * VP[5] + p[2] * VP[9] + VP[13];
+  const float w = p[0] * VP[3] + p[1] * VP[7] + p[2] * VP[11] + VP[15];
+  return w > 1e-4f ? y / w : 2.0f;
+}
+
+// The painted floor: the neon court's grid on out to the horizon, as a wide lens would see it.
+// The game's camera, zoomed far in, sees floor lines nearly parallel, meeting far above the
+// screen; the 80s look is lines fanning out from a point on the horizon. So past the real grid
+// (GridScene, which fades out by PaintedFloorFrom()) the same grid - same place, same spacing,
+// scrolling with it - is drawn flat on the screen through a camera of our own: at the game
+// camera's place and turn, level, its horizon on our sky's, and wider (the floor at the real
+// grid's edge comes up some 0.3 of the screen under the horizon). Straight lines, a vanishing
+// point for each way the grid runs.
+float g_paint_from = 120;   // where (feet ahead) the painted floor begins: the real grid's reach
+static float PaintedFloorFrom() { return g_paint_from; }
+
+static void PaintedFloorScene(rex::graphics::ExternalScene& scene, const float P[16], const float eye[3],
+                              const float f[2], const float r[2], float horizon, float depth) {
+  const NbaLiveFx fx = NbaLiveRenderFx();
+  // a wide lens (40 degrees and up, top to bottom) sees floor lines meet on its own: the real grid
+  // then (PassScene)
+  g_wide_lens = std::abs(P[5]) < 2.75f;
+  if (!fx.neon || !fx.grid || fx.grid_opacity <= 0 || g_wide_lens) return;
+  const float k = P[5] != 0 ? std::abs(P[0] / P[5]) : 0.5625f;   // the screen's height / width
+  const float h = std::max(4.0f, eye[1] - fx.grid_height);        // the eye over the grid
+  const float fv = kJoinUnder * g_join_u / h, fx_ = fv * k;       // our lens (y, x): the join row agrees
+  const float bottom = g_horizon_y + 1.05f;                       // the screen's bottom, under the horizon
+  const float u_near = fv * h / bottom, u_far = fv * h / 0.003f;  // its rows: from there to the horizon
+  const float m = 1.1f / fx_;                                     // the screen's edges, v / u
+  const float s_ = fx.grid_spacing, phase = std::fmod(g_grid_t * fx.grid_speed, 8 * s_);
+  // the looks, by fade (eighths)
+  float id[16] = {};
+  for (int i = 0; i < 4; ++i) id[i * 5] = 1;
+  uint32_t looks[9];
+  for (uint32_t& l : looks) l = UINT32_MAX;
+  auto look_for = [&](float fade) {
+    const int step = std::clamp(int(std::lround(fade * 8)), 0, 8);
+    if (step == 0) return UINT32_MAX;
+    if (looks[step] == UINT32_MAX) {
+      rex::graphics::ExternalLook look = GlowLook(id, fx.grid_colour, fx.grid_bright * step / 8.0f);
+      look.opacity[0] = fx.grid_opacity;
+      scene.looks.push_back(look);
+      looks[step] = uint32_t(scene.looks.size() - 1);
+    }
+    return looks[step];
+  };
+  // a floor point (forward u, across v) to the screen
+  auto to_screen = [&](float u, float v, float out[2]) {
+    out[0] = fx_ * v / u;
+    out[1] = horizon - fv * h / u;
+  };
+  // fades in from the painted floor's bottom (under the real grid) and out into the horizon's haze
+  auto fade_at = [&](float u) {
+    const float y = fv * h / u;   // how far under the horizon
+    return Smooth01(0.003f, 0.07f, y);   // into the horizon's haze, right at it
+  };
+  // a glowing line on the screen, a width (in the screen's half-widths) across
+  auto put = [&](uint32_t look, const float p0[2], const float p1[2], float w) {
+    const float dx = p1[0] - p0[0], dy = (p1[1] - p0[1]) * k;   // square units
+    const float l = std::sqrt(dx * dx + dy * dy);
+    if (l < 1e-6f) return;
+    const float a[3] = {-dy / l * w / 2, dx / l * w / 2 / k, 0};
+    const float b[3] = {(p1[0] - p0[0]) / 2, (p1[1] - p0[1]) / 2, 0};
+    const float mid[3] = {(p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2, depth};
+    PutQuad(scene, look, a, b, mid);
+  };
+  // one grid line: the world points c0 + t d, cut to the wedge the lens sees, in pieces by 1/u
+  // (each its own width and fade)
+  int crowd_cap = 512;
+  auto gap_at = [&](float u, float away) {   // the lines' spacing on the screen at u ahead, half-widths
+    return away * fx_ * s_ / u + (1 - away) * fv * h * s_ / (u * u) * k;
+  };
+  auto line = [&](float c0x, float c0z, float dx, float dz, int index, float away) {
+    const float ex = c0x - eye[0], ez = c0z - eye[2];
+    const float u0 = ex * f[0] + ez * f[1], u1 = dx * f[0] + dz * f[1];
+    const float v0 = ex * r[0] + ez * r[1], v1 = dx * r[0] + dz * r[1];
+    float lo = -1e9f, hi = 1e9f;
+    auto keep = [&](float g0, float g1) {   // g0 + g1 t >= 0
+      if (std::abs(g1) < 1e-9f) { if (g0 < 0) hi = lo - 1; return; }
+      const float t = -g0 / g1;
+      if (g1 > 0) lo = std::max(lo, t); else hi = std::min(hi, t);
+    };
+    keep(u0 - u_near, u1);
+    keep(u_far - u0, -u1);
+    keep(m * u0 - v0, m * u1 - v1);
+    keep(m * u0 + v0, m * u1 + v1);
+    if (!(hi > lo)) return;
+    // judged where it's nearest: every 2nd, 4th... where they'd crowd (lines that only come into
+    // view far off - and so all crowd to the vanishing point - mostly go)
+    // how far this line holds out as they crowd: every line goes, then all but every 2nd, then
+    // all but every 4th... - a line whose index is a multiple of L (a power of 2) is spaced, among
+    // those left, L times the grid's spacing
+    int L = 1;
+    while (L < crowd_cap && ((index % (2 * L)) + 2 * L) % (2 * L) == 0) L *= 2;
+    {
+      const float u_lo = std::max(u_near, std::min(u0 + u1 * lo, u0 + u1 * hi));
+      // lines running away from the eye that only come in far off, at the screen's sides: just
+      // the sparse ones (they'd crowd to the vanishing point)
+      if (away > 0.5f && u_lo > 4.0f * u_near && gap_at(u_lo, away) * L < 0.01f) return;
+    }
+    constexpr int kPieces = 10;
+    // pieces even in 1/u (even on the screen, near enough)
+    const float ua = u0 + u1 * lo, ub = u0 + u1 * hi;
+    float prev_t = lo;
+    for (int i = 1; i <= kPieces; ++i) {
+      const float inv = 1 / ua + (1 / ub - 1 / ua) * i / kPieces;
+      const float t = std::abs(u1) > 1e-6f ? (1 / inv - u0) / u1 : lo + (hi - lo) * i / kPieces;
+      const float tm = (prev_t + t) / 2, um = u0 + u1 * tm;
+      // and out as they crowd (thinner than they're apart, they'd shimmer into dots)
+      const float dense = Smooth01(0.002f, 0.008f, gap_at(um, away) * L);
+      const uint32_t look = look_for(fade_at(um) * dense);
+      if (look != UINT32_MAX) {
+        float p0[2], p1[2];
+        to_screen(u0 + u1 * prev_t, v0 + v1 * prev_t, p0);
+        to_screen(u0 + u1 * t, v0 + v1 * t, p1);
+        put(look, p0, p1, std::max(0.0035f, 0.014f * u_near / um));
+      }
+      prev_t = t;
+    }
+  };
+  // which lines: those crossing the wedge, every 2nd / 4th / 8th where they'd crowd
+  float bx0 = 1e9f, bx1 = -1e9f, bz0 = 1e9f, bz1 = -1e9f;
+  for (float u : {u_near, u_far})
+    for (float sgn : {-1.0f, 1.0f}) {
+      const float v = sgn * m * u, x = eye[0] + f[0] * u + r[0] * v, z = eye[2] + f[1] * u + r[1] * v;
+      bx0 = std::min(bx0, x); bx1 = std::max(bx1, x); bz0 = std::min(bz0, z); bz1 = std::max(bz1, z);
+    }
+  const float fwd_z = std::abs(f[1]);   // how much the lines along z run away from the eye
+  // (the wedge is a few thousand feet across far off: some hundreds of lines to look at)
+  for (int i = int(std::floor((bz0 - phase) / s_)); i <= int(std::ceil((bz1 - phase) / s_)) ; ++i) {
+    const float z = i * s_ + phase;
+    line(0, z, 1, 0, i, 1 - fwd_z);
+  }
+  for (int i = int(std::floor(bx0 / s_)); i <= int(std::ceil(bx1 / s_)) ; ++i) {
+    const float x = i * s_;
+    line(x, 0, 0, 1, i, fwd_z);
+  }
+}
+
+// The sky, flat on the screen behind everything. The game's camera is zoomed far in (some 16
+// degrees top to bottom) and looks down: a sky out in the world would hardly show. So our floor
+// ends where the horizon is in the screen's upper part - the grid runs out that far (g_horizon_r) -
+// and the sky stands on that line, sized to the screen; across, it turns with the camera, the sun
+// to the far side of the court (-z: across from the game's camera).
+static void SkyScene(rex::graphics::ExternalScene& scene, const float VP[16], const float V[16], const float P[16],
+                     const float eye[3], int sky) {
+  if (g_sky_pics.sky != sky) return;   // its pictures aren't in the atlas yet
+  // the camera's forward and right on the floor (row-vector view: its z axis is the eye's back)
+  float f[2] = {-V[2], -V[10]}, r[2] = {V[0], V[8]};
+  float fl = std::sqrt(f[0] * f[0] + f[1] * f[1]), rl = std::sqrt(r[0] * r[0] + r[1] * r[1]);
+  if (fl < 0.05f) { f[0] = -r[1]; f[1] = r[0]; fl = rl; }   // looking straight down: forward is right turned
+  if (fl < 1e-4f || rl < 1e-4f) return;
+  f[0] /= fl; f[1] /= fl; r[0] /= rl; r[1] /= rl;
+  // the floor's far edge: the distance whose point ahead is 3/4 up the screen (or as near as it
+  // goes: looking up, the real horizon; looking well down, a near edge)
+  const float ground = 0, want = 0.35f;
+  float lo = 40, hi = 1000;   // (inside the game's far plane)
+  if (GroundAheadY(VP, eye, f, hi, ground) < want) lo = hi;
+  else if (GroundAheadY(VP, eye, f, lo, ground) > want) hi = lo;
+  for (int i = 0; i < 24 && hi - lo > 0.5f; ++i) {
+    const float m = (lo + hi) / 2;
+    (GroundAheadY(VP, eye, f, m, ground) < want ? lo : hi) = m;
+  }
+  g_horizon_r = (lo + hi) / 2;
+  const float horizon = GroundAheadY(VP, eye, f, g_horizon_r, ground);
+  g_horizon_f[0] = f[0];
+  g_horizon_f[1] = f[1];
+  g_horizon_rt[0] = r[0];
+  g_horizon_rt[1] = r[1];
+  {
+    static uint64_t logged = 0;
+    if (NbaNowMs() - logged > 5000) {
+      logged = NbaNowMs();
+      REXLOG_INFO("live render: sky {} - the floor runs {:.0f} out, its edge at screen y {:.2f}", sky, g_horizon_r, horizon);
+    }
+  }
+  // the pictures' pixels on the screen: the sky's part above its horizon 0.45 of the screen's
+  // height, square pixels (P[0] / P[5] = height / width)
+  const float py = 0.9f / kSkyHorizon, px = py * (P[5] != 0 ? std::abs(P[0] / P[5]) : 0.5625f);
+  // across: the sun's way (-z) by its angle from the forward, a screen's worth per lens width
+  const float s[2] = {0, -1};
+  const float angle = std::atan2(s[0] * r[0] + s[1] * r[1], s[0] * f[0] + s[1] * f[1]);
+  const float sun_x = angle * std::abs(P[0]);
+  const float W = kSkyW * px;
+  float d = 0.99999f;   // each layer a hair nearer than the last (the later ones pass the depth test)
+  auto across = [&](float x0, float y0, float h_px, float atlas_x, float atlas_y, bool blended, float y_top) {
+    // copies of a seamless strip side by side, over the screen's width
+    const float first = sun_x - W / 2 - std::ceil((sun_x - W / 2 + 1) / W) * W;
+    (void)x0;
+    for (float x = first; x < 1.0f; x += W) {
+      rex::graphics::ExternalLook look = ScreenLook(atlas_x + 0.5f, atlas_y + 0.5f, kSkyW - 1.0f, h_px - 1.0f);
+      if (blended) { look.opacity[0] = 0.999f; look.opacity[1] = 1; }   // by the picture's alpha
+      ScreenQuad(scene, look, x, y0, x + W, y_top, d);
+    }
+  };
+  // the sky above the horizon, and its top row on up past the screen's top
+  const float sky_top = horizon + kSkyHorizon * py;
+  across(0, horizon, float(kSkyHorizon), float(kSkyX), float(kSkyY), false, sky_top);
+  {
+    rex::graphics::ExternalLook look = ScreenLook(kSkyX + 0.5f, kSkyY + 0.5f, kSkyW - 1.0f, 0.0f);
+    ScreenQuad(scene, look, -3, sky_top, 3, std::max(sky_top, 3.0f), d);
+  }
+  d -= 1e-6f;
+  // the sun on the horizon, a third of it below
+  if (g_sky_pics.has_sun) {
+    const float size = kSunSize * 0.62f, half_x = size * px / 2, half_y = size * py / 2;
+    const float cy = horizon + (sky == 2 ? 0.12f * size * py : 0.55f * size * py);
+    rex::graphics::ExternalLook look = ScreenLook(kSunX + 0.5f, kSunY + 0.5f, kSunSize - 1.0f, kSunSize - 1.0f);
+    look.opacity[0] = 0.999f;
+    look.opacity[1] = 1;   // by the picture's alpha
+    ScreenQuad(scene, look, sun_x - half_x, cy - half_y, sun_x + half_x, cy + half_y, d);
+    d -= 1e-6f;
+  }
+  // the skyline standing on the horizon, over the sun
+  if (g_sky_pics.has_ridge) {
+    across(0, horizon, float(kRidgeH), float(kRidgeX), float(kRidgeY), true, horizon + kRidgeH * py);
+    d -= 1e-6f;
+  }
+  // the ground's haze below the horizon (over the sun's foot), its last row on down
+  const float ground_bottom = horizon - (kSkyH - kSkyHorizon) * py;
+  across(0, ground_bottom, float(kSkyH - kSkyHorizon), float(kSkyX), float(kSkyY + kSkyHorizon), false, horizon);
+  {
+    rex::graphics::ExternalLook look = ScreenLook(kSkyX + 0.5f, kSkyY + kSkyH - 1.0f, kSkyW - 1.0f, 0.0f);
+    ScreenQuad(scene, look, -3, std::min(ground_bottom, -3.0f), 3, ground_bottom, d);
+  }
+  d -= 1e-6f;
+  // the neon court's grid on to the horizon, through our own wide lens; the two floors agree on
+  // the join row (kJoinUnder under the horizon): the distance ahead the game's camera puts there
+  {
+    const float want_j = horizon - kJoinUnder;
+    float a = 5, b = g_horizon_r;
+    for (int i = 0; i < 24 && b - a > 0.25f; ++i) {
+      const float mm = (a + b) / 2;
+      (GroundAheadY(VP, eye, f, mm, ground) < want_j ? a : b) = mm;
+    }
+    g_join_u = (a + b) / 2;
+    g_horizon_y = horizon;
+  }
+  g_paint_from = g_horizon_r;
+  PaintedFloorScene(scene, P, eye, f, r, horizon, d);
+}
+
+// A glowing line on the floor plane y, from (x0, z0) to (x1, z1), a width across
+static void GlowLine(rex::graphics::ExternalScene& scene, uint32_t look, float x0, float z0, float x1, float z1, float y,
+                     float width) {
+  const float dx = x1 - x0, dz = z1 - z0, l = std::sqrt(dx * dx + dz * dz);
+  if (l < 1e-4f) return;
+  // the picture's glow is across its x: a across, b along
+  const float a[3] = {-dz / l * width / 2, 0, dx / l * width / 2}, b[3] = {dx / 2, 0, dz / 2};
+  const float mid[3] = {(x0 + x1) / 2, y, (z0 + z1) / 2};
+  PutQuad(scene, look, a, b, mid);
+}
+static rex::graphics::ExternalLook GlowLook(const float VP[16], const float colour[3], float strength) {
+  rex::graphics::ExternalLook look = FxLook(VP, float(kLineX), float(kLineY), float(kGlowSize));
+  for (int k = 0; k < 3; ++k) look.tint[k] = colour[k] * strength;
+  look.tint[3] = 1;
+  look.opacity[0] = 1;
+  look.opacity[2] = 1;   // added
+  return look;
+}
+
+// The neon court's lines: the game's court (as the street court paints it) in glowing tubes
+static void NeonLinesScene(rex::graphics::ExternalScene& scene, const float VP[16], const NbaLiveFx& fx) {
+  scene.looks.push_back(GlowLook(VP, fx.neon_line_colour, 1.4f));
+  const uint32_t look = uint32_t(scene.looks.size() - 1);
+  CourtLines([&](float x0, float z0, float x1, float z1) { GlowLine(scene, look, x0, z0, x1, z1, 0.05f, 1.1f); });
+}
+
+// The grid: glowing lines both ways on the plane at its height - over the court and a little round
+// it, or on the neon court round the eye, fading out partway to the horizon, where the painted
+// floor (PaintedFloorScene) takes over. Far off, lines thin out (every 2nd, 4th, 8th) and get
+// wider (to stay a pixel or more). The lines across the court's length scroll toward the game's
+// camera (+z) if asked: the highway.
+static void GridScene(rex::graphics::ExternalScene& scene, const float VP[16], const NbaLiveFx& fx, const float eye[3]) {
+  static uint64_t last = 0;
+  const uint64_t now = NbaNowMs();
+  g_grid_t += last ? std::min(0.1f, (now - last) / 1000.0f) : 0.0f;
+  last = now;
+  const float t = g_grid_t;
+  const float s = fx.grid_spacing, y = fx.grid_height + 0.04f;
+  const bool bent = false;   // (the bend toward our horizon, kept for a look back: the painted floor now)
+  const bool round_eye = fx.neon;
+  const float R = g_horizon_r, f[2] = {g_horizon_f[0], g_horizon_f[1]}, rt[2] = {g_horizon_rt[0], g_horizon_rt[1]};
+  const float u0 = std::min(0.6f * R, std::max(30.0f, R - 60.0f)), S = std::max(10.0f, R - u0);
+  // the world the lines are cut to: round the eye far enough (bent) to come close to the horizon,
+  // or over the court
+  const float extent = round_eye ? std::max(60.0f, PaintedFloorFrom()) : 70.0f;
+  const float cx = round_eye ? eye[0] : 0.0f, cz = round_eye ? eye[2] : 0.0f;
+  uint32_t looks[9];
+  for (uint32_t& l : looks) l = UINT32_MAX;
+  auto look_for = [&](float fade) {
+    const int step = std::clamp(int(std::lround(fade * 8)), 0, 8);
+    if (step == 0) return UINT32_MAX;
+    if (looks[step] == UINT32_MAX) {
+      scene.looks.push_back(GlowLook(VP, fx.grid_colour, fx.grid_bright * step / 8.0f));
+      looks[step] = uint32_t(scene.looks.size() - 1);
+    }
+    return looks[step];
+  };
+  // a world point on the grid to where it's drawn, and how far toward the horizon it is (0..1)
+  auto bend = [&](float x, float z, float out[2]) {
+    out[0] = x;
+    out[1] = z;
+    if (!bent) return 0.0f;
+    const float dx = x - eye[0], dz = z - eye[2];
+    const float u = dx * f[0] + dz * f[1], v = dx * rt[0] + dz * rt[1];
+    if (u <= u0) return 0.0f;
+    const float th = std::tanh((u - u0) / S);
+    const float u2 = u0 + S * th, v2 = v * (1 - th * th);
+    out[0] = eye[0] + f[0] * u2 + rt[0] * v2;
+    out[1] = eye[2] + f[1] * u2 + rt[1] * v2;
+    return th;
+  };
+  auto dist = [&](float x, float z) {
+    const float dx = x - eye[0], dy = y - eye[1], dz = z - eye[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+  };
+  // a line along x (at z = c) or along z (at x = c), cut to the extent round the middle, in pieces
+  // short enough to bend smoothly and that lengthen with distance
+  auto line = [&](bool along_x, float c) {
+    const float off = c - (along_x ? cz : cx);
+    if (std::abs(off) >= extent) return;
+    const float half = std::sqrt(extent * extent - off * off);
+    const float mid = along_x ? cx : cz;
+    const float nearest = std::clamp(along_x ? eye[0] : eye[2], mid - half, mid + half);
+    for (int dir = -1; dir <= 1; dir += 2) {
+      float at = nearest;
+      const float end = dir < 0 ? mid - half : mid + half;
+      for (int guard = 0; guard < 96 && (dir < 0 ? at > end + 0.01f : at < end - 0.01f); ++guard) {
+        const float px = along_x ? at : c, pz = along_x ? c : at;
+        float len = std::max(8.0f, dist(px, pz) * 0.3f);
+        if (bent) {   // in the bend: by how fast it closes up there
+          const float u = (px - eye[0]) * f[0] + (pz - eye[2]) * f[1];
+          if (u > u0) len = std::min(len, 0.3f * S * std::pow(std::cosh(std::min(6.0f, (u - u0) / S)), 2.0f));
+        }
+        const float next = dir < 0 ? std::max(end, at - len) : std::min(end, at + len);
+        float a[2], b[2];
+        const float ta = bend(along_x ? at : c, along_x ? c : at, a);
+        const float tb = bend(along_x ? next : c, along_x ? c : next, b);
+        const float dm = dist((a[0] + b[0]) / 2, (a[1] + b[1]) / 2);
+        const float th = std::max(ta, tb);
+        float fade;
+        if (bent) {
+          fade = 1 - Smooth01(0.75f, 0.995f, th);
+        } else if (round_eye && g_wide_lens) {   // out to the horizon, fading into its haze
+          fade = 1 - Smooth01(0.5f * extent, extent, std::hypot((a[0] + b[0]) / 2 - cx, (a[1] + b[1]) / 2 - cz));
+        } else if (round_eye) {   // out by the screen row: gone by the join with the painted floor
+          const float mx = (a[0] + b[0]) / 2, mz = (a[1] + b[1]) / 2;
+          const float sy = mx * VP[1] + y * VP[5] + mz * VP[9] + VP[13], sw = mx * VP[3] + y * VP[7] + mz * VP[11] + VP[15];
+          const float under = sw > 1e-4f ? g_horizon_y - sy / sw : 0.0f;
+          fade = Smooth01(kJoinUnder - 0.08f, kJoinUnder + 0.12f, under);
+        } else {
+          fade = 1 - Smooth01(0.8f * extent, extent, std::hypot((a[0] + b[0]) / 2 - cx, (a[1] + b[1]) / 2 - cz));
+        }
+        const uint32_t look = look_for(fade);
+        if (look != UINT32_MAX) GlowLine(scene, look, a[0], a[1], b[0], b[1], y, 0.55f * std::max(1.0f, dm / 30.0f));
+        at = next;
+      }
+    }
+  };
+  auto lod = [&](float off) { return std::abs(off) < 90 ? 1 : std::abs(off) < 180 ? 2 : std::abs(off) < 360 ? 4 : 8; };
+  const float phase = std::fmod(t * fx.grid_speed, 8 * s);
+  for (int k = int(std::floor((cz - extent - phase) / s)); k <= int(std::ceil((cz + extent - phase) / s)); ++k) {
+    const float z = k * s + phase;
+    if (((k % 8) + 8) % lod(z - eye[2]) == 0) line(true, z);
+  }
+  for (int k = int(std::floor((cx - extent) / s)); k <= int(std::ceil((cx + extent) / s)); ++k) {
+    const float x = k * s;
+    if (((k % 8) + 8) % lod(x - eye[0]) == 0) line(false, x);
+  }
+}
+
+// The scene's players again, at the game's own player draw (draw_hook, the GPU thread): the scene
+// is made on the UI thread, somewhere in the game's frame - its poses and camera can be a frame off
+// the heads and arena the game is drawing now. There, the draw's own view-projection (c196..c199)
+// goes in each look made with the scene's, and each body takes the newest finished pose.
+void NbaLiveRenderAtPlayers(const uint32_t* registers) {
+  static const bool on = NbaEnv("NBAJAM_LIVE_REPOSE") != "0";
+  if (!on || !g_mesh_live) return;
+  std::shared_ptr<const rex::graphics::ExternalScene> base;
+  std::vector<Repose> repose;
+  float vp_was[16];
+  {
+    std::lock_guard<std::mutex> g(g_repose_lock);
+    base = g_repose_base;
+    repose = g_repose;
+    std::memcpy(vp_was, g_repose_vp, sizeof(vp_was));
+  }
+  if (!base) return;
+  float vp[16];
+  std::memcpy(vp, registers + 0x4000 + 196 * 4, sizeof(vp));
+  bool vp_ok = vp[0] != 0;
+  for (float f : vp) vp_ok = vp_ok && std::isfinite(f);
+  auto scene = std::make_shared<rex::graphics::ExternalScene>(*base);
+  if (vp_ok)
+    for (rex::graphics::ExternalLook& look : scene->looks)
+      if (std::memcmp(look.view_proj, vp_was, sizeof(vp_was)) == 0) std::memcpy(look.view_proj, vp, sizeof(vp));
+  NbaLiveSkeleton k;
+  for (const Repose& r : repose) {
+    if (!NbaLiveNewestPose(r.skeleton, &k) || k.joints != r.joints) continue;
+    const int which = k.joints == 61 ? 1 : 0;
+    Mat jm[61];
+    for (int j = 0; j < k.joints; ++j) jm[j] = JointMatrix(k, j);
+    for (const auto& [pi, first] : r.parts) {
+      const Part& part = g_parts[pi];
+      for (size_t b = 0; b < part.bones.size(); ++b) {
+        const int j = part.bones[b].joint[which];
+        const Mat m = Mul(j >= 0 && j < k.joints ? jm[j] : jm[0], part.bones[b].inv);
+        std::memcpy(&scene->matrices[(first + b) * 12], &m.m[0][0], 12 * sizeof(float));
+      }
+    }
+  }
+  rex::graphics::SetExternalScene(std::move(scene));
+}
+
+// An effect's looks from `from` on made see-through by k (the opacity scales the blend - added
+// ones too - and an opaque look under 1 is blended); the shadows' are left
+static void FadeLooks(rex::graphics::ExternalScene& scene, size_t from, float k) {
+  if (k >= 0.999f) return;
+  for (size_t i = from; i < scene.looks.size(); ++i) {
+    float* o = scene.looks[i].opacity;
+    if (o[3] > 0.5f) continue;
+    o[0] = std::min(o[0], 0.999f) * k;
+  }
+}
+
+static void PassSceneBody(const Seen& seen);
+// Hitches: a frame more than 40 ms after the last, or our own scene taking more than 6 ms,
+// logged (NBAJAM_HITCH_LOG=1) - to tell what a stutter lines up with.
 static void PassScene(const Seen& seen) {
+  static const bool log = NbaEnvOn("NBAJAM_HITCH_LOG");
+  if (!log) return PassSceneBody(seen);
+  using Clk = std::chrono::steady_clock;
+  static Clk::time_point last{};
+  const Clk::time_point t0 = Clk::now();
+  PassSceneBody(seen);
+  const Clk::time_point t1 = Clk::now();
+  const double gap = last.time_since_epoch().count() ? std::chrono::duration<double, std::milli>(t0 - last).count() : 0;
+  const double own = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  last = t0;
+  if (gap > 40.0 || own > 6.0) REXLOG_INFO("hitch: frame gap {:.1f} ms, our scene {:.1f} ms", gap, own);
+}
+
+static void PassSceneBody(const Seen& seen) {
   if (g_model_parts.size() != g_parts.size()) SendModel();
   float VP[16];   // row-vector: clip = [p 1] V P
   for (int r = 0; r < 4; ++r)
@@ -2290,17 +3267,30 @@ static void PassScene(const Seen& seen) {
     float eye[3];
     for (int k = 0; k < 3; ++k)
       eye[k] = -(seen.V[12] * seen.V[k * 4] + seen.V[13] * seen.V[k * 4 + 1] + seen.V[14] * seen.V[k * 4 + 2]);
-    CourtScene(*scene, VP, eye);
-    BlobScene(*scene, VP, seen.skels, seen.n);
+    CourtScene(*scene, VP, seen.V, seen.P, eye);
+    if (!NbaLiveNeonCourt()) BlobScene(*scene, VP, seen.skels, seen.n);
   }
   scene->first_count = uint32_t(scene->items.size());
   // the afterimages before the players: added, not written - each player's body, drawn after,
   // covers his own ghosts where they're behind it
   const NbaLiveFx fx_now = NbaLiveRenderFx();
   BurnStep(seen, fx_now);
-  if (fx_now.trails || fx_now.fire_look) TrailScene(*scene, VP, seen.V, seen, fx_now);
+  if (fx_now.trails || fx_now.fire_look) {
+    const size_t from = scene->looks.size();
+    TrailScene(*scene, VP, seen.V, seen, fx_now);
+    FadeLooks(*scene, from, fx_now.trail_opacity);
+  }
   const size_t players_begin = scene->items.size();
-  for (int s = 0; s < seen.n; ++s) {
+  std::vector<Repose> repose;
+  {
+    bool all = seen.n > 0;
+    for (int s = 0; s < seen.n && all; ++s) {
+      const int dressed = DressedAt(seen.skels[s].skeleton);
+      all = dressed >= 0 && g_dressed[dressed].have;
+    }
+    g_all_dressed = all;
+  }
+  for (int s = 0; s < seen.n && g_all_dressed; ++s) {
     const NbaLiveSkeleton& k = seen.skels[s];
     const int which = k.joints == 61 ? 1 : 0;
     const int dressed = DressedAt(k.skeleton);
@@ -2309,17 +3299,20 @@ static void PassScene(const Seen& seen) {
     for (int j = 0; j < k.joints; ++j) jm[j] = JointMatrix(k, j);
     int build = dressed >= 0 ? BuildOf(g_dressed[dressed].kit.build) : 0;
     if (!g_have_build[build]) build = 0;
+    repose.push_back({k.skeleton, k.joints, {}});
     for (size_t pi = 0; pi < g_parts.size(); ++pi) {
       const Part& part = g_parts[pi];
-      if (part.build != build || part.role > 2) continue;
+      if (part.build != build || part.role == 3) continue;
       const uint32_t first_matrix = uint32_t(scene->matrices.size() / 12);
+      repose.back().parts.push_back({pi, first_matrix});
       for (const Bone& b : part.bones) {
         const int j = b.joint[which];
         const Mat m = Mul(j >= 0 && j < k.joints ? jm[j] : jm[0], b.inv);
         scene->matrices.insert(scene->matrices.end(), &m.m[0][0], &m.m[0][0] + 12);
       }
       float flat[3];
-      std::memcpy(flat, part.role == 1 ? kJersey[s & 1] : kFlat[part.role], sizeof(flat));
+      static const float kWhite[3] = {0.8f, 0.8f, 0.8f};
+      std::memcpy(flat, part.role == 1 ? kJersey[s & 1] : part.role > 2 ? kWhite : kFlat[part.role], sizeof(flat));
       if (part.role == 0 && dressed >= 0) std::memcpy(flat, g_dressed[dressed].skin, sizeof(flat));
       rex::graphics::ExternalLook look{};
       FillLook(look, VP, seen.V, int(part.role), dressed, own, any, flat);
@@ -2352,7 +3345,9 @@ static void PassScene(const Seen& seen) {
     last = now;
     if (fx_now.particles) {
       ParticlesStep(seen, fx_now, dt);
+      const size_t from = scene->looks.size();
       ParticleScene(*scene, VP, seen.V);
+      FadeLooks(*scene, from, fx_now.particle_opacity);
     } else {
       g_particles.clear();
     }
@@ -2361,11 +3356,22 @@ static void PassScene(const Seen& seen) {
   // before the heads (whose pictures cover the beams behind them), the smoke just after (fogging
   // them as it fogs the bodies)
   scene->late_from = uint32_t(scene->items.size());
-  if (NbaLiveStreetCourt()) {   // the chain nets: over the game's world, before the show
+  if (NbaLiveStreetCourt() && !NbaLiveNeonCourt()) {   // the chain nets: over the game's world, before the show
     float eye[3];
     for (int k = 0; k < 3; ++k)
       eye[k] = -(seen.V[12] * seen.V[k * 4] + seen.V[13] * seen.V[k * 4 + 1] + seen.V[14] * seen.V[k * 4 + 2]);
     NetScene(*scene, VP, eye);
+  }
+  {   // the grid: late, so the players' depth cuts it (raised, it runs through their legs)
+    const NbaLiveFx fx = NbaLiveRenderFx();
+    float eye[3];
+    for (int k = 0; k < 3; ++k)
+      eye[k] = -(seen.V[12] * seen.V[k * 4] + seen.V[13] * seen.V[k * 4 + 1] + seen.V[14] * seen.V[k * 4 + 2]);
+    if (fx.grid && (!fx.neon || g_wide_lens)) {   // (the neon court's is painted, but for a wide lens: SkyScene)
+      const size_t from = scene->looks.size();
+      GridScene(*scene, VP, fx, eye);
+      FadeLooks(*scene, from, fx.grid_opacity);
+    }
   }
   {   // the show: the lasers (added, any order), then the smoke (blended far to near)
     const NbaLiveFx fx = NbaLiveRenderFx();
@@ -2377,9 +3383,23 @@ static void PassScene(const Seen& seen) {
     float eye[3];
     for (int k = 0; k < 3; ++k)
       eye[k] = -(seen.V[12] * seen.V[k * 4] + seen.V[13] * seen.V[k * 4 + 1] + seen.V[14] * seen.V[k * 4 + 2]);
-    if (fx.lasers) LaserScene(*scene, VP, fx, eye, dt);
+    if (fx.lasers) {
+      const size_t from = scene->looks.size();
+      LaserScene(*scene, VP, fx, eye, dt);
+      FadeLooks(*scene, from, fx.laser_opacity);
+    }
     scene->last_from = uint32_t(scene->items.size());
-    if (fx.smoke) SmokeScene(*scene, VP, seen.V, fx, eye, dt);
+    if (fx.smoke) {
+      const size_t from = scene->looks.size();
+      SmokeScene(*scene, VP, seen.V, fx, eye, dt);
+      FadeLooks(*scene, from, fx.smoke_opacity);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> g(g_repose_lock);
+    g_repose_base = scene;
+    g_repose = std::move(repose);
+    std::memcpy(g_repose_vp, VP, sizeof(VP));
   }
   rex::graphics::SetExternalScene(std::move(scene));
   g_mesh_live = true;

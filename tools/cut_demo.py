@@ -20,12 +20,21 @@ when = lambda l: stamp(l[1:24])
 
 audio_at = match_at = stop_at = None
 captions = []
+dunks = []   # "demo: X s a dunk": when a scene's wait for a dunk ended
+missed = []  # "demo: X s no dunk in time": a dunk scene that got none
 for l in lines:
     if "audio record: started" in l and audio_at is None:
         audio_at = when(l)
     if "demo: 0.0 s match started" in l:
         match_at = when(l)
         captions = []
+        dunks = []
+    d = re.search(r"demo: ([\d.]+) s a dunk", l)
+    if d and match_at:
+        dunks.append(float(d.group(1)))
+    d = re.search(r"demo: ([\d.]+) s no dunk in time", l)
+    if d and match_at:
+        missed.append(float(d.group(1)))
     m = re.search(r"demo: ([\d.]+) s (caption|title): (.*)$", l)
     if m and match_at:
         captions.append((float(m.group(1)), m.group(3)))
@@ -62,12 +71,22 @@ for i, (t, label) in enumerate(captions):
     a = base + t
     b = base + captions[i + 1][0] if i + 1 < len(captions) else end - start
     title = label.split("|")[0].strip()
+    # a scene that waited long for a dunk starts 6 s before it (the caption stays up meanwhile);
+    # the chapter still starts at the caption
+    nxt = captions[i + 1][0] if i + 1 < len(captions) else 1e9
+    waited = [d for d in dunks if t <= d < nxt and d - t > 10]
+    chapter = a
+    if waited:
+        a = base + waited[0] - 6
+    elif [d for d in missed if t <= d < nxt]:
+        b = min(b, a + 10)   # no dunk came: just its first 10 s
+        print("  (no dunk in %s)" % title)
     name = "%02d_%s.mp4" % (i + 1, re.sub(r"[^A-Za-z0-9]+", "_", title).strip("_"))
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", "%.3f" % a, "-to", "%.3f" % b,
                     "-i", full, "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-b:a", "192k", os.path.join(clips, name)], check=True)
     if i:
-        marks.append((a, title))
+        marks.append((chapter, title))
     print("  %s  %.1f-%.1f s" % (name, a, b))
 # YouTube chapters: each at least 10 s, so short sections join the one before ("A / B")
 merged = []

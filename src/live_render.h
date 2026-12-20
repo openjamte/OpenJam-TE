@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 namespace rex::ui { class ImmediateDrawer; }
 
 // Every frame, from the overlay's draw (the UI thread).
@@ -14,6 +16,11 @@ void NbaLiveRenderSet(bool on);
 // For the GPU backend's draw hook (src/draw_hook.cpp): 0 the game's players as they are,
 // 1 ours in place of the game's, 2 ours as well as the game's (tests, or not hiding the game's).
 int NbaLiveRenderPassMode();
+// The model brought in has heads of its own: the game's photo heads aren't drawn
+bool NbaLiveRenderOwnHeads();
+// At the first of the game's player draws (GPU thread, its register file): the scene's bodies and
+// camera brought to the frame being drawn.
+void NbaLiveRenderAtPlayers(const uint32_t* registers);
 bool NbaLiveRenderOn();
 void NbaLiveRenderCullFlip();
 void NbaLiveRenderHideGame(bool hide);
@@ -68,12 +75,37 @@ struct NbaLiveFx {
   // a street court: the arena gone too (stands, boards, scoreboards), a wire fence and a backdrop
   // (court.bin; with our players on: they're drawn in their pass)
   bool street = false;
+  // a neon court: no arena and no floor - the players over a void, a glowing grid and the court's
+  // lines in neon, a sky on the horizon (the hoops stay)
+  bool neon = false;
+  bool neon_lines = true;
+  float neon_line_colour[3] = {0.2f, 0.9f, 1.0f};
+  // the sky behind our courts: 0 the court's own (the rooftop for the street, the sunset for the
+  // neon court), 1 the rooftop photo, 2 synthwave sunset, 3 night city, 4 starfield, 5 plain dark
+  int sky = 0;
+  // the grid: glowing lines on a plane at a height (any court; out to the horizon on the neon
+  // court), scrolling toward the camera if asked
+  bool grid = false;
+  float grid_height = 0;        // feet; the floor is 0
+  float grid_spacing = 6;       // feet between lines
+  float grid_colour[3] = {1.0f, 0.2f, 0.8f};
+  float grid_bright = 1;
+  float grid_speed = 0;         // feet a second toward the camera
+  // how see-through each part of the show is: 1 as made, 0 gone (its looks' opacity, x this)
+  float smoke_opacity = 1, laser_opacity = 1, particle_opacity = 1, trail_opacity = 1, grid_opacity = 1,
+        neon_line_opacity = 1;
 };
+// The sky NbaLiveFx::sky comes to on this court (never 0)
+int NbaLiveSkyOf(const NbaLiveFx& fx);
 // For the draw hook (any thread): the court's settings, without the lock
 bool NbaLiveHideCrowd();
-bool NbaLiveStreetCourt();
+bool NbaLiveStreetCourt();   // a court of ours (street or neon): the arena's shell isn't drawn
+bool NbaLiveNeonCourt();
 bool NbaCourtOwnFloor();   // the street court draws its own floor (the game's isn't drawn)
 NbaLiveFx NbaLiveRenderFx();
 void NbaLiveRenderSetFx(const NbaLiveFx& fx);
 void NbaLiveRenderSettings(bool save);   // src/settings.cpp
-void NbaLiveRenderFxPanel();             // the controls, in the camera panel
+void NbaLiveRenderArenaUi();             // the F10 ARENA page: on/off, court, sky, grid, light, shadows
+void NbaLiveRenderShowUi();              // the F10 EFFECTS page's show: afterimages, fire, particles, smoke, lasers
+void NbaLiveRenderArenaPanel();
+void NbaLiveRenderShowPanel();

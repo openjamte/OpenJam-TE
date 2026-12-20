@@ -1,7 +1,7 @@
 // NBA JAM: On Fire Edition - demo mode: everything OpenJam TE adds, one after another, with a
 // caption on screen for each, for a video.
 //
-// F8 (or the F10 panel's Fun page) starts it; F8 again stops it. It plays a script:
+// F8 (or the F10 panel's MORE page) starts it; F8 again stops it. It plays a script:
 // demo_script.txt beside the game, written out with the built-in one the first time, so the
 // order, timings and captions can be changed without a rebuild. A line is one command:
 //
@@ -10,11 +10,12 @@
 //   clear                           no card, no caption
 //   wait 4.5                        seconds before the next line
 //   match                           wait until a match is being played (then a moment more)
+//   dunk 60                         wait until the game starts a dunk or alley-oop (at most 60 s)
 //   set key=value key=value ...     the F10 panel's settings (live_tweaks.ini keys); "key=" removes
 //   fire EVENT [index]              an effect event (the game's, e.g. GLASS_BREAK 1, or the panel's)
 //   swap SLOT STEP                  the live player swap: slot 0-3 on court, step +1 / -1, 0 = back
 //   music next | previous
-//   panel camera|body|player|game|effects|fun|close [0-1]   (how far down the page)
+//   panel camera|arena|body|player|game|effects|sound|more|close [0-1]   (how far down the page)
 //   glide X Y Z YAW PITCH SECONDS   the free camera, flown there (degrees)
 //   # anything                      a comment
 //
@@ -45,6 +46,7 @@
 #include "camera.h"
 #include "effects.h"
 #include "host.h"
+#include "live_pose.h"
 #include "live_tweaks.h"
 #include "mod_picker.h"
 #include "music.h"
@@ -140,8 +142,8 @@ set heads.size=0.5
 wait 3
 set heads.size=1.6
 wait 3
-caption Animated heads | F10 > FUN > Animate: pulse, wave, wobble, grow and pop
-panel fun 0.35
+caption Animated heads | F10 > BODY > Head animation: pulse, wave, wobble, grow and pop
+panel body 0.8
 wait 3
 panel close
 set heads.size=1 animate.target=0 animate.style=1 animate.low=0.6 animate.high=2.6 animate.speed=0.8 animate.on=1
@@ -258,16 +260,16 @@ swap 2 0
 swap 3 0
 wait 2
 
-caption Classic announcer | F10 > FUN > Sound: the 1993 arcade calls, switched live
-panel fun 0.15
+caption Classic announcer | F10 > SOUND > Announcer: the 1993 arcade calls, switched live
+panel sound 0.5
 wait 3
 panel close
 set sound.announcer=0
 caption Rules, live | F10 > GAME: unlimited turbo, on fire after one basket
 set game.turbo_unlimited=15 game.rule.OnFire_BasketsToGoOnFire=1
 wait 14
-caption Music | F10 > FUN > Music: next track, any time
-panel fun 0
+caption Music | F10 > SOUND > Music: next track, any time
+panel sound 0
 music next
 wait 3
 panel close
@@ -276,17 +278,21 @@ set game.turbo_unlimited=0 game.rule.OnFire_BasketsToGoOnFire=
 
 caption The F10 panel | Everything here, by pad, mouse or keyboard
 panel camera
-wait 2.5
+wait 2
+panel arena
+wait 2
 panel body
-wait 2.5
+wait 2
 panel player
-wait 2.5
+wait 2
 panel game
-wait 2.5
+wait 2
 panel effects
-wait 2.5
-panel fun
-wait 2.5
+wait 2
+panel sound
+wait 2
+panel more
+wait 2
 panel close
 
 title OpenJam TE | github.com/openjamte/OpenJam-TE
@@ -304,6 +310,11 @@ bool g_running = false;
 std::vector<Line> g_lines;
 size_t g_at = 0;
 double g_wait_until = 0;   // seconds since start
+// `dunk`: waiting for the game to start a dunk (its count past this), until the time given
+uint32_t g_dunk_past = 0;
+std::atomic<bool> g_continue{false};   // "continue on": tap A now and then
+double g_dunk_until = -1;
+bool g_dunk_cam_wait = false;   // "dunkcam": the dunk cam switching on, not just a dunk
 bool g_waiting_match = false;
 double g_match_seen = -1;
 double g_start = 0;
@@ -317,6 +328,8 @@ double Now() { return double(NbaNowMs()) / 1000.0; }
 double Since() { return Now() - g_start; }
 
 std::filesystem::path ScriptFile() {
+  // NBAJAM_DEMO_SCRIPT=<file>: another script (recording a showcase without touching yours)
+  if (const std::string other = NbaEnv("NBAJAM_DEMO_SCRIPT"); !other.empty()) return std::filesystem::u8path(other);
   wchar_t exe[MAX_PATH] = {};
   GetModuleFileNameW(nullptr, exe, MAX_PATH);
   return std::filesystem::path(exe).parent_path() / "demo_script.txt";
@@ -376,9 +389,11 @@ void Set(const std::string& rest) {
 }
 
 int PageOf(const std::string& name) {
-  static const char* names[] = {"camera", "body", "player", "game", "effects", "fun"};
-  for (int i = 0; i < 6; ++i)
+  // the F10 panel's pages, in order (src/live_tweaks.cpp)
+  static const char* names[] = {"camera", "arena", "body", "player", "game", "effects", "sound", "more"};
+  for (int i = 0; i < 8; ++i)
     if (name == names[i]) return i;
+  if (name == "fun") return 6;   // the old page: music and sound are on SOUND now
   return -1;
 }
 
@@ -387,6 +402,7 @@ void Start() {
   g_at = 0;
   g_start = Now();
   g_wait_until = 0;
+  g_dunk_until = -1;
   g_waiting_match = false;
   g_match_seen = -1;
   g_title.clear();
@@ -409,6 +425,7 @@ void Stop() {
   for (int slot : g_swapped) NbaPlayerSwapAsk(slot, 0);
   NbaOverlayShow(-1);
   NbaSettingsHold(false);
+  g_continue = false;
   g_running = false;
   g_title.clear();
   g_caption.clear();
@@ -430,6 +447,12 @@ void Step() {
     REXLOG_INFO("demo: 0.0 s match started");
   }
   if (Since() < g_wait_until) return;
+  if (g_dunk_until >= 0) {
+    const uint32_t count = g_dunk_cam_wait ? NbaDunkCamCount() : NbaDunkCount();
+    if (count == g_dunk_past && Since() < g_dunk_until) return;
+    REXLOG_INFO("demo: {:.1f} s {}", Since(), count != g_dunk_past ? "a dunk" : "no dunk in time");
+    g_dunk_until = -1;
+  }
   while (g_at < g_lines.size()) {
     const Line& l = g_lines[g_at++];
     if (l.cmd == "wait") {
@@ -438,6 +461,19 @@ void Step() {
     }
     if (l.cmd == "match") {
       g_waiting_match = true;
+      return;
+    }
+    if (l.cmd == "continue") {   // continue on|off: tap A every 3 s (through the stats screens)
+      g_continue = l.rest != "off";
+      REXLOG_INFO("demo: {:.1f} s continue {}", Since(), g_continue ? "on" : "off");
+      return;
+    }
+    if (l.cmd == "dunk" || l.cmd == "dunkcam") {   // dunk [most seconds]: until the game starts a
+      // dunk or an alley-oop; dunkcam: until the dunk cam switches on for one
+      const double most = l.rest.empty() ? 60.0 : std::atof(l.rest.c_str());
+      g_dunk_cam_wait = l.cmd == "dunkcam";
+      g_dunk_past = g_dunk_cam_wait ? NbaDunkCamCount() : NbaDunkCount();
+      g_dunk_until = Since() + most;
       return;
     }
     if (l.cmd == "title") {
@@ -548,4 +584,9 @@ void NbaDemoTick(ImGuiIO& io) {
   if (!g_running) return;
   Step();
   if (g_running) Draw(io);
+}
+
+int NbaDemoPadButtons() {
+  if (!g_continue) return -1;
+  return NbaNowMs() % 3000 < 150 ? 0x1000 : 0;   // A, held 150 ms every 3 s
 }

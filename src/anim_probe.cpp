@@ -12,6 +12,8 @@
 #include "host.h"
 
 #include <rex/logging.h>
+#include "live_pose.h"
+#include "dunk_clips.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -404,7 +406,58 @@ void Replace(uint32_t state, uint32_t out, uint32_t field) {
   if (n <= 3 || n % 500 == 0) REXLOG_INFO("anim replace: {} block(s) replaced (clip 0x{:08X})", n, BE32(c + 24));
 }
 
+// Dunks: whenever one of the game's dunk / alley-oop clips is evaluated, whose and when (the
+// dunk cam's trigger). Each clip pointer's AnimId is read once (checked readable) and kept.
+std::mutex g_dunk_lock;
+uint32_t g_dunk_skeleton = 0;
+int g_dunk_kind = 0;
+const char* g_dunk_name = "";
+uint64_t g_dunk_ms = 0;
+std::atomic<uint32_t> g_dunk_count{0};
+
+const NbaDunkClip* DunkClipOf(uint32_t anim) {
+  static const std::unordered_map<uint32_t, const NbaDunkClip*> by_id = [] {
+    std::unordered_map<uint32_t, const NbaDunkClip*> m;
+    for (const NbaDunkClip& c : kNbaDunkClips) m[c.id] = &c;
+    return m;
+  }();
+  const auto it = by_id.find(anim);
+  return it == by_id.end() ? nullptr : it->second;
+}
+
+void WatchDunk(uint32_t state) {
+  static std::unordered_map<uint32_t, uint32_t> anim_of;   // clip pointer -> AnimId (0: not a clip); game thread
+  static uint32_t logged_clip = 0;
+  uint8_t* base = reinterpret_cast<uint8_t*>(NbaGuestBase());
+  if (!state || state >= 0xC0000000u) return;
+  const uint32_t clip = BE32(base + state + 72);
+  if (!clip || clip >= 0xC0000000u) return;
+  auto it = anim_of.find(clip);
+  if (it == anim_of.end()) {
+    uint32_t anim = 0;
+    if (Readable(base + clip, 0x80) && BE32(base + clip + 20) == kVbr2) anim = BE32(base + clip + 24);
+    if (anim_of.size() > 4096) anim_of.clear();
+    it = anim_of.emplace(clip, anim).first;
+  }
+  const NbaDunkClip* d = it->second ? DunkClipOf(it->second) : nullptr;
+  if (!d) return;
+  const uint32_t who = NbaLivePosing();
+  {
+    std::lock_guard<std::mutex> g(g_dunk_lock);
+    if (NbaNowMs() - g_dunk_ms > 1500) g_dunk_count.fetch_add(1);   // a new dunk, not the same one going on
+    g_dunk_skeleton = who;
+    g_dunk_kind = d->kind;
+    g_dunk_name = d->name;
+    g_dunk_ms = NbaNowMs();
+  }
+  if (clip != logged_clip) {
+    logged_clip = clip;
+    REXLOG_INFO("dunk watch: {} ({}) on skeleton {:08X}", d->name, d->kind == 1 ? "dunk" : "alley-oop", who);
+  }
+}
+
 void AfterEvaluate(uint32_t state, uint32_t out, uint32_t field) {
+  WatchDunk(state);
   Replace(state, out, field);              // first, so the recorder sees what the game plays
   if (RecordOn()) Record(state, out, field);
 }
@@ -572,3 +625,14 @@ void NbaRigDefault(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5) {
   std::fprintf(f, "this=%08X index=%u name=%s\n", r3.u32, r4.u32, name);
   std::fflush(f);
 }
+
+bool NbaDunkClipPlaying(uint64_t within_ms, uint32_t* skeleton, int* kind, const char** name) {
+  std::lock_guard<std::mutex> g(g_dunk_lock);
+  if (!g_dunk_ms || NbaNowMs() - g_dunk_ms > within_ms) return false;
+  if (skeleton) *skeleton = g_dunk_skeleton;
+  if (kind) *kind = g_dunk_kind;
+  if (name) *name = g_dunk_name;
+  return true;
+}
+
+uint32_t NbaDunkCount() { return g_dunk_count.load(); }

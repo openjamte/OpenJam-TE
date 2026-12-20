@@ -748,7 +748,7 @@ void NbaGameUi() {
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12);
     if (ImGui::SliderFloat("Ball size##ball", &k, 0.25f, 6.0f, "x%.2f")) { g_ball_size = k; save = true; }
     ImGui::SameLine();
-    if (ImGui::SmallButton("normal##ball")) { g_ball_size = 1.0f; save = true; }
+    if (ImGui::SmallButton("Normal##ball")) { g_ball_size = 1.0f; save = true; }
     ImGui::TextDisabled("How it looks only: it still bounces, and fits the hoop, like a normal ball.");
   }
 
@@ -763,12 +763,12 @@ void NbaGameUi() {
     else ImGui::TextDisabled("Set when the game starts: shots and dunks go to the new height.");
   }
 
-  ImGui::SeparatorText("RUBBER BANDING");
+  ImGui::SeparatorText("COMEBACK HELP");
   {
     int band = g_band.load();
     const char* names[3] = {"Off", "The game's (stock)", "Stronger"};
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12);
-    if (ImGui::Combo("Catch-up shooting##band", &band, names, 3)) {
+    if (ImGui::Combo("Trailing side's shooting##band", &band, names, 3)) {
       g_band = band;
       save = true;
     }
@@ -800,7 +800,7 @@ void NbaGameUi() {
       if (changed && (ok || ours || !in_match)) { g_rule_over[r.name] = v; save = true; }
       if (ours) {
         ImGui::SameLine();
-        if (ImGui::SmallButton("game's")) {
+        if (ImGui::SmallButton("Game's")) {
           auto gi = g_rule_game.find(r.name);
           if (gi != g_rule_game.end()) RuleWrite(r, gi->second);
           g_rule_over.erase(r.name);

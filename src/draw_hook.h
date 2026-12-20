@@ -31,3 +31,8 @@ struct NbaPlayerDraws {
 };
 // The latest seen for each body texture (any thread).
 std::vector<NbaPlayerDraws> NbaPlayerDrawsSeen();
+
+// The ball in play, where the game last drew it (its draw, vertex shader BD05FF08: c195 the
+// translation of its world matrix - feet, the court's middle at 0), false if not drawn in the last
+// quarter second (menus, replays' cuts). Any thread.
+bool NbaBallPosition(float out[3]);

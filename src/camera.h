@@ -30,6 +30,9 @@ void NbaCameraInput(ImGuiIO& io);
 // Camera mode: both sticks fly a free camera (left moves, right looks, triggers down / up)
 // and the game is handed a still pad; toggling it off goes back to the view there was.
 void NbaCameraModeToggle();
+
+// How many times the dunk cam has switched on (the demo's "dunkcam" waits for it).
+uint32_t NbaDunkCamCount();
 bool NbaCameraModeOn();
 // Put the current view's camera-mode offset back to none.
 void NbaCameraResetOffset();

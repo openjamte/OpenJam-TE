@@ -18,9 +18,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
+
+#include <rex/logging.h>
 
 namespace {
 
@@ -136,7 +139,120 @@ bool Fill(uint32_t player, uint32_t buf, NbaLivePose* out) {
 
 }  // namespace
 
+static bool ReadCamera(float view[16], float proj[16]);
+
+namespace {
+
+// The camera, but never a bare identity view: other draws set the same parameter between the
+// world's, and now and then it reads as one (no turn, at the origin). No game camera is that - the
+// last real one stands in. One per thread that reads it.
+struct CameraKeeper {
+  float view[16], proj[16];
+  bool have = false;
+  bool Read(float v[16], float p[16]) {
+    if (!ReadCamera(v, p)) return false;
+    bool identity = true;
+    for (int i = 0; i < 16 && identity; ++i) identity = v[i] == ((i % 5) == 0 ? 1.0f : 0.0f);
+    if (identity) {
+      if (!have) return false;
+      std::memcpy(v, view, sizeof(view));
+      std::memcpy(p, proj, sizeof(proj));
+      return true;
+    }
+    std::memcpy(view, v, sizeof(view));
+    std::memcpy(proj, p, sizeof(proj));
+    have = true;
+    return true;
+  }
+};
+
+// Whole frames. The game poses its skeletons one after another through its frame, and later
+// passes of the frame still set hands and fingers after a skeleton's blend: a read at any moment
+// catches some players in this frame and some in the last, and one just posed without its
+// fingers. Just before the game blends a skeleton again, its buffer holds the last frame's pose,
+// finished. So each is copied there; when one comes round again, the last frame is all in, and
+// it goes out with the camera of that moment (the one it was drawn with).
+std::mutex g_frame_lock;        // all of these
+NbaLiveFrame g_building;        // this frame's: each skeleton's last pose, as it starts its blend
+bool g_building_done[8] = {};   // ...and which have been blended since
+int g_last_n = 0;               // how many the last frame had
+CameraKeeper g_frame_camera;    // (the game's thread)
+uint64_t g_frame_id = 0;
+NbaLiveFrame g_frame;           // the latest whole frame
+
+bool ReadSkeleton(uint32_t skeleton, uint32_t joints, NbaLiveSkeleton* out) {
+  if (joints != 59 && joints != 61) return false;
+  if (!Plausible(skeleton + kPoseBuffer, 4)) return false;
+  const uint32_t buf = U32(skeleton + kPoseBuffer);
+  if (!Plausible(buf, joints * kJointSize)) return false;
+  NbaLiveSkeleton& k = *out;
+  k.skeleton = skeleton;
+  k.joints = int(joints);
+  for (uint32_t j = 0; j < joints; ++j) {
+    const uint32_t r = buf + j * kJointSize;
+    k.s[j] = F32(r);
+    for (int c = 0; c < 4; ++c) k.q[j][c] = F32(r + 16 + 4 * c);
+    for (int c = 0; c < 3; ++c) k.p[j][c] = F32(r + 32 + 4 * c);
+    if (!std::isfinite(k.s[j]) || !std::isfinite(k.p[j][0]) || !std::isfinite(k.q[j][3])) return false;
+  }
+  return true;
+}
+
+void Gather(uint32_t skeleton, uint32_t joints) {   // the game's thread, before the blend
+  std::lock_guard<std::mutex> g(g_frame_lock);
+  bool again = false;
+  for (int k = 0; k < g_building.n && !again; ++k) again = g_building.skels[k].skeleton == skeleton;
+  if (again) {
+    g_building.id = ++g_frame_id;
+    g_building.ms = NbaNowMs();
+    g_frame = g_building;
+    g_last_n = g_building.n;
+    g_building.n = 0;
+  }
+  if (g_building.n == 0) g_building.cam_ok = g_frame_camera.Read(g_building.V, g_building.P);
+  if (g_building.n >= 8) return;
+  if (!ReadSkeleton(skeleton, joints, &g_building.skels[g_building.n])) return;
+  g_building_done[g_building.n] = false;
+  ++g_building.n;
+}
+
+void Blended(uint32_t skeleton) {   // the game's thread, after the blend
+  std::lock_guard<std::mutex> g(g_frame_lock);
+  for (int k = 0; k < g_building.n; ++k)
+    if (g_building.skels[k].skeleton == skeleton) g_building_done[k] = true;
+}
+
+}  // namespace
+
+bool NbaLiveLatestFrame(NbaLiveFrame* out) {
+  std::lock_guard<std::mutex> g(g_frame_lock);
+  if (!g_frame.id || NbaNowMs() - g_frame.ms > 250) return false;
+  *out = g_frame;
+  return true;
+}
+
+bool NbaLiveNewestPose(uint32_t skeleton, NbaLiveSkeleton* out) {
+  std::lock_guard<std::mutex> g(g_frame_lock);   // (holds off its next blend while we read)
+  bool all_done = g_building.n >= g_last_n;
+  int at = -1;
+  for (int k = 0; k < g_building.n; ++k) {
+    all_done = all_done && g_building_done[k];
+    if (g_building.skels[k].skeleton == skeleton) at = k;
+  }
+  if (at >= 0 && !all_done) {   // blended again, the frame not done: the last frame's
+    *out = g_building.skels[at];
+    return true;
+  }
+  return ReadSkeleton(skeleton, JointsOf(skeleton), out);   // as it is: the newest frame's, whole
+}
+
+// The skeleton being posed on this thread just now (between the blend's start and end), 0 if none:
+// what the clips evaluated meanwhile belong to (src/anim_probe.cpp)
+thread_local uint32_t t_posing = 0;
+uint32_t NbaLivePosing() { return t_posing; }
+
 void NbaLivePoseSeen(uint32_t skeleton, uint32_t joints) {
+  t_posing = skeleton;
   const uint32_t h = (skeleton >> 4) * 2654435761u;
   for (uint32_t i = 0; i < 64; ++i) {
     Slot& s = g_slots[(h + i) & 63];
@@ -157,6 +273,7 @@ void NbaLivePoseSeen(uint32_t skeleton, uint32_t joints) {
             std::memcpy(Base() + snap.zeroed + j * kJointSize + 4 * c, &u, 4);
           }
       snap.zeroed = 0;
+      Gather(skeleton, joints);   // (its sizes back first)
       return;
     }
   }
@@ -199,6 +316,8 @@ static bool ReadCamera(float view[16], float proj[16]) {
 }
 
 void NbaLivePoseDone(uint32_t skeleton) {
+  t_posing = 0;
+  Blended(skeleton);
   const int k = SlotOf(skeleton);
   if (k < 0) return;
   const uint32_t joints = g_slots[k].joints.load(std::memory_order_relaxed);
@@ -265,7 +384,10 @@ int NbaLiveSkeletons(NbaLiveSkeleton* out, int max) {
   return n;
 }
 
-bool NbaLiveCamera(float view[16], float proj[16]) { return ReadCamera(view, proj); }
+bool NbaLiveCamera(float view[16], float proj[16]) {
+  static CameraKeeper keeper;   // the renderer's thread
+  return keeper.Read(view, proj);
+}
 
 uint32_t NbaLiveSkeletonOf(uint32_t player) {
   return Plausible(player + kSkeletonPtr, 4) ? U32(player + kSkeletonPtr) : 0;

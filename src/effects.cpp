@@ -34,7 +34,7 @@
 //   - the effect must be a particle effect in rend_misc_big (several FX_ names there are only
 //     textures), and not all of those load in an ordinary match: fx_teamfire_vortex doesn't.
 //
-// NBAJAM_FX_LOG=1: every (object, event) the game triggers, once each.
+// NBAJAM_FX_LOG=1: every (object, event) the game triggers, once each; =all: every time.
 // NBAJAM_FX_PARSE_LOG=1: the effect XML as the game reads it (first 400 elements).
 // NBAJAM_FX_NO_EXTRAS=1: leave the XML alone.
 // NBAJAM_FX_TEST="ms|EVENT[|index];ms|SET key=value;..." (tests).
@@ -593,7 +593,8 @@ void NbaFxTrigger(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPCRegister
     static std::mutex m;
     static std::set<uint64_t> seen;
     std::lock_guard<std::mutex> g(m);
-    if (seen.insert((uint64_t(fx) << 32) | h).second)
+    static const bool all = NbaEnv("NBAJAM_FX_LOG") == "all";   // every one, not once each
+    if (seen.insert((uint64_t(fx) << 32) | h).second || all)
       REXLOG_INFO("fx: 0x{:08X} event {:08X} index {}", fx, h, index);
   }
 }
@@ -784,6 +785,7 @@ void NbaFxUi() {
     if (names[p].size() > 10) names[p].resize(10);
   }
 
+  ImGui::TextDisabled("The game's own effects.");
   ImGui::SeparatorText("BALL");
   {
     int ball = g_ball;
@@ -886,10 +888,10 @@ void NbaFxUi() {
     pending(g_show > 0, l.show == g_show);
   }
 
-  ImGui::SeparatorText("ROOM");
+  ImGui::SeparatorText("EFFECT SLOTS");
   {
     bool nr = g_no_reflections;
-    if (ImGui::Checkbox("More room: no turbo / fire trail reflections in the floor", &nr)) {
+    if (ImGui::Checkbox("Free up slots: no trail reflections in the floor", &nr)) {
       g_no_reflections = nr;
       if (!nr && !Fits(Wanted())) {
         g_no_reflections = true;   // the choices need it: take some off first

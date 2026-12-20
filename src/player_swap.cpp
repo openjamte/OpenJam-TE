@@ -1713,7 +1713,11 @@ void NbaPlayerStatsUi() {
         const Player& p = g_index[size_t(sl.shown)];
         kept.push_back({sl.stat_id, p.Label(), p.ratings, p.height});
       }
-      std::sort(kept.begin(), kept.end(), [](const Row& a, const Row& b) { return a.id < b.id; });
+      std::stable_sort(kept.begin(), kept.end(), [](const Row& a, const Row& b) { return a.id < b.id; });
+      // one row per match slot: the index can hold a player twice (two spellings, e.g. Dwyane /
+      // Dwayne Wade), and both entries then find the same slot on court
+      kept.erase(std::unique(kept.begin(), kept.end(), [](const Row& a, const Row& b) { return a.id == b.id; }),
+                 kept.end());
     }
     rows = kept;
   }
@@ -1764,29 +1768,55 @@ std::string Squashed(const std::string& s) {   // "Lebron James", "lebron_james"
     if (std::isalnum(static_cast<unsigned char>(c))) o += char(std::tolower(static_cast<unsigned char>(c)));
   return o;
 }
+
+// Edits between two names (a swap of neighbours counts as one: "dwyane" / "dwayne")
+int NameDistance(const std::string& a, const std::string& b) {
+  const size_t n = a.size(), m = b.size();
+  std::vector<std::vector<int>> d(n + 1, std::vector<int>(m + 1));
+  for (size_t i = 0; i <= n; ++i) d[i][0] = int(i);
+  for (size_t j = 0; j <= m; ++j) d[0][j] = int(j);
+  for (size_t i = 1; i <= n; ++i)
+    for (size_t j = 1; j <= m; ++j) {
+      d[i][j] = std::min({d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] != b[j - 1])});
+      if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) d[i][j] = std::min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+  return d[n][m];
+}
+
+// The slot of a player by the game's name for him (g_lock held). The game's record names and the
+// index's don't always agree ("paul_gasol" for Pau Gasol, "dwayne_wade" for Dwyane Wade): the
+// exact name first, else the one nearest by a couple of letters, if no other is as near.
+const Slot* SlotNamed(const std::string& who, bool shown) {
+  const std::string want = Squashed(who);
+  if (want.empty()) return nullptr;
+  const Slot* best = nullptr;
+  int best_d = 3;
+  bool tie = false;
+  for (const Slot& s : g_slots) {
+    if (s.original < 0 || (shown && s.shown < 0)) continue;
+    const Player& o = g_index[size_t(s.original)];
+    const std::string key = Squashed(o.key), label = Squashed(o.Label());
+    if (key == want || label == want) return &s;
+    const int d = std::min(NameDistance(key, want), NameDistance(label, want));
+    if (d < best_d) { best_d = d; best = &s; tie = false; }
+    else if (d == best_d && best && best->original != s.original) tie = true;
+  }
+  return tie ? nullptr : best;
+}
 }  // namespace
 
 int NbaPlayerSwapStatIdOf(const std::string& who) {
   std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
   if (!g.owns_lock() || !g_ready) return -2;
-  const std::string want = Squashed(who);
-  for (const Slot& s : g_slots) {
-    if (s.original < 0 || want.empty()) continue;
-    const Player& o = g_index[size_t(s.original)];
-    if (Squashed(o.key) == want || Squashed(o.Label()) == want) return s.stat_id;
-  }
-  return -1;
+  const Slot* s = SlotNamed(who, false);
+  return s ? s->stat_id : -1;
 }
 
 bool NbaPlayerSwapKitOf(const std::string& who, NbaPlayerKit* out) {
   std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
   if (!g.owns_lock() || !g_ready) return false;
-  const std::string want = Squashed(who);
-  if (want.empty()) return false;
-  for (const Slot& s : g_slots) {
-    if (s.original < 0 || s.shown < 0) continue;
-    const Player& o = g_index[size_t(s.original)];
-    if (Squashed(o.key) != want && Squashed(o.Label()) != want) continue;
+  if (const Slot* found = SlotNamed(who, true)) {
+    const Slot& s = *found;
     const Player& p = g_index[size_t(s.shown)];
     // the uniform for his side (packs: away, home) when the match says - the face, which found
     // him, is the same in both
@@ -1807,11 +1837,9 @@ bool NbaPlayerSwapKitOf(const std::string& who, NbaPlayerKit* out) {
 bool NbaPlayerSwapBodyAt(const std::string& who, uint32_t physical) {
   std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
   if (!g.owns_lock() || !g_ready) return false;
-  const std::string want = Squashed(who);
-  for (const Slot& s : g_slots) {
-    if (s.original < 0 || s.tex[kBody] < 0 || size_t(s.tex[kBody]) >= g_loaded.size()) continue;
-    const Player& o = g_index[size_t(s.original)];
-    if (Squashed(o.key) != want && Squashed(o.Label()) != want) continue;
+  if (const Slot* found = SlotNamed(who, false)) {
+    const Slot& s = *found;
+    if (s.tex[kBody] < 0 || size_t(s.tex[kBody]) >= g_loaded.size()) return false;
     const Loaded& l = g_loaded[size_t(s.tex[kBody])];
     const uint32_t at = l.at & 0x1FFFFFFFu;   // the 0xA0000000 view of physical memory
     return physical >= at && physical < at + std::max<uint32_t>(l.layout.length, 0x1000);

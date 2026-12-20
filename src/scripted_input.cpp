@@ -55,6 +55,7 @@
 #include "guest_base.h"
 
 #include "autosave_notice.h"
+#include "demo_mode.h"
 #include "mod_picker.h"
 #include "window_title.h"
 
@@ -273,7 +274,9 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
     // moment pad 0 is a connected pad pressing A and letting go, as a
     // scripted step would present it.
     if (r26.u32 == 0) {
-      const int auto_buttons = NbaAutosaveNoticeButtons();
+      int auto_buttons = NbaAutosaveNoticeButtons();
+      const int demo_buttons = NbaDemoPadButtons();   // the demo's "continue on"
+      if (demo_buttons >= 0) auto_buttons = std::max(auto_buttons, 0) | demo_buttons;
       if (auto_buttons >= 0) {
         static uint32_t auto_packet = 0x41000000;
         static int auto_last = -1;
@@ -374,6 +377,8 @@ void NbaScriptedInput(PPCRegister& r1, PPCRegister& r26, PPCRegister& r3) {
   if (r26.u32 == 0) {
     const int auto_buttons = NbaAutosaveNoticeButtons();
     if (auto_buttons > 0) inject |= uint16_t(auto_buttons);
+    const int demo_buttons = NbaDemoPadButtons();
+    if (demo_buttons > 0) inject |= uint16_t(demo_buttons);
   }
   if (index >= 0 && index != g_reported) {
     g_reported = index;

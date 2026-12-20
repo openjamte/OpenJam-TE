@@ -1,0 +1,145 @@
+# OpenJam TE showcase: the features of our own player renderer, one caption (one clip) each.
+# Recorded by tools/record_showcase.ps1 (NBAJAM_DEMO=1 NBAJAM_DEMO_SCRIPT=this file); cut into
+# clips by tools/cut_demo.py. Commands: see src/demo_mode.cpp.
+
+set camera.dunk_cam=0 sound.announcer=1 live_render.on=0 live_render.hide_game=1
+set court.neon=0 court.street=0 court.sky=0 court.hide_crowd=0 grid.on=0
+set live_render.lasers=0 live_render.smoke=0 live_render.trails=0 live_render.fire_look=0 live_render.particles=0 live_render.shadows=0
+title OpenJam TE | Start a match: the showcase begins when it does
+match
+set panel.x=660 panel.y=16 panel.w=600 panel.h=540 panel.text=1
+set game.cpu_only=1
+# A now and then: through the stats screens between quarters (nobody holds a pad)
+continue on
+title OpenJam TE | Our own player renderer
+wait 4
+
+caption The game's players | As the game draws them
+set camera.mode=3 camera.follow=-1
+wait 5
+caption The new player look | F10 > ARENA > New player look: posed from the game's own skeletons
+set live_render.on=1
+wait 7
+caption Real names and numbers | Each player's kit, name and number, read from the game
+wait 7
+set camera.mode=0
+
+caption Lighting | F10 > ARENA > Light: any colour, and the rim light
+set live_render.light_r=1 live_render.light_g=0.35 live_render.light_b=0.35
+wait 3
+set live_render.light_r=0.4 live_render.light_g=0.6 live_render.light_b=1
+wait 3
+set live_render.light_r=1 live_render.light_g=1 live_render.light_b=1 live_render.rim=2.5
+wait 3
+set live_render.rim=1
+
+caption No crowd | F10 > ARENA > No crowd: an empty arena
+set court.hide_crowd=1
+wait 5
+
+caption Street court | F10 > ARENA > Court: asphalt, a wire fence, chain nets, a rooftop
+set court.street=1 court.sky=1
+wait 8
+
+caption Skies | F10 > ARENA > Sky: sunset, night city, starfield, plain dark
+set court.sky=2
+wait 3
+set court.sky=3
+wait 3
+set court.sky=4
+wait 3
+set court.sky=5
+wait 3
+set court.street=0
+
+caption Neon grid court | F10 > ARENA > Court: Neon grid - the synthwave highway
+set court.neon=1 court.sky=2 court.neon_lines=1 grid.on=1 grid.height=0 grid.spacing=6 grid.speed=0
+wait 8
+
+caption The grid | F10 > ARENA > Grid: spacing, colour, and scrolling
+set grid.speed=30
+wait 4
+set grid.colour_r=0.2 grid.colour_g=0.9 grid.colour_b=1
+wait 3
+set grid.colour_r=1 grid.colour_g=0.2 grid.colour_b=0.8 grid.speed=0
+
+caption Lasers | F10 > EFFECTS > Lasers: beams sweeping the court
+set live_render.lasers=1 live_render.laser_count=6 live_render.laser_rainbow=0 live_render.laser_opacity=1
+wait 5
+set live_render.laser_rainbow=1 live_render.laser_count=10
+wait 5
+
+caption Smoke | F10 > EFFECTS > Smoke on the court
+set court.neon=0 grid.on=0 court.sky=0 court.hide_crowd=1 live_render.lasers=0
+set live_render.smoke=1 live_render.smoke_thickness=2 live_render.smoke_height=16
+wait 7
+
+caption Opacity | Every effect has its own opacity slider
+set live_render.lasers=1 live_render.laser_opacity=0.25 live_render.smoke_opacity=0.35
+wait 4
+set live_render.laser_opacity=1 live_render.smoke_opacity=1
+wait 3
+set live_render.lasers=0 live_render.smoke=0 live_render.laser_rainbow=0
+
+caption Afterimages | F10 > EFFECTS > Afterimages behind every jump
+set court.hide_crowd=0
+set live_render.trails=1 live_render.trail_when=1 live_render.trail_count=5
+wait 10
+set live_render.trails=0
+
+caption Dunk effects | F10 > EFFECTS > Particles: sparks at the rim, confetti, landing dust
+set live_render.particles=1 live_render.confetti=1 live_render.dust=1 camera.dunk_cam=1 camera.dunk_style=1
+dunkcam 120
+wait 6
+
+caption Dunk cam: from the rim | F10 > CAMERA > Dunk cam: switches on the game's own dunk animation
+set camera.dunk_style=3 court.hide_crowd=1
+dunkcam 120
+wait 6
+
+caption Dunk cam: circling | F10 > CAMERA > Dunk cam
+set camera.dunk_style=0 court.hide_crowd=0 court.street=1 court.sky=1
+dunkcam 120
+wait 6
+
+caption Dunk cam: the dunker's eyes | F10 > CAMERA > Dunk cam
+set camera.dunk_style=4 court.street=0 court.sky=0
+dunkcam 120
+wait 6
+set camera.dunk_cam=0
+
+caption On fire | F10 > EFFECTS > On fire: a flame edge, embers and sparks
+set live_render.fire_look=1 court.hide_crowd=1
+fire PLAYER_FIRE_ON 0
+fire FIRETRAIL_ON 0
+fire PLAYER_FIRE_ON 2
+fire FIRETRAIL_ON 2
+set camera.mode=3 camera.follow=-1
+wait 9
+set camera.mode=0
+wait 4
+fire PLAYER_FIRE_OFF 0
+fire FIRETRAIL_OFF 0
+fire PLAYER_FIRE_OFF 2
+fire FIRETRAIL_OFF 2
+set live_render.fire_look=0
+
+caption Behind the player | F10 > CAMERA > Behind player: turns with his hips
+set court.hide_crowd=0
+set camera.mode=3 camera.follow=-1
+wait 8
+caption First person | F10 > CAMERA > First person: from his head, nodding with it
+set camera.mode=2 camera.first_person_eyes=1 court.street=1 court.sky=3
+wait 8
+set camera.mode=0 camera.follow=-1
+
+caption Everything at once | Neon court, lasers, smoke, afterimages and the dunk cam
+set court.street=0 court.neon=1 court.sky=2 grid.on=1
+set live_render.lasers=1 live_render.laser_rainbow=1 live_render.smoke=1 live_render.trails=1 camera.dunk_cam=1 camera.dunk_style=1 grid.speed=20
+wait 4
+dunkcam 120
+wait 6
+
+title OpenJam TE | github.com/openjamte/OpenJam-TE
+wait 4
+clear

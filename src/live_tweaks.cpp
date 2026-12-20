@@ -213,8 +213,8 @@ const ImVec4 kRowHot(0.227f, 0.157f, 0.07f, 0.96f);
 const ImVec4 kEdge(0.149f, 0.212f, 0.306f, 1.0f);
 const ImVec4 kNameV(0.96f, 0.97f, 0.98f, 1.0f);
 const ImVec4 kQuietV(0.59f, 0.65f, 0.725f, 1.0f);
-enum Page { kCameraPage, kBodyPage, kPlayerPage, kGamePage, kFxPage, kFunPage, kPages };
-const char* kPageNames[kPages] = {"CAMERA", "BODY", "PLAYER", "GAME", "EFFECTS", "FUN"};
+enum Page { kCameraPage, kArenaPage, kBodyPage, kPlayerPage, kGamePage, kFxPage, kSoundPage, kMorePage, kPages };
+const char* kPageNames[kPages] = {"CAMERA", "ARENA", "BODY", "PLAYER", "GAME", "EFFECTS", "SOUND", "MORE"};
 // XINPUT button bits
 constexpr uint16_t kUp = 0x1, kDown = 0x2, kLeft = 0x4, kRight = 0x8, kBack = 0x20, kGuide = 0x400,
                    kLB = 0x100, kRB = 0x200, kA = 0x1000, kB = 0x2000;
@@ -395,11 +395,20 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
       Header(s);
       switch (page_) {
         case kCameraPage: NbaCameraUi(); break;
+        case kArenaPage: NbaLiveRenderArenaUi(); break;   // the new player look: court, sky, light
         case kBodyPage:   // the head with the other body parts
           NbaBodyUi();
           ImGui::SeparatorText("HEAD SIZE");
           Players();
           Heads();
+          ImGui::SeparatorText("HEAD ANIMATION");
+          Animation();
+#ifdef _WIN32
+          // The multiplier is in the game's read-only data, which only the Windows
+          // path knows how to open safely (see Write).
+          ImGui::SeparatorText("BIG HEAD CHEAT");
+          BigHead();
+#endif
           break;
         case kPlayerPage:
           ImGui::SeparatorText("SWAP PLAYERS");
@@ -408,20 +417,23 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
           ImGui::SeparatorText("STATS");
           NbaPlayerStatsUi();
           break;
-        case kGamePage: NbaGameUi(); break;
-        case kFxPage: NbaFxUi(); break;
-        default:
+        case kGamePage:
+          NbaGameUi();
+          ImGui::SeparatorText("WHO PLAYS");
+          ImGui::Checkbox("The computer plays your players too", &cpu_only_);
+          ImGui::TextDisabled("Sit back and watch: no one on court is yours.");
+          break;
+        case kFxPage:
+          NbaFxUi();   // the game's own effects
+          ImGui::SeparatorText("SHOW EFFECTS");
+          NbaLiveRenderShowUi();   // ours, with the new player look
+          break;
+        case kSoundPage:
           Music();
-          ImGui::SeparatorText("SOUND");
+          ImGui::SeparatorText("ANNOUNCER");
           NbaSoundUi();
-          ImGui::SeparatorText("ANIMATE");
-          Animation();
-#ifdef _WIN32
-          // The multiplier is in the game's read-only data, which only the Windows
-          // path knows how to open safely (see Write).
-          ImGui::SeparatorText("BIG HEAD CHEAT");
-          BigHead();
-#endif
+          break;
+        default:
           Panel();
           ResetAll();
       }
@@ -471,7 +483,12 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     // the pages, LB / RB between them
     ImGui::PushFont(NbaDisplayFont(), 17.0f * s);
     for (int i = 0; i < kPages; ++i) {
-      if (i) ImGui::SameLine(0, 14 * s);
+      // on one line while they fit, then the next
+      const float w = ImGui::CalcTextSize(kPageNames[i]).x;
+      if (i) {
+        ImGui::SameLine(0, 14 * s);
+        if (ImGui::GetCursorPosX() + w > ImGui::GetContentRegionMax().x) ImGui::NewLine();
+      }
       if (i == page_) {
         ImGui::TextColored(kOrangeV, "%s", kPageNames[i]);
       } else {
@@ -778,8 +795,6 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
     ImGui::SeparatorText("DEMO");
     if (ImGui::Button(NbaDemoRunning() ? "Stop the demo (F8)" : "Start the demo (F8)")) NbaDemoToggle();
     ImGui::TextDisabled("Every feature in turn, with captions (demo_script.txt beside the game).");
-    ImGui::Checkbox("The computer plays your players too", &cpu_only_);
-    ImGui::TextDisabled("Sit back and watch: no one on court is yours (also in the demo).");
     ImGui::SeparatorText("THIS PANEL");
     static const char* sizes[kTextSizes] = {"Small", "Normal", "Large", "Huge"};
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7);

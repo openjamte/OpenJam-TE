@@ -127,13 +127,16 @@ Action Players(const rex::graphics::GuestDrawInfo& d) {
   const bool heads_start = head && !g_last_was_head, heads_end = !head && g_last_was_head;
   g_last_was_head = head;
   if (NbaLiveRenderPassMode() != 0) {
-    if (heads_start) return Action::kLateBeforeNoDepthWrite;
-    if (head) return Action::kNoDepthWrite;
+    const bool own = NbaLiveRenderPassMode() == 1 && NbaLiveRenderOwnHeads();   // characters with their own
+    if (heads_start) return own ? Action::kLateInstead : Action::kLateBeforeNoDepthWrite;
+    if (head) return own ? Action::kDrop : Action::kNoDepthWrite;
     if (heads_end) return Action::kLastBefore;
   }
   if (!player) return Action::kKeep;
   // Ours go in at the first of the players' draws, all of them at once (the depth buffer sorts
-  // them), with that draw's targets and depth test
+  // them), with that draw's targets and depth test - posed as the frame it's in, and with its
+  // camera
+  if (first && NbaLiveRenderPassMode() != 0) NbaLiveRenderAtPlayers(d.registers);
   switch (NbaLiveRenderPassMode()) {
     case 1: return first ? Action::kReplace : Action::kDrop;
     case 2: return first ? Action::kAdd : Action::kKeep;
@@ -141,7 +144,23 @@ Action Players(const rex::graphics::GuestDrawInfo& d) {
   }
 }
 
+// The ball in play: its draw's world translation (RUNTIME_FINDINGS.md). The other ball draws -
+// the menus' spinning ball (E8D05181), its shadow (D539238D) - aren't it.
+constexpr uint64_t kBallShader = 0xBD05FF089B14F20Eull;
+std::mutex g_ball_lock;
+float g_ball[3] = {};
+Clock::time_point g_ball_at{};
+
+void BallSeen(const rex::graphics::GuestDrawInfo& d) {
+  if (d.vertex_shader_hash != kBallShader) return;
+  const float* t = reinterpret_cast<const float*>(d.registers + 0x4000 + 195 * 4);
+  std::lock_guard<std::mutex> g(g_ball_lock);
+  std::memcpy(g_ball, t, sizeof(g_ball));
+  g_ball_at = Clock::now();
+}
+
 Action Observe(const rex::graphics::GuestDrawInfo& d) {
+  BallSeen(d);
   if (g_log) {
     auto now = Clock::now();
     if (!g_in_window && now >= g_next_window) {
@@ -237,12 +256,12 @@ Action Observe(const rex::graphics::GuestDrawInfo& d) {
         0xDD5D867Bu, 0xE9D65B84u, 0xA1D9C0A4u, 0xF9BC958Eu,                            // the world
         0x8AE687B1u, 0x085EB870u, 0x9235E0CDu, 0x45B78A6Cu, 0xBD4433CFu, 0xFDE61BE2u,  // its reflection
         0x501AF562u, 0x0C5F8723u,
-        0x8990886Eu,  // the nets (ours are chains)
         0x45934E1Du,  // the sidelines' lettering
     };
     const uint32_t vs = uint32_t(d.vertex_shader_hash >> 32);
     for (uint32_t h : kArena)
       if (vs == h) return Action::kDrop;
+    if (vs == 0x8990886Eu && !NbaLiveNeonCourt()) return Action::kDrop;   // the nets: the street court's are chains
     // our floor (asphalt) in place of the game's: its first draw in a tile draws the scenery there,
     // the rest are dropped
     if (NbaCourtOwnFloor()) {
@@ -280,4 +299,11 @@ void NbaDrawHookStart() {
   g_next_window = Clock::now() + std::chrono::seconds(10);
   rex::graphics::SetGuestDrawObserver(&Observe);
   REXLOG_INFO("draw hook: log {}, dropping {} index counts", g_log, g_drop.size());
+}
+
+bool NbaBallPosition(float out[3]) {
+  std::lock_guard<std::mutex> g(g_ball_lock);
+  if (Clock::now() - g_ball_at > std::chrono::milliseconds(250)) return false;
+  std::memcpy(out, g_ball, sizeof(g_ball));
+  return true;
 }
