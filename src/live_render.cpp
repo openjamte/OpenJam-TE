@@ -300,6 +300,103 @@ Mat Mul(const Mat& a, const float b[16]) {   // a (3x4, last row 0001) * b (4x4)
 
 float g_char_size = 1.15f;   // characters grown about the floor (F10 PLAYER > Characters)
 
+// The arms of a character: his hands go where the game's hands are (the game puts the ball
+// there), whatever his size or arm length - a two-bone reach from his shoulder, the elbow kept
+// bending the way it was. Joints in both live skeletons: arm 36/56, forearm 34/54, hand 17/37.
+namespace {
+using V3 = std::array<float, 3>;
+V3 Sub(const V3& a, const V3& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
+float Dot(const V3& a, const V3& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+float Len(const V3& a) { return std::sqrt(Dot(a, a)); }
+V3 Scale(const V3& a, float f) { return {a[0] * f, a[1] * f, a[2] * f}; }
+V3 Add(const V3& a, const V3& b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
+V3 Cross(const V3& a, const V3& b) {
+  return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+// the turn taking direction u onto v (both unit), as a 3x3
+void TurnBetween(const V3& u, const V3& v, float R[3][3]) {
+  const V3 c = Cross(u, v);
+  const float d = Dot(u, v), s = Len(c);
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j) R[i][j] = i == j ? 1.0f : 0.0f;
+  if (s < 1e-6f) return;   // (same way; the opposite never comes up in a reach)
+  const V3 a = Scale(c, 1.0f / s);
+  const float K[3][3] = {{0, -a[2], a[1]}, {a[2], 0, -a[0]}, {-a[1], a[0], 0}};
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j) {
+      float kk = 0;
+      for (int m = 0; m < 3; ++m) kk += K[i][m] * K[m][j];
+      R[i][j] += s * K[i][j] + (1 - d) * kk;
+    }
+}
+// turn bone b's matrix by R and put its joint (rest r) at p
+void Reseat(Mat& m, const float R[3][3], const float* r, const V3& p) {
+  Mat o = m;
+  for (int i = 0; i < 3; ++i)
+    for (int c = 0; c < 3; ++c) o.m[i][c] = R[i][0] * m.m[0][c] + R[i][1] * m.m[1][c] + R[i][2] * m.m[2][c];
+  for (int i = 0; i < 3; ++i) o.m[i][3] = p[i] - (o.m[i][0] * r[0] + o.m[i][1] * r[1] + o.m[i][2] * r[2]);
+  m = o;
+}
+void Move(Mat& m, const V3& d) {
+  for (int i = 0; i < 3; ++i) m.m[i][3] += d[i];
+}
+}  // namespace
+
+void ReachHands(const Part& part, const Mat* jm, int joints, int which, std::vector<V3>& at, Mat* out) {
+  const int n = int(part.bones.size());
+  auto find = [&](int j) {
+    for (int b = 0; b < n; ++b)
+      if (part.bones[size_t(b)].joint[which] == j) return b;
+    return -1;
+  };
+  static const int kArm[2][3] = {{36, 34, 17}, {56, 54, 37}};
+  for (const auto& side : kArm) {
+    if (side[2] >= joints) continue;
+    const int u = find(side[0]), f = find(side[1]), h = find(side[2]);
+    if (u < 0 || f < 0 || h < 0) continue;
+    const V3 S = at[size_t(u)], E = at[size_t(f)], W = at[size_t(h)];
+    const V3 T = {jm[side[2]].m[0][3], jm[side[2]].m[1][3], jm[side[2]].m[2][3]};
+    const float a = Len(Sub(E, S)), b = Len(Sub(W, E));
+    V3 to = Sub(T, S);
+    float d = Len(to);
+    if (a < 1e-4f || b < 1e-4f || d < 1e-4f) continue;
+    const V3 dir = Scale(to, 1.0f / d);
+    d = std::min(std::max(d, std::fabs(a - b) + 1e-3f), (a + b) * 0.999f);
+    // the elbow: in the plane it bends in now
+    V3 side_v = Sub(Sub(E, S), Scale(dir, Dot(Sub(E, S), dir)));
+    float sl = Len(side_v);
+    if (sl < 1e-4f) {
+      side_v = Cross(dir, V3{0, 1, 0});
+      sl = Len(side_v);
+      if (sl < 1e-4f) continue;
+    }
+    side_v = Scale(side_v, 1.0f / sl);
+    const float x = (a * a - b * b + d * d) / (2 * d);
+    const float hgt = std::sqrt(std::max(0.0f, a * a - x * x));
+    const V3 E2 = Add(Add(S, Scale(dir, x)), Scale(side_v, hgt));
+    const V3 W2 = Add(S, Scale(dir, d));
+    float R1[3][3], R2[3][3];
+    TurnBetween(Scale(Sub(E, S), 1.0f / a), Scale(Sub(E2, S), 1.0f / a), R1);
+    TurnBetween(Scale(Sub(W, E), 1.0f / b), Scale(Sub(W2, E2), 1.0f / b), R2);
+    Reseat(out[u], R1, part.rest[size_t(u)].data(), S);
+    Reseat(out[f], R2, part.rest[size_t(f)].data(), E2);
+    // the hand keeps its turn (the game's); it and everything on it (fingers) move with the wrist
+    const V3 dw = Sub(W2, W);
+    std::vector<bool> on(size_t(n), false);
+    on[size_t(h)] = true;
+    for (int c = h + 1; c < n; ++c) {
+      const int pa = part.parent[size_t(c)];
+      if (pa >= 0 && on[size_t(pa)]) on[size_t(c)] = true;
+    }
+    for (int c = 0; c < n; ++c)
+      if (on[size_t(c)]) {
+        Move(out[c], dw);
+        at[size_t(c)] = Add(at[size_t(c)], dw);
+      }
+    at[size_t(f)] = E2;
+  }
+}
+
 // A part's skin matrices from the skeleton's joint matrices. A character with its own skeleton
 // keeps its proportions: each of its bones turns as the game turns the matching one, but from the
 // character's own joints, placed down its own bones from the hips (grown by g_char_size about
@@ -334,6 +431,7 @@ void PartMatrices(const Part& part, const Mat* jm, int joints, int which, Mat* o
       out[b].m[i][3] = p[i] - (out[b].m[i][0] * r[0] + out[b].m[i][1] * r[1] + out[b].m[i][2] * r[2]);
     }
   }
+  if (part.character >= 0) ReachHands(part, jm, joints, which, at, out);
 }
 
 struct Out {

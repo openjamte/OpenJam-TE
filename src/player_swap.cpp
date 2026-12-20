@@ -640,10 +640,24 @@ void Survey() {
       if (at == ms) have = true;
     }
     if (have) continue;
+    const Player& pl = g_index[size_t(who)];
+    // the same face found above under another roster entry (a player listed twice, e.g. a
+    // hidden copy with another spelling): that row is this one - the match's record wins
+    const std::string& face = pl.packs.empty() ? std::string() : pl.packs[0][0];
+    bool same = false;
+    for (Slot& sl : slots) {
+      const Player& o = g_index[size_t(sl.original)];
+      if (face.empty() || o.packs.empty() || o.packs[0][0] != face) continue;
+      if (sl.shown == sl.original) sl.shown = who;
+      sl.original = who;
+      sl.stat_id = ms;
+      same = true;
+      break;
+    }
     taken.insert(who);
+    if (same) continue;
     Slot s;
     s.original = who;
-    const Player& pl = g_index[size_t(who)];
     const int home = NbaJerseyHomeOf(ms);
     s.pack = pl.packs.size() > 1 && home >= 0 ? (home ? 1 : 0) : 0;   // packs: away, home
     for (const Slot& old : g_slots)

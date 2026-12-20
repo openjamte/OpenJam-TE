@@ -1648,8 +1648,6 @@ void NbaCameraUi() {
   bool cp = g_cam_pause.load();
   if (ImGui::Checkbox("Pause the game in camera mode", &cp)) g_cam_pause = cp;
   ImGui::TextDisabled("Camera mode: tap Share / BACK.  Game camera: Share + R3.");
-  bool vib = g_vibration.load();
-  if (ImGui::Checkbox("Controller vibration", &vib)) g_vibration = vib;
   if (mode == kDunk) ImGui::TextDisabled("Dunk cam: circling the dunk");
   if (mode == kView) {
     if (ImGui::ArrowButton("##vprev", ImGuiDir_Left)) g_view = (g_view + kViewCount - 1) % kViewCount;
@@ -1921,6 +1919,11 @@ void NbaInputFilter(uint32_t user, rex::input::X_INPUT_STATE* state) {
     pad.thumb_lx = static_cast<int16_t>(std::fmax(-1.0f, std::fmin(1.0f, x)) * 32767.0f);
     pad.thumb_ly = static_cast<int16_t>(std::fmax(-1.0f, std::fmin(1.0f, y)) * 32767.0f);
   }
+}
+
+void NbaVibrationUi() {
+  bool vib = g_vibration.load();
+  if (ImGui::Checkbox("Controller vibration", &vib)) g_vibration = vib;
 }
 
 bool NbaVibrationFilter(uint32_t, rex::input::X_INPUT_VIBRATION*) { return g_vibration.load(); }

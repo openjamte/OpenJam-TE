@@ -47,6 +47,7 @@ bool NbaCameraInMatch();
 // Everything on the CAMERA page back to how it starts (leaving camera mode first).
 void NbaCameraResetAll();
 void NbaCameraUi();
+void NbaVibrationUi();   // the rumble tick box (shown on the GAME page)
 
 // Mid-asm hook at 0x823F1A2C, the end of sub_823F1888 (the game sets its view: View,
 // gCameraPos, tViewProjection): ours goes in straight away, so what the game builds later in

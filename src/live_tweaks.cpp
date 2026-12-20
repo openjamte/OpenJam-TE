@@ -424,6 +424,8 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
           ImGui::SeparatorText("WHO PLAYS");
           ImGui::Checkbox("The computer plays your players too", &cpu_only_);
           ImGui::TextDisabled("Sit back and watch: no one on court is yours.");
+          ImGui::SeparatorText("CONTROLLER");
+          NbaVibrationUi();
           break;
         case kFxPage:
           NbaFxUi();   // the game's own effects
