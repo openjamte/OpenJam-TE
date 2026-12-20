@@ -105,6 +105,15 @@ void NbaSettingI(bool save, const std::string& key, int& v) {
   }
 }
 
+void NbaSettingS(bool save, const std::string& key, std::string& v) {
+  if (save) {
+    if (v.empty()) g_values.erase(key);
+    else g_values[key] = v;
+  } else if (auto it = g_values.find(key); it != g_values.end()) {
+    v = it->second;
+  }
+}
+
 void NbaSettingB(bool save, const std::string& key, bool& v) {
   int i = v ? 1 : 0;
   NbaSettingI(save, key, i);

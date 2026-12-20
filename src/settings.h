@@ -19,6 +19,7 @@ void NbaSettingsTick();
 void NbaSettingF(bool save, const std::string& key, float& v);
 void NbaSettingI(bool save, const std::string& key, int& v);
 void NbaSettingB(bool save, const std::string& key, bool& v);
+void NbaSettingS(bool save, const std::string& key, std::string& v);   // "" = not set
 
 // From any thread (the game's own Settings screen): set keys to values ("" removes the key, so
 // the part uses its own default), applied on the panel's next frame as if the file had said so.

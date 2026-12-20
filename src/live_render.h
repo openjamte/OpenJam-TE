@@ -18,6 +18,8 @@ void NbaLiveRenderSet(bool on);
 int NbaLiveRenderPassMode();
 // The model brought in has heads of its own: the game's photo heads aren't drawn
 bool NbaLiveRenderOwnHeads();
+// The F10 PLAYER page: a character (brought in with the editor) for everyone, or per player
+void NbaLiveRenderCharacterUi();
 // At the first of the game's player draws (GPU thread, its register file): the scene's bodies and
 // camera brought to the frame being drawn.
 void NbaLiveRenderAtPlayers(const uint32_t* registers);

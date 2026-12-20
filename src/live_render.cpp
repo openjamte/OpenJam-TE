@@ -24,7 +24,9 @@
 
 #include <imgui.h>
 #include <rex/graphics/draw_observer.h>
+#include <rex/cvar.h>
 #include <rex/logging.h>
+#include <rex/runtime.h>
 #include <rex/ui/immediate_drawer.h>
 
 #include <algorithm>
@@ -40,6 +42,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -58,17 +61,25 @@ struct Part {
   std::string name;
   uint32_t role = 3;   // 0 skin, 1 jersey, 2 shoes, 4 a character's own (its picture, its own head)
   int build = 0;       // 0 average, 1 thin, 2 ripped (by name: THIN_BODY, RIPPED_SHOES, ...)
+  int character = -1;  // a character's (g_characters' index), or the game-like model's (-1)
   std::vector<Bone> bones;
   std::vector<Vertex> verts;
   std::vector<uint16_t> tris;
 };
 
 std::vector<Part> g_parts;
-bool g_have_build[3] = {};
-// a character brought in (import_model.py): its one picture, and whether its head replaces the game's
-int g_model_tex_w = 0, g_model_tex_h = 0;
-std::vector<uint8_t> g_model_tex;
-bool g_own_heads = false;   // which builds the model file has (an old one: average only)
+bool g_have_build[3] = {};   // which builds the model file has (an old one: average only)
+// Characters brought in (nbajam-ofe-tools import_model.py): files in a "characters" folder
+// beside the game or the exe. Their parts go into g_parts too (Part::character), each with its
+// one picture; the F10 PLAYER page picks one per player.
+struct Character {
+  std::string name;
+  int w = 0, h = 0;
+  std::vector<uint8_t> tex;
+};
+std::vector<Character> g_characters;
+std::mutex g_choice_lock;
+std::map<std::string, std::string> g_choice;   // player ("*": everyone) -> character name ("" the game's)
 bool g_loaded = false, g_load_failed = false;
 std::atomic<bool> g_on{false};
 std::atomic<bool> g_cull{true};
@@ -105,67 +116,138 @@ bool Get(std::ifstream& f, T* v, size_t n = 1) {
   return bool(f.read(reinterpret_cast<char*>(v), std::streamsize(sizeof(T) * n)));
 }
 
-bool Load() {
-  if (g_loaded || g_load_failed) return g_loaded;
-  std::filesystem::path path = NbaPathFromUtf8(NbaEnv("NBAJAM_LIVE_MODEL"));
-  if (path.empty()) path = NbaExeDir() / "live_model.bin";
+// One LMDL file's parts into g_parts (character: -1 the stock model, else g_characters' index),
+// and its picture if it has one. False if it isn't one.
+bool LoadFile(const std::filesystem::path& path, int character, Character* pic) {
   std::ifstream f(path, std::ios::binary);
   char magic[4];
   uint32_t version = 0, parts = 0;
   if (!f || !Get(f, magic, 4) || std::memcmp(magic, "LMDL", 4) != 0 || !Get(f, &version) || version != 1 ||
-      !Get(f, &parts) || parts > 16) {
-    REXLOG_ERROR("live render: no model at {}", path.string());
-    g_load_failed = true;
+      !Get(f, &parts) || parts > 16)
     return false;
-  }
+  std::vector<Part> got;
   for (uint32_t i = 0; i < parts; ++i) {
     Part p;
     char name[32];
     uint32_t nb, nv, nt;
     if (!Get(f, name, 32) || !Get(f, &p.role) || !Get(f, &nb) || !Get(f, &nv) || !Get(f, &nt) || nb > 255 ||
-        nv > 65535 || nt > 65535) {
-      g_load_failed = true;
+        nv > 65535 || nt > 65535)
       return false;
-    }
     p.name.assign(name, strnlen(name, 32));
     p.build = p.name.rfind("THIN_", 0) == 0 ? 1 : p.name.rfind("RIPPED_", 0) == 0 ? 2 : 0;
+    p.character = character;
+    if (character >= 0) p.build = 0;
     p.bones.resize(nb);
     for (Bone& b : p.bones)
-      if (!Get(f, b.joint, 2) || !Get(f, b.inv, 16)) { g_load_failed = true; return false; }
+      if (!Get(f, b.joint, 2) || !Get(f, b.inv, 16)) return false;
     p.verts.resize(nv);
     for (Vertex& v : p.verts)
-      if (!Get(f, v.pos, 3) || !Get(f, v.nrm, 3) || !Get(f, v.uv, 2) || !Get(f, v.bone, 4) || !Get(f, v.w, 4)) {
-        g_load_failed = true;
+      if (!Get(f, v.pos, 3) || !Get(f, v.nrm, 3) || !Get(f, v.uv, 2) || !Get(f, v.bone, 4) || !Get(f, v.w, 4))
         return false;
-      }
     p.tris.resize(size_t(nt) * 3);
-    if (!Get(f, p.tris.data(), p.tris.size())) { g_load_failed = true; return false; }
+    if (!Get(f, p.tris.data(), p.tris.size())) return false;
     for (uint16_t t : p.tris)
-      if (t >= nv) { g_load_failed = true; return false; }
+      if (t >= nv) return false;
     for (const Vertex& v : p.verts)
       for (int k = 0; k < 4; ++k)
-        if (v.bone[k] >= nb) { g_load_failed = true; return false; }
+        if (v.bone[k] >= nb) return false;
     REXLOG_INFO("live render: {} - {} vertices, {} triangles, {} bones", p.name, nv, nt, nb);
-    g_parts.push_back(std::move(p));
+    got.push_back(std::move(p));
   }
-  // the character's picture, after the parts: "TEXR" u32 w, h, RGBA
+  // a character's picture, after the parts: "TEXR" u32 w, h, RGBA
   char tag[4];
   uint32_t tw = 0, th = 0;
-  if (Get(f, tag, 4) && std::memcmp(tag, "TEXR", 4) == 0 && Get(f, &tw) && Get(f, &th) && tw <= 1024 && th <= 1024) {
-    g_model_tex.resize(size_t(tw) * th * 4);
-    if (Get(f, g_model_tex.data(), g_model_tex.size())) {
-      g_model_tex_w = int(tw);
-      g_model_tex_h = int(th);
+  if (pic && Get(f, tag, 4) && std::memcmp(tag, "TEXR", 4) == 0 && Get(f, &tw) && Get(f, &th) && tw <= 1024 &&
+      th <= 1024) {
+    pic->tex.resize(size_t(tw) * th * 4);
+    if (Get(f, pic->tex.data(), pic->tex.size())) {
+      pic->w = int(tw);
+      pic->h = int(th);
     } else {
-      g_model_tex.clear();
+      pic->tex.clear();
+    }
+  }
+  for (Part& p : got) g_parts.push_back(std::move(p));
+  return true;
+}
+
+bool Load() {
+  if (g_loaded || g_load_failed) return g_loaded;
+  std::filesystem::path path = NbaPathFromUtf8(NbaEnv("NBAJAM_LIVE_MODEL"));
+  if (path.empty()) path = NbaExeDir() / "live_model.bin";
+  if (!LoadFile(path, -1, nullptr)) {
+    REXLOG_ERROR("live render: no model at {}", path.string());
+    g_parts.clear();
+    g_load_failed = true;
+    return false;
+  }
+  for (const Part& p : g_parts) g_have_build[p.build] = true;
+  // the characters: the game folder's, then the exe's (the first of a name wins), 8 at most
+  std::vector<std::filesystem::path> dirs;
+  const std::string root = REXCVAR_GET(game_data_root);
+  if (!root.empty()) dirs.push_back(NbaPathFromUtf8(root) / "characters");
+  dirs.push_back(NbaExeDir() / "characters");
+  for (const auto& dir : dirs) {
+    std::error_code ec;
+    std::vector<std::filesystem::path> files;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+      if (e.path().extension() == ".bin") files.push_back(e.path());
+    std::sort(files.begin(), files.end());
+    for (const auto& file : files) {
+      if (g_characters.size() >= 8) break;
+      Character c;
+      c.name = file.stem().string();
+      if (std::any_of(g_characters.begin(), g_characters.end(), [&](const Character& o) { return o.name == c.name; }))
+        continue;
+      if (!LoadFile(file, int(g_characters.size()), &c)) {
+        REXLOG_WARN("live render: {} isn't a character file", file.string());
+        continue;
+      }
+      REXLOG_INFO("live render: character {} ({}x{} picture)", c.name, c.w, c.h);
+      g_characters.push_back(std::move(c));
     }
   }
   g_loaded = true;
-  for (const Part& p : g_parts) {
-    g_have_build[p.build] = true;
-    g_own_heads |= p.role == 4;
-  }
   return true;
+}
+
+// The character a player on court is (g_characters' index), -1 the game's own
+int CharacterOf(const std::string& who) {
+  // NBAJAM_CHARACTER (tests, launchers): "Name" for everyone, or "*=Name,player=Name,..." -
+  // under what the panel chose
+  static const std::map<std::string, std::string> env = [] {
+    std::map<std::string, std::string> m;
+    std::string v = NbaEnv("NBAJAM_CHARACTER");
+    size_t at = 0;
+    while (at <= v.size() && !v.empty()) {
+      const size_t end = std::min(v.find(',', at), v.size());
+      const std::string item = v.substr(at, end - at);
+      const size_t eq = item.find('=');
+      if (eq == std::string::npos) m["*"] = item;
+      else m[item.substr(0, eq)] = item.substr(eq + 1);
+      at = end + 1;
+    }
+    return m;
+  }();
+  std::string name;
+  {
+    std::lock_guard<std::mutex> g(g_choice_lock);
+    for (const std::map<std::string, std::string>* m : {static_cast<const std::map<std::string, std::string>*>(&g_choice), &env}) {
+      auto it = m->find(who);
+      if (it == m->end()) it = m->find("*");
+      if (it != m->end()) { name = it->second; break; }
+    }
+  }
+  if (name.empty()) return -1;
+  for (size_t i = 0; i < g_characters.size(); ++i)
+    if (g_characters[i].name == name) return int(i);
+  return -1;
+}
+
+// Whether a part is drawn for a player: his character's parts, else his build's game-like ones
+bool Wanted(const Part& part, int build, int character) {
+  if (part.role == 3) return false;
+  return character >= 0 ? part.character == character : part.character < 0 && part.build == build;
 }
 
 // 3x4 affine, column-vector: out = M * [v 1]
@@ -228,8 +310,10 @@ float Clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 // jersey (y 0), his body tinted as the game tints it (y 512; in the pass), his shoes (y 1024,
 // 256 square) - then a row of the game's matcaps (y 1536; in the pass), and a white patch for
 // skin in the corner.
-constexpr int kAtlasW = 2048, kAtlasH = 4352, kDressed = 4;   // (below 2048: the street court's)
-constexpr int kModelY = 3328;   // a character's own picture (1024 x 1024 at most), at the left
+constexpr int kAtlasW = 2048, kAtlasH = 5376, kDressed = 4;   // (below 2048: the street court's)
+// the players' characters' pictures, by his place (g_dressed): x, y, size (the last is smaller:
+// the white patch is in the atlas' bottom right corner)
+constexpr int kCharSlot[kDressed][3] = {{0, 3328, 1024}, {1024, 3328, 1024}, {0, 4352, 1024}, {1024, 4352, 512}};
 constexpr int kJerseyY = 0, kBodyY = 512, kShoesY = 1024;
 constexpr float kWhiteU = (kAtlasW - 4.0f) / kAtlasW, kWhiteV = (kAtlasH - 4.0f) / kAtlasH;
 
@@ -1084,6 +1168,14 @@ void Dress() {
     for (Dressed& d : g_dressed) LetterStep(d, now);
     MatcapStep();
   }
+  {   // a player's character picture goes in when he is matched to his place and whenever his
+      // choice changes (F10), which no kit or light change marks
+    static int drawn[kDressed] = {-2, -2, -2, -2};
+    for (int i = 0; i < kDressed; ++i) {
+      const int c = g_dressed[i].skeleton ? CharacterOf(g_dressed[i].who) : -1;
+      if (c != drawn[i]) { drawn[i] = c; g_atlas_dirty = true; }
+    }
+  }
   static bool first = true;   // in the pass, the white patch is needed before any kit
   if (InPass() && first) { first = false; g_atlas_dirty = true; }
   if (!g_atlas_dirty || (!g_drawer && !InPass())) return;
@@ -1091,9 +1183,17 @@ void Dress() {
   std::vector<uint8_t> atlas(size_t(kAtlasW) * kAtlasH * 4, 0);
   for (int y = kAtlasH - 8; y < kAtlasH; ++y)
     std::memset(&atlas[(size_t(y) * kAtlasW + kAtlasW - 8) * 4], 255, 8 * 4);
-  for (int y = 0; y < g_model_tex_h; ++y)
-    std::memcpy(&atlas[(size_t(kModelY + y) * kAtlasW) * 4], &g_model_tex[size_t(y) * g_model_tex_w * 4],
-                size_t(g_model_tex_w) * 4);
+  for (int i = 0; i < kDressed; ++i) {   // each player's character's picture, fitted to his place
+    const int c = g_dressed[i].skeleton ? CharacterOf(g_dressed[i].who) : -1;
+    if (c < 0 || g_characters[c].tex.empty()) continue;
+    const Character& ch = g_characters[c];
+    const int x0 = kCharSlot[i][0], y0 = kCharSlot[i][1], size = kCharSlot[i][2];
+    for (int y = 0; y < size; ++y)
+      for (int x = 0; x < size; ++x) {
+        const int sx = x * ch.w / size, sy = y * ch.h / size;
+        std::memcpy(&atlas[(size_t(y0 + y) * kAtlasW + x0 + x) * 4], &ch.tex[(size_t(sy) * ch.w + sx) * 4], 4);
+      }
+  }
   for (int i = 0; i < kDressed; ++i) {
     Dressed& d = g_dressed[i];
     if (!d.have) continue;
@@ -1173,7 +1273,18 @@ void NbaLiveRenderSet(bool on) {
 // Until every player on court is dressed (his kit found: the first second or two of a match, as
 // "tonight's matchup" shows them) ours aren't drawn and the game's stay
 std::atomic<bool> g_all_dressed{false};
-bool NbaLiveRenderOwnHeads() { return g_loaded && g_own_heads; }
+// The game's photo heads go only when every player on court is a character (a head can't be
+// told from another's yet): with some game players about, the characters wear the photo too.
+bool NbaLiveRenderOwnHeads() {
+  if (!g_loaded || g_characters.empty()) return false;
+  int on = 0;
+  for (const Dressed& d : g_dressed) {
+    if (!d.skeleton) continue;
+    if (CharacterOf(d.who) < 0) return false;
+    ++on;
+  }
+  return on > 0;
+}
 
 int NbaLiveRenderPassMode() {
   if (!g_on || !InPass() || !g_mesh_live) return 0;
@@ -1315,6 +1426,23 @@ void NbaLiveRenderLight(float rgb[3], float* rim) {
 }
 
 void NbaLiveRenderSettings(bool save) {
+  {   // the characters chosen: live_render.character.<player> (".*": everyone) = name
+    const std::string pre = "live_render.character.";
+    if (save) {
+      NbaSettingsErase(pre);
+      std::lock_guard<std::mutex> g(g_choice_lock);
+      for (auto [who, name] : g_choice) NbaSettingS(true, pre + who, name);
+    } else {
+      std::map<std::string, std::string> got;
+      for (const auto& [k, v] : NbaSettingsSnapshot())
+        if (k.rfind(pre, 0) == 0 && !v.empty()) got[k.substr(pre.size())] = v;
+      std::lock_guard<std::mutex> g(g_choice_lock);
+      if (got != g_choice) {
+        g_choice = std::move(got);
+        g_atlas_dirty = true;
+      }
+    }
+  }
   {   // on / off, and in place of the game's players (the panel's two ticks; the demo sets them)
     bool on = g_on, hide = g_hide_game;
     NbaSettingB(save, "live_render.on", on);
@@ -1404,6 +1532,50 @@ void NbaLiveRenderArenaUi() {
   bool hide = NbaLiveRenderHidesGame();
   if (ImGui::Checkbox("Hide the game's own players", &hide)) NbaLiveRenderHideGame(hide);
   NbaLiveRenderArenaPanel();
+}
+
+// The PLAYER page's characters: one for everyone, or one per player on court
+static void CharacterCombo(const char* label, const std::string& who, bool everyone) {
+  std::string now;
+  {
+    std::lock_guard<std::mutex> g(g_choice_lock);
+    auto it = g_choice.find(who);
+    if (it != g_choice.end()) now = it->second;
+  }
+  const char* none = everyone ? "The game's players" : "As everyone";
+  if (!ImGui::BeginCombo(label, now.empty() ? none : now.c_str())) return;
+  std::string pick = now;
+  bool chose = false;
+  if (ImGui::Selectable(none, now.empty())) { pick.clear(); chose = true; }
+  for (const Character& c : g_characters)
+    if (ImGui::Selectable(c.name.c_str(), now == c.name)) { pick = c.name; chose = true; }
+  if (!everyone && ImGui::Selectable("The game's own player", now == "-")) { pick = "-"; chose = true; }
+  ImGui::EndCombo();
+  if (!chose || pick == now) return;
+  std::lock_guard<std::mutex> g(g_choice_lock);
+  if (pick.empty()) g_choice.erase(who);
+  else g_choice[who] = pick;
+  g_atlas_dirty = true;
+}
+
+void NbaLiveRenderCharacterUi() {
+  if (!NbaLiveRenderOn()) {
+    ImGui::TextDisabled("Need the new player look (ARENA page).");
+    return;
+  }
+  if (!g_loaded) {
+    ImGui::TextDisabled("Ready once a match starts.");
+    return;
+  }
+  if (g_characters.empty()) {
+    ImGui::TextDisabled("None yet. In the editor: Animations > Bring in a model,");
+    ImGui::TextDisabled("then Send to the game.");
+    return;
+  }
+  CharacterCombo("Everyone##character", "*", true);
+  for (const Dressed& d : g_dressed)
+    if (d.skeleton && !d.who.empty()) CharacterCombo((d.who + "##character").c_str(), d.who, false);
+  ImGui::TextDisabled("With every player a character, the photo heads go.");
 }
 
 // The EFFECTS page's show: afterimages, the burning look, particles, smoke, lasers.
@@ -1745,13 +1917,14 @@ static void FillLook(rex::graphics::ExternalLook& look, const float VP[16], cons
     }
   // the picture
   bool pictured = false;
-  if (role == 4) {   // a character's own picture
-    pictured = g_model_tex_w > 0;
+  if (role == 4) {   // a character's own picture, in his place's slot
+    pictured = dressed >= 0;
     if (pictured) {
-      look.albedo_rect[0] = 0.5f / kAtlasW;
-      look.albedo_rect[1] = (kModelY + 0.5f) / kAtlasH;
-      look.albedo_rect[2] = (g_model_tex_w - 1.0f) / kAtlasW;
-      look.albedo_rect[3] = (g_model_tex_h - 1.0f) / kAtlasH;
+      const int* slot = kCharSlot[dressed];
+      look.albedo_rect[0] = (slot[0] + 0.5f) / kAtlasW;
+      look.albedo_rect[1] = (slot[1] + 0.5f) / kAtlasH;
+      look.albedo_rect[2] = (slot[2] - 1.0f) / kAtlasW;
+      look.albedo_rect[3] = (slot[2] - 1.0f) / kAtlasH;
     }
   } else if (dressed >= 0) {
     const Dressed& d = g_dressed[dressed];
@@ -2356,6 +2529,8 @@ static void TrailScene(rex::graphics::ExternalScene& scene, const float VP[16], 
     const int dressed = DressedAt(k.skeleton);
     const NbaPlayerDraws* own = dressed >= 0 ? DrawsOf(g_dressed[dressed]) : nullptr;
     int build = dressed >= 0 ? BuildOf(g_dressed[dressed].kit.build) : 0;
+    const int ch_at = DressedAt(k.skeleton);
+    const int ch = ch_at >= 0 ? CharacterOf(g_dressed[ch_at].who) : -1;
     if (!g_have_build[build]) build = 0;
     for (int g = 1; g <= fx.trail_count; ++g) {
       const NbaLiveSkeleton* ghost = find(back(g * fx.trail_gap), k.skeleton);
@@ -2370,7 +2545,7 @@ static void TrailScene(rex::graphics::ExternalScene& scene, const float VP[16], 
       for (int j = 0; j < ghost->joints; ++j) jm[j] = JointMatrix(*ghost, j);
       for (size_t pi = 0; pi < g_parts.size(); ++pi) {
         const Part& part = g_parts[pi];
-        if (part.build != build || part.role == 3) continue;
+        if (!Wanted(part, build, ch)) continue;
         const uint32_t first_matrix = uint32_t(scene.matrices.size() / 12);
         for (const Bone& b : part.bones) {
           const int j = b.joint[which];
@@ -3298,11 +3473,13 @@ static void PassSceneBody(const Seen& seen) {
     Mat jm[61];
     for (int j = 0; j < k.joints; ++j) jm[j] = JointMatrix(k, j);
     int build = dressed >= 0 ? BuildOf(g_dressed[dressed].kit.build) : 0;
+    const int ch_at = DressedAt(k.skeleton);
+    const int ch = ch_at >= 0 ? CharacterOf(g_dressed[ch_at].who) : -1;
     if (!g_have_build[build]) build = 0;
     repose.push_back({k.skeleton, k.joints, {}});
     for (size_t pi = 0; pi < g_parts.size(); ++pi) {
       const Part& part = g_parts[pi];
-      if (part.build != build || part.role == 3) continue;
+      if (!Wanted(part, build, ch)) continue;
       const uint32_t first_matrix = uint32_t(scene->matrices.size() / 12);
       repose.back().parts.push_back({pi, first_matrix});
       for (const Bone& b : part.bones) {
@@ -3448,9 +3625,11 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
     for (int j = 0; j < k.joints; ++j) jm[j] = JointMatrix(k, j);
     // his build's body, jersey and shoes (average until his kit is known, or if the file lacks it)
     int build = dressed >= 0 ? BuildOf(g_dressed[dressed].kit.build) : 0;
+    const int ch_at = DressedAt(k.skeleton);
+    const int ch = ch_at >= 0 ? CharacterOf(g_dressed[ch_at].who) : -1;
     if (!g_have_build[build]) build = 0;
     for (const Part& part : g_parts) {
-      if (part.build != build) continue;
+      if (!Wanted(part, build, ch)) continue;
       std::vector<Mat> bm(part.bones.size());
       for (size_t b = 0; b < part.bones.size(); ++b) {
         const int j = part.bones[b].joint[which];

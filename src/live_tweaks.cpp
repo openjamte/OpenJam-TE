@@ -414,6 +414,8 @@ class LiveTweaks : public rex::ui::ImGuiDialog {
           ImGui::SeparatorText("SWAP PLAYERS");
           NbaPlayerSwapUi();
           NbaPlayerSwapFacesUi();
+          ImGui::SeparatorText("CHARACTERS");
+          NbaLiveRenderCharacterUi();
           ImGui::SeparatorText("STATS");
           NbaPlayerStatsUi();
           break;
