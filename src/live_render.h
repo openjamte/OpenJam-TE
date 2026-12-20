@@ -33,6 +33,11 @@ struct NbaLiveFx {
   // the light: a colour over the game's lighting (mostly its two rim lights), their strength
   float light[3] = {1, 1, 1};
   float rim = 1;
+  // characters lit as materials: their normal maps (detail), shine, light through skin
+  bool material = true;
+  float skin = 1;      // light through skin
+  float shine = 1;     // the surroundings' shine
+  float detail = 1;    // the normal maps' strength
   // smoke: puffs from the floor up to a height (the rims are 13.4 up, the boards' tops ~17)
   bool smoke = true;
   float smoke_thick = 2.0f;    // opacity, 1 a light haze

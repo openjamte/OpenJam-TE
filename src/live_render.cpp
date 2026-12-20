@@ -76,6 +76,8 @@ struct Character {
   std::string name;
   int w = 0, h = 0;
   std::vector<uint8_t> tex;
+  int nw = 0, nh = 0;          // its normal map (alpha: shine), if it has one
+  std::vector<uint8_t> bumps;
 };
 std::vector<Character> g_characters;
 std::mutex g_choice_lock;
@@ -165,6 +167,17 @@ bool LoadFile(const std::filesystem::path& path, int character, Character* pic) 
       pic->h = int(th);
     } else {
       pic->tex.clear();
+    }
+    // then its normal map: "NRMR" u32 w, h, RGBA (alpha: shine)
+    if (!pic->tex.empty() && Get(f, tag, 4) && std::memcmp(tag, "NRMR", 4) == 0 && Get(f, &tw) && Get(f, &th) &&
+        tw <= 1024 && th <= 1024) {
+      pic->bumps.resize(size_t(tw) * th * 4);
+      if (Get(f, pic->bumps.data(), pic->bumps.size())) {
+        pic->nw = int(tw);
+        pic->nh = int(th);
+      } else {
+        pic->bumps.clear();
+      }
     }
   }
   for (Part& p : got) g_parts.push_back(std::move(p));
@@ -310,10 +323,11 @@ float Clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 // jersey (y 0), his body tinted as the game tints it (y 512; in the pass), his shoes (y 1024,
 // 256 square) - then a row of the game's matcaps (y 1536; in the pass), and a white patch for
 // skin in the corner.
-constexpr int kAtlasW = 2048, kAtlasH = 5376, kDressed = 4;   // (below 2048: the street court's)
+constexpr int kAtlasW = 2048, kAtlasH = 7424, kDressed = 4;   // (below 2048: the street court's)
 // the players' characters' pictures, by his place (g_dressed): x, y, size (the last is smaller:
 // the white patch is in the atlas' bottom right corner)
 constexpr int kCharSlot[kDressed][3] = {{0, 3328, 1024}, {1024, 3328, 1024}, {0, 4352, 1024}, {1024, 4352, 512}};
+constexpr int kCharNormalsY = 2048;   // each character's normal map: his slot, this much lower
 constexpr int kJerseyY = 0, kBodyY = 512, kShoesY = 1024;
 constexpr float kWhiteU = (kAtlasW - 4.0f) / kAtlasW, kWhiteV = (kAtlasH - 4.0f) / kAtlasH;
 
@@ -1193,6 +1207,13 @@ void Dress() {
         const int sx = x * ch.w / size, sy = y * ch.h / size;
         std::memcpy(&atlas[(size_t(y0 + y) * kAtlasW + x0 + x) * 4], &ch.tex[(size_t(sy) * ch.w + sx) * 4], 4);
       }
+    if (!ch.bumps.empty())
+      for (int y = 0; y < size; ++y)
+        for (int x = 0; x < size; ++x) {
+          const int sx = x * ch.nw / size, sy = y * ch.nh / size;
+          std::memcpy(&atlas[(size_t(y0 + kCharNormalsY + y) * kAtlasW + x0 + x) * 4],
+                      &ch.bumps[(size_t(sy) * ch.nw + sx) * 4], 4);
+        }
   }
   for (int i = 0; i < kDressed; ++i) {
     Dressed& d = g_dressed[i];
@@ -1378,6 +1399,9 @@ void NbaLiveRenderSetFx(const NbaLiveFx& in) {
     fx.laser_colour[k] = std::clamp(fx.laser_colour[k], 0.0f, 1.0f);
   }
   fx.rim = std::clamp(fx.rim, 0.0f, 8.0f);
+  fx.skin = std::clamp(fx.skin, 0.0f, 2.0f);
+  fx.shine = std::clamp(fx.shine, 0.0f, 3.0f);
+  fx.detail = std::clamp(fx.detail, 0.0f, 3.0f);
   fx.smoke_thick = std::clamp(fx.smoke_thick, 0.1f, 10.0f);
   fx.smoke_height = std::clamp(fx.smoke_height, 1.0f, 40.0f);
   fx.smoke_amount = std::clamp(fx.smoke_amount, 10, kMaxPuffs);
@@ -1460,6 +1484,10 @@ void NbaLiveRenderSettings(bool save) {
   };
   rgb("live_render.light", fx.light);
   NbaSettingF(save, "live_render.rim", fx.rim);
+  NbaSettingB(save, "live_render.material", fx.material);
+  NbaSettingF(save, "live_render.material_skin", fx.skin);
+  NbaSettingF(save, "live_render.material_shine", fx.shine);
+  NbaSettingF(save, "live_render.material_detail", fx.detail);
   NbaSettingB(save, "live_render.smoke", fx.smoke);
   NbaSettingF(save, "live_render.smoke_thickness", fx.smoke_thick);
   NbaSettingF(save, "live_render.smoke_height", fx.smoke_height);
@@ -1576,6 +1604,15 @@ void NbaLiveRenderCharacterUi() {
   for (const Dressed& d : g_dressed)
     if (d.skeleton && !d.who.empty()) CharacterCombo((d.who + "##character").c_str(), d.who, false);
   ImGui::TextDisabled("With every player a character, the photo heads go.");
+  NbaLiveFx fx = NbaLiveRenderFx();
+  bool set = ImGui::Checkbox("Realistic shading", &fx.material);
+  if (fx.material) {
+    set |= ImGui::SliderFloat("Light through skin", &fx.skin, 0.0f, 2.0f, "%.2f");
+    set |= ImGui::SliderFloat("Shine", &fx.shine, 0.0f, 3.0f, "%.2f");
+    set |= ImGui::SliderFloat("Surface detail", &fx.detail, 0.0f, 3.0f, "%.2f");
+  }
+  ImGui::TextDisabled("Detail and shine come from the model's own maps.");
+  if (set) NbaLiveRenderSetFx(fx);
 }
 
 // The EFFECTS page's show: afterimages, the burning look, particles, smoke, lasers.
@@ -1925,6 +1962,21 @@ static void FillLook(rex::graphics::ExternalLook& look, const float VP[16], cons
       look.albedo_rect[1] = (slot[1] + 0.5f) / kAtlasH;
       look.albedo_rect[2] = (slot[2] - 1.0f) / kAtlasW;
       look.albedo_rect[3] = (slot[2] - 1.0f) / kAtlasH;
+      // as a material: his normal map (if his character has one), shine, skin
+      const NbaLiveFx fx = NbaLiveRenderFx();
+      if (fx.material) {
+        const int c = CharacterOf(g_dressed[dressed].who);
+        if (c >= 0 && !g_characters[c].bumps.empty()) {
+          look.normal_rect[0] = look.albedo_rect[0];
+          look.normal_rect[1] = (slot[1] + kCharNormalsY + 0.5f) / kAtlasH;
+          look.normal_rect[2] = look.albedo_rect[2];
+          look.normal_rect[3] = look.albedo_rect[3];
+        }
+        look.material[0] = 1;
+        look.material[1] = fx.skin;
+        look.material[2] = fx.shine;
+        look.material[3] = fx.detail;
+      }
     }
   } else if (dressed >= 0) {
     const Dressed& d = g_dressed[dressed];
