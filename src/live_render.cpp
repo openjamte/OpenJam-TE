@@ -63,6 +63,10 @@ struct Part {
   int build = 0;       // 0 average, 1 thin, 2 ripped (by name: THIN_BODY, RIPPED_SHOES, ...)
   int character = -1;  // a character's (g_characters' index), or the game-like model's (-1)
   std::vector<Bone> bones;
+  // a character's own skeleton (import_model.py "RIGB"): each bone's parent (-1 the root) and its
+  // joint at rest. Empty: the game's bones as they are
+  std::vector<int16_t> parent;
+  std::vector<std::array<float, 3>> rest;
   std::vector<Vertex> verts;
   std::vector<uint16_t> tris;
 };
@@ -156,30 +160,35 @@ bool LoadFile(const std::filesystem::path& path, int character, Character* pic) 
     REXLOG_INFO("live render: {} - {} vertices, {} triangles, {} bones", p.name, nv, nt, nb);
     got.push_back(std::move(p));
   }
-  // a character's picture, after the parts: "TEXR" u32 w, h, RGBA
+  // after the parts, a character's: "TEXR" u32 w, h, RGBA (its picture), "NRMR" u32 w, h, RGBA
+  // (its normal map, alpha its shine), "RIGB" u32 bones, per bone i16 parent, f32 joint[3]
   char tag[4];
-  uint32_t tw = 0, th = 0;
-  if (pic && Get(f, tag, 4) && std::memcmp(tag, "TEXR", 4) == 0 && Get(f, &tw) && Get(f, &th) && tw <= 1024 &&
-      th <= 1024) {
-    pic->tex.resize(size_t(tw) * th * 4);
-    if (Get(f, pic->tex.data(), pic->tex.size())) {
-      pic->w = int(tw);
-      pic->h = int(th);
+  while (pic && Get(f, tag, 4)) {
+    uint32_t tw = 0, th = 0;
+    if (std::memcmp(tag, "TEXR", 4) == 0 || std::memcmp(tag, "NRMR", 4) == 0) {
+      const bool normals = tag[0] == 'N';
+      if (!Get(f, &tw) || !Get(f, &th) || tw > 1024 || th > 1024) break;
+      std::vector<uint8_t>& px = normals ? pic->bumps : pic->tex;
+      px.resize(size_t(tw) * th * 4);
+      if (!Get(f, px.data(), px.size())) { px.clear(); break; }
+      (normals ? pic->nw : pic->w) = int(tw);
+      (normals ? pic->nh : pic->h) = int(th);
+    } else if (std::memcmp(tag, "RIGB", 4) == 0) {
+      uint32_t nb = 0;
+      if (!Get(f, &nb) || nb > 255) break;
+      std::vector<int16_t> parent(nb);
+      std::vector<std::array<float, 3>> rest(nb);
+      bool ok = true;
+      for (uint32_t b = 0; b < nb && ok; ++b)
+        ok = Get(f, &parent[b]) && Get(f, rest[b].data(), 3) && parent[b] < int16_t(b);
+      if (!ok) break;
+      for (Part& p : got)
+        if (p.bones.size() == nb) { p.parent = parent; p.rest = rest; }
     } else {
-      pic->tex.clear();
-    }
-    // then its normal map: "NRMR" u32 w, h, RGBA (alpha: shine)
-    if (!pic->tex.empty() && Get(f, tag, 4) && std::memcmp(tag, "NRMR", 4) == 0 && Get(f, &tw) && Get(f, &th) &&
-        tw <= 1024 && th <= 1024) {
-      pic->bumps.resize(size_t(tw) * th * 4);
-      if (Get(f, pic->bumps.data(), pic->bumps.size())) {
-        pic->nw = int(tw);
-        pic->nh = int(th);
-      } else {
-        pic->bumps.clear();
-      }
+      break;
     }
   }
+  if (pic && pic->tex.empty()) pic->bumps.clear();
   for (Part& p : got) g_parts.push_back(std::move(p));
   return true;
 }
@@ -287,6 +296,44 @@ Mat Mul(const Mat& a, const float b[16]) {   // a (3x4, last row 0001) * b (4x4)
     for (int c = 0; c < 4; ++c)
       r.m[i][c] = a.m[i][0] * b[c] + a.m[i][1] * b[4 + c] + a.m[i][2] * b[8 + c] + a.m[i][3] * b[12 + c];
   return r;
+}
+
+float g_char_size = 1.15f;   // characters grown about the floor (F10 PLAYER > Characters)
+
+// A part's skin matrices from the skeleton's joint matrices. A character with its own skeleton
+// keeps its proportions: each of its bones turns as the game turns the matching one, but from the
+// character's own joints, placed down its own bones from the hips (grown by g_char_size about
+// the floor, y 0). Others: the game's bones as they are.
+void PartMatrices(const Part& part, const Mat* jm, int joints, int which, Mat* out) {
+  const size_t n = part.bones.size();
+  for (size_t b = 0; b < n; ++b) {
+    const int j = part.bones[b].joint[which];
+    out[b] = Mul(j >= 0 && j < joints ? jm[j] : jm[0], part.bones[b].inv);
+  }
+  if (part.parent.size() != n || n == 0) return;
+  const float k = part.character >= 0 ? g_char_size : 1.0f;
+  std::vector<std::array<float, 3>> at(n);
+  std::vector<Mat> turn(out, out + n);
+  for (size_t b = 0; b < n; ++b) {
+    const float* r = part.rest[b].data();
+    const int pa = part.parent[b];
+    float p[3];
+    for (int i = 0; i < 3; ++i) {
+      if (pa < 0) {
+        p[i] = turn[b].m[i][0] * r[0] + turn[b].m[i][1] * r[1] + turn[b].m[i][2] * r[2] + turn[b].m[i][3];
+      } else {
+        const float* q = part.rest[pa].data();
+        p[i] = at[pa][i] + k * (turn[pa].m[i][0] * (r[0] - q[0]) + turn[pa].m[i][1] * (r[1] - q[1]) +
+                                turn[pa].m[i][2] * (r[2] - q[2]));
+      }
+    }
+    if (pa < 0) p[1] *= k;
+    at[b] = {p[0], p[1], p[2]};
+    for (int i = 0; i < 3; ++i) {
+      for (int c = 0; c < 3; ++c) out[b].m[i][c] = turn[b].m[i][c] * k;
+      out[b].m[i][3] = p[i] - (out[b].m[i][0] * r[0] + out[b].m[i][1] * r[1] + out[b].m[i][2] * r[2]);
+    }
+  }
 }
 
 struct Out {
@@ -1402,6 +1449,9 @@ void NbaLiveRenderSetFx(const NbaLiveFx& in) {
   fx.skin = std::clamp(fx.skin, 0.0f, 2.0f);
   fx.shine = std::clamp(fx.shine, 0.0f, 3.0f);
   fx.detail = std::clamp(fx.detail, 0.0f, 3.0f);
+  fx.char_size = std::clamp(fx.char_size, 0.6f, 2.0f);
+  fx.arena = std::clamp(fx.arena, 0.0f, 2.0f);
+  g_char_size = fx.char_size;
   fx.smoke_thick = std::clamp(fx.smoke_thick, 0.1f, 10.0f);
   fx.smoke_height = std::clamp(fx.smoke_height, 1.0f, 40.0f);
   fx.smoke_amount = std::clamp(fx.smoke_amount, 10, kMaxPuffs);
@@ -1488,6 +1538,8 @@ void NbaLiveRenderSettings(bool save) {
   NbaSettingF(save, "live_render.material_skin", fx.skin);
   NbaSettingF(save, "live_render.material_shine", fx.shine);
   NbaSettingF(save, "live_render.material_detail", fx.detail);
+  NbaSettingF(save, "live_render.character_size", fx.char_size);
+  NbaSettingF(save, "live_render.arena_light", fx.arena);
   NbaSettingB(save, "live_render.smoke", fx.smoke);
   NbaSettingF(save, "live_render.smoke_thickness", fx.smoke_thick);
   NbaSettingF(save, "live_render.smoke_height", fx.smoke_height);
@@ -1605,11 +1657,15 @@ void NbaLiveRenderCharacterUi() {
     if (d.skeleton && !d.who.empty()) CharacterCombo((d.who + "##character").c_str(), d.who, false);
   ImGui::TextDisabled("With every player a character, the photo heads go.");
   NbaLiveFx fx = NbaLiveRenderFx();
-  bool set = ImGui::Checkbox("Realistic shading", &fx.material);
+  bool set = ImGui::SliderFloat("Size", &fx.char_size, 0.6f, 2.0f, "%.2fx");
+  ImGui::SameLine();
+  if (ImGui::SmallButton("Normal##charsize")) { fx.char_size = 1; set = true; }
+  set |= ImGui::Checkbox("Realistic shading", &fx.material);
   if (fx.material) {
     set |= ImGui::SliderFloat("Light through skin", &fx.skin, 0.0f, 2.0f, "%.2f");
     set |= ImGui::SliderFloat("Shine", &fx.shine, 0.0f, 3.0f, "%.2f");
     set |= ImGui::SliderFloat("Surface detail", &fx.detail, 0.0f, 3.0f, "%.2f");
+    set |= ImGui::SliderFloat("Arena lights", &fx.arena, 0.0f, 2.0f, "%.2f");
   }
   ImGui::TextDisabled("Detail and shine come from the model's own maps.");
   if (set) NbaLiveRenderSetFx(fx);
@@ -1976,6 +2032,12 @@ static void FillLook(rex::graphics::ExternalLook& look, const float VP[16], cons
         look.material[1] = fx.skin;
         look.material[2] = fx.shine;
         look.material[3] = fx.detail;
+        // the arena's lights from above: the world's up (y) in the lights' space (row 1 of the turn)
+        const float* u = look.normal_to_light[1];
+        const float ul = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+        if (ul > 1e-6f)
+          for (int i = 0; i < 3; ++i) look.arena[i] = u[i] / ul;
+        look.arena[3] = fx.arena;
       }
     }
   } else if (dressed >= 0) {
@@ -2599,11 +2661,9 @@ static void TrailScene(rex::graphics::ExternalScene& scene, const float VP[16], 
         const Part& part = g_parts[pi];
         if (!Wanted(part, build, ch)) continue;
         const uint32_t first_matrix = uint32_t(scene.matrices.size() / 12);
-        for (const Bone& b : part.bones) {
-          const int j = b.joint[which];
-          const Mat m = Mul(j >= 0 && j < ghost->joints ? jm[j] : jm[0], b.inv);
-          scene.matrices.insert(scene.matrices.end(), &m.m[0][0], &m.m[0][0] + 12);
-        }
+        std::vector<Mat> bm(part.bones.size());
+        PartMatrices(part, jm, ghost->joints, which, bm.data());
+        for (const Mat& m : bm) scene.matrices.insert(scene.matrices.end(), &m.m[0][0], &m.m[0][0] + 12);
         static const float kBlack[3] = {0, 0, 0};
         rex::graphics::ExternalLook look{};
         FillLook(look, VP, V, int(part.role), dressed, own, any, kBlack);
@@ -3440,11 +3500,10 @@ void NbaLiveRenderAtPlayers(const uint32_t* registers) {
     for (int j = 0; j < k.joints; ++j) jm[j] = JointMatrix(k, j);
     for (const auto& [pi, first] : r.parts) {
       const Part& part = g_parts[pi];
-      for (size_t b = 0; b < part.bones.size(); ++b) {
-        const int j = part.bones[b].joint[which];
-        const Mat m = Mul(j >= 0 && j < k.joints ? jm[j] : jm[0], part.bones[b].inv);
-        std::memcpy(&scene->matrices[(first + b) * 12], &m.m[0][0], 12 * sizeof(float));
-      }
+      std::vector<Mat> bm(part.bones.size());
+      PartMatrices(part, jm, k.joints, which, bm.data());
+      for (size_t b = 0; b < bm.size(); ++b)
+        std::memcpy(&scene->matrices[(first + b) * 12], &bm[b].m[0][0], 12 * sizeof(float));
     }
   }
   rex::graphics::SetExternalScene(std::move(scene));
@@ -3534,10 +3593,10 @@ static void PassSceneBody(const Seen& seen) {
       if (!Wanted(part, build, ch)) continue;
       const uint32_t first_matrix = uint32_t(scene->matrices.size() / 12);
       repose.back().parts.push_back({pi, first_matrix});
-      for (const Bone& b : part.bones) {
-        const int j = b.joint[which];
-        const Mat m = Mul(j >= 0 && j < k.joints ? jm[j] : jm[0], b.inv);
-        scene->matrices.insert(scene->matrices.end(), &m.m[0][0], &m.m[0][0] + 12);
+      {
+        std::vector<Mat> bm(part.bones.size());
+        PartMatrices(part, jm, k.joints, which, bm.data());
+        for (const Mat& m : bm) scene->matrices.insert(scene->matrices.end(), &m.m[0][0], &m.m[0][0] + 12);
       }
       float flat[3];
       static const float kWhite[3] = {0.8f, 0.8f, 0.8f};
@@ -3683,10 +3742,7 @@ static void DrawPoses(const Seen& seen, ImU32 tint) {
     for (const Part& part : g_parts) {
       if (!Wanted(part, build, ch)) continue;
       std::vector<Mat> bm(part.bones.size());
-      for (size_t b = 0; b < part.bones.size(); ++b) {
-        const int j = part.bones[b].joint[which];
-        bm[b] = Mul(j >= 0 && j < k.joints ? jm[j] : jm[0], part.bones[b].inv);
-      }
+      PartMatrices(part, jm, k.joints, which, bm.data());
       float albedo[3];
       std::memcpy(albedo, kAlbedo[std::min<uint32_t>(part.role, 3)], sizeof(albedo));
       if (part.role == 1) std::memcpy(albedo, kJersey[s & 1], sizeof(albedo));   // no kit: alternate

@@ -36,6 +36,8 @@ struct NbaLiveFx {
   // characters lit as materials: their normal maps (detail), shine, light through skin
   bool material = true;
   float skin = 1;      // light through skin
+  float char_size = 1.15f;   // characters grown about the floor
+  float arena = 1;           // the arena's lights from above on characters (material)
   float shine = 1;     // the surroundings' shine
   float detail = 1;    // the normal maps' strength
   // smoke: puffs from the floor up to a height (the rims are 13.4 up, the boards' tops ~17)
