@@ -133,6 +133,22 @@ set camera.mode=2 camera.first_person_eyes=1 court.street=1 court.sky=3
 wait 8
 set camera.mode=0 camera.follow=-1
 
+caption Characters | F10 > PLAYER > Characters: your own rigged models, played by the game's animations
+set court.street=0 court.sky=0 court.hide_crowd=0 live_render.material=1
+set live_render.character.*=Athlete01 live_render.character.lebron_james=Athlete02 live_render.character.dwyane_wade=Athlete03 live_render.character.dirk_nowitzki=Athlete04
+set camera.mode=3 camera.follow=-1
+wait 9
+set camera.mode=0
+wait 6
+caption Robots, aliens, anything | Bring a model in with the editor, send it to the game, pick it per player
+set live_render.character.lebron_james=Robot live_render.character.dwyane_wade=Android live_render.character.dirk_nowitzki=Alien live_render.character.*=SpaceMarine
+wait 9
+caption Character size | F10 > PLAYER > Characters > Size: the hands still find the ball
+set live_render.character_size=1.6
+wait 7
+set live_render.character_size=1.15
+set live_render.character.*= live_render.character.lebron_james= live_render.character.dwyane_wade= live_render.character.dirk_nowitzki=
+
 caption Everything at once | Neon court, lasers, smoke, afterimages and the dunk cam
 set court.street=0 court.neon=1 court.sky=2 grid.on=1
 set live_render.lasers=1 live_render.laser_rainbow=1 live_render.smoke=1 live_render.trails=1 camera.dunk_cam=1 camera.dunk_style=1 grid.speed=20

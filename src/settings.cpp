@@ -152,6 +152,7 @@ void NbaSettingsTick() {
       for (const auto& [k, v] : asked) {
         if (v.empty()) g_values.erase(k); else g_values[k] = v;
       }
+      Publish();   // parts that read NbaSettingsSnapshot() (the characters) see the new values
       RunAll(false);
       RunAll(true);
       Publish();
@@ -168,6 +169,7 @@ void NbaSettingsTick() {
       return;
     }
     Load();
+    Publish();   // the snapshot holds what was loaded before the parts read it
     RunAll(false);
     NbaSoundStart();   // applies the saved sound choices once the game has its banks loaded
     RunAll(true);

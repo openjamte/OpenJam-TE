@@ -9,12 +9,15 @@
   - an in-game tweaks panel (F10): cameras, body sizes, rim height, ball size, fire effects and more
   - more match options in the game's own Settings menu
   - player swaps during a match
+  - a new player look: our own player renderer, street and neon courts, show effects, and your own 3D characters
+  - new cameras: behind the player, first person, dunk cam
 - **The [OpenJam TE Editor](https://github.com/openjamte/OpenJam-TE-Editor)** (Windows, one exe) changes the game itself:
   - **Players:** looks, ratings, height, dunk packages, every roster field
   - **Teams:** names and colours; new teams from a logo and two colours
   - **Team packs:** export a whole team and import it into any game or mod
   - **Music:** your own song on the title screen; choose the soundtrack
   - **Animations:** any player doing any of the game's 587 animations in 3D; edit them in Blender and put them back in the game
+  - **Characters:** bring in your own rigged models and send them to the game
   - **Classic arcade:** the 1993 pixel heads for 31 legends, and Tournament Edition's announcer
   - **Rules and gameplay:** match rules, speed, dunk range, shot chance, and 382,000 more values
   - **Saves:** unlock all players, teams and Jam Store items
@@ -26,7 +29,7 @@
 > - Players can glitch. A match can crash. Some combinations of settings do strange things.
 > - Save often.
 > - If something goes badly wrong:
->   - Select **Reset everything** on the F10 panel's Fun page, or
+>   - Select **Reset everything** on the F10 panel's MORE page, or
 >   - Delete `live_tweaks.ini` beside the game.
 
 ## Before you start
@@ -56,45 +59,72 @@
   - **B**: go back
 - **Your settings stay.** The panel saves them in `live_tweaks.ini` beside the game.
 - **With the mouse:** drag the panel to move it. Drag its edges or corner to resize it.
-  - **Fun** page › **This panel**: text size, and **Panel back to its place**.
+  - **MORE** page › **This panel**: text size, and **Panel back to its place**.
 
-**The pages:**
+**The pages:** CAMERA · ARENA · BODY · PLAYER · GAME · EFFECTS · SOUND · MORE
 
-- **Camera**
+- **CAMERA**
   - The game's camera
   - Free camera: fly it with the sticks
   - Behind your player
   - First person, from the player's eyes (or close behind the shoulder)
-  - 12 set views: rims, overhead, sidelines, isometric, baselines
-  - Dunk cam: cuts in for dunks, 4 styles
-  - The heads turn with our camera: from behind a player you see the back of the head, from the side the side
-    - The head stays on the neck from any angle. If a head sheet's back drawing is off, nudge it with **Back of the head on the neck** (Camera page)
-  - Field of view, vibration, pause while in camera mode
+  - Set views: rims, overhead, sidelines, isometric, baselines
+  - **Controls follow the camera**: from behind the player, up is forward
+  - **Dunk cam**: cuts in when the game plays a dunk (alley-oops too). Styles: circling, from the rim (still, wide, straight down the court), the dunker's eyes and more
+  - Field of view; pause the game while in camera mode
   - ⚠️ First person and behind-the-player are not perfect yet. Expect odd angles and the camera passing through players.
-- **Body**
+- **ARENA**: the new player look (see below)
+  - **New player look**: our own renderer draws the players, posed from the game's skeletons
+  - **Court**: the game's arena, a street court, or a neon synthwave grid; no crowd; court lines
+  - **Light**: colour, rim lights
+- **BODY**
   - Scale body parts for one player or for all players: feet, hands, forearms, arms, legs, neck, chest, the whole player
-  - Head size for one player or for all players
-- **Player**
-  - The live player swap (see below)
-  - Each player's ten ratings and height, live
-- **Game**
+  - Head size, head animation, the Big Head cheat's size
+- **PLAYER**
+  - **Swap players**: the live player swap (see below)
+  - **Characters**: your own rigged models, for everyone or per player (see below)
+  - **Stats**: each player's ten ratings and height, live
+- **GAME**
   - Rim height, 8-12 ft (from the next start of the game)
   - Ball size
   - Unlimited turbo, per side
   - Comeback assist: off, the game's own, or stronger
   - Live rule changes, for example how many baskets in a row set a player on fire
-- **Effects**
+  - **Who plays**: the computer plays your players too: sit back and watch
+  - **Controller**: vibration
+- **EFFECTS**
   - The game's fire effects, at any time: flaming ball, players on fire, turbo and fire trails, bursts, burning nets, shattered glass
   - Extra effects that a match does not usually show: power-up orbs, floor trails, chalk, the boss courts' light shows
   - One-shot effects on the ball or a player: shatter, fire ring, splash, teleport, meteor
     - Tick them, then they go off by themselves (every second by default), or press **Go**.
-- **Fun**
-  - Next / previous music track
+  - **Show effects** (with the new player look): lasers, smoke, particles, afterimages, dust at landings, an on-fire burning look, player shadows. Each has its own opacity.
+- **SOUND**
   - Classic or original announcer
-  - Animated head, ball and body sizes
-  - **The computer plays your players too**: sit back and watch
-  - The Big Head cheat's size
+  - Next / previous music track
+- **MORE**
+  - Start the demo
+  - **This panel**: text size, and **Panel back to its place**
   - **Reset everything**
+
+### The new player look
+
+- **F10 › ARENA › New player look** turns on our own renderer for the players.
+  - The game still plays the match. Every frame, our renderer reads the game's skeletons and draws the players itself.
+  - Each player's own kit, name and number, read from the game.
+- **Courts:** the game's arena, a street court (asphalt, a wire fence, chain nets, a rooftop), or a neon synthwave grid with a horizon sun. Skies to go with them; the grid can scroll and be raised or lowered.
+- **Show effects** (F10 › EFFECTS): lasers, smoke, particles, afterimages, and more.
+- **Characters** (F10 › PLAYER › Characters): any rigged character you bring in with the [editor](https://github.com/openjamte/OpenJam-TE-Editor) (Animations tab › Bring in a model..., then Send to the game).
+  - One character for everyone, or one per player.
+  - They keep their own body shape; the game's animations drive them, and their hands still reach the ball.
+  - **Size**, and **Realistic shading**: skin, shine and surface detail from the model's own maps, lit by the arena.
+- ⚠️ Experimental. Some views and combinations still look odd.
+
+| | |
+|---|---|
+| ![Characters: Rocketbox athletes playing the game's animations](screenshots/te_characters.jpg) | ![Robots, an alien and space marines at 1.6x size](screenshots/te_characters_robots.jpg) |
+| ![Neon grid court with lasers](screenshots/te_neon_lasers.jpg) | ![Street court](screenshots/te_street_court.jpg) |
+| ![Dunk cam from the rim](screenshots/te_dunk_cam_rim.jpg) | ![On fire: the burning look](screenshots/te_on_fire.jpg) |
+| ![The new player look: each player's kit, name and number](screenshots/te_new_player_look.jpg) | |
 
 ### MATCH tab in the game's own menus
 
@@ -139,7 +169,7 @@
 ### Demo mode
 
 - Every feature in turn, with a caption for each: made for showing TE off in a video.
-- **F8** starts and stops it (or **Start the demo** on the F10 panel's Fun page).
+- **F8** starts and stops it (or **Start the demo** on the F10 panel's MORE page).
   - Start it before a match. Then start a match: the demo begins when the match does.
 - It runs about 4½ minutes. When it ends, or you press F8, your own settings come back.
 - The computer plays all four players. Each caption says where the setting is on the F10 panel, and the panel opens on that page.
